@@ -36,6 +36,7 @@ REFUSED = {
     "tiff-gray1-pred.tiff",
     "tiff-graya-noalpha.tiff",
     "tiff-palette-3bit.tiff",
+    "tiff-signed.tiff",
     # Says LZW and is not.
     "tiff-ycbcr-lzw.tiff",
     "tiff-ycbcr-16bit.tiff",

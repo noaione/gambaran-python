@@ -75,3 +75,15 @@ def test_alpha_comes_out_straight(name: str):
     got = np.asarray(gambaran.open(path)).astype(int)
     want = np.asarray(Image.open(path)).astype(int)
     assert np.abs(got - want).max() <= 1
+
+
+def test_half_floats_are_widened():
+    image = gambaran.open(FIXTURES / "tiff-half.tiff")
+    assert (image.mode, image.bit_depth) == ("RGB", 32)
+    full = np.asarray(gambaran.open(FIXTURES / "tiff-plain-float.tiff"))
+    np.testing.assert_allclose(np.asarray(image), full, atol=1e-3)
+
+
+def test_signed_samples_are_refused_at_open():
+    with pytest.raises(gambaran.DecodeError, match="signed"):
+        gambaran.open(FIXTURES / "tiff-signed.tiff")

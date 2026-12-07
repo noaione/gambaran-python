@@ -20,6 +20,7 @@
   or tiled YCbCr.
 - fixed: TIFF with a reversed bit order (`FillOrder=2`) decoded to wrong pixels.
 - fixed: TIFF with associated alpha handed out premultiplied colour.
+- half float TIFF. signed and 32 bit integer pages are refused when opened.
 - `from_array`, `new`, `merge` and `join`; `Image.crop`, `rot`, `flip`, `lut`,
   `histogram`, `extrema`, `channel`, `flatten`, `paste` and `embed`.
 - the `area` kernel is now the exact area average.

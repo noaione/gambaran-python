@@ -214,6 +214,17 @@ fn layout_of<R: std::io::Read + std::io::Seek>(
     // refuse is the one thing this reader must never do. The codes below are the
     // ones the crate's own features decode, plus the WebP strip this reader
     // hands to its own webp decoder.
+    // 2 is a signed integer, which no format here can hold.
+    if decoder
+        .get_tag_u16_vec(tiff::tags::Tag::SampleFormat)
+        .is_ok_and(|format| format.first() == Some(&2))
+    {
+        return Err(image_error(
+            action,
+            path,
+            "a page of signed samples is not one this reader decodes".to_owned(),
+        ));
+    }
     let compression = compression_of(decoder);
     if !matches!(
         compression,
@@ -253,12 +264,29 @@ fn layout_of<R: std::io::Read + std::io::Seek>(
         }
         _ => {}
     }
-    layout(
-        decoder
-            .colortype()
-            .map_err(|error| image_error(action, path, error))?,
-    )
-    .map_err(|error| image_error(action, path, error))
+    // 3 is a float. The colour type states only the width, so a half float is
+    // described as the float it is widened to.
+    use tiff::ColorType as Tiff;
+    let float = decoder
+        .get_tag_u16_vec(tiff::tags::Tag::SampleFormat)
+        .is_ok_and(|format| format.first() == Some(&3));
+    let kind = match decoder
+        .colortype()
+        .map_err(|error| image_error(action, path, error))?
+    {
+        Tiff::Gray(16) if float => Tiff::Gray(32),
+        Tiff::RGB(16) if float => Tiff::RGB(32),
+        Tiff::RGBA(16) if float => Tiff::RGBA(32),
+        Tiff::Gray(32) | Tiff::RGB(32) | Tiff::RGBA(32) if !float => {
+            return Err(image_error(
+                action,
+                path,
+                "a page of 32 bit integers is not one this reader decodes".to_owned(),
+            ));
+        }
+        other => other,
+    };
+    layout(kind).map_err(|error| image_error(action, path, error))
 }
 
 /// The layout of a gray page whose second sample is alpha.
@@ -1206,6 +1234,16 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             .read_image_to_buffer(&mut result)
             .map_err(|error| image_error("decode", label, error))?;
         let expected = (width as usize) * (height as usize) * layout.channels;
+        // Half floats are widened, as there is no half format to hand out.
+        let (result, widened) = match result {
+            tiff::decoder::DecodingResult::F16(half) => (
+                tiff::decoder::DecodingResult::F32(
+                    half.into_iter().map(|value| value.to_f32()).collect(),
+                ),
+                2,
+            ),
+            other => (other, 1),
+        };
         let result = match layout.narrow {
             None => result,
             Some(bits) => expand_narrow(
@@ -1222,7 +1260,8 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         if preference.planes > 1 {
             let stride = preference
                 .plane_stride
-                .map_or(0, std::num::NonZeroUsize::get);
+                .map_or(0, std::num::NonZeroUsize::get)
+                * widened;
             // A frame is written from either planes or one interleaved buffer.
             // The planes the decoder laid out are already one per channel, so a
             // three channel file is handed over with the decoder's own stride:
