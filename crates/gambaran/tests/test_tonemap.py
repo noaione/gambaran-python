@@ -211,8 +211,17 @@ def test_custom_agx_look():
         out = image.tonemap(input_profile="bt2020-pq", method=method, **options)
         return np.asarray(out).astype(int)
 
+    # The presets are fixed looks, so naming their numbers must give them back.
+    presets: dict[str, dict[str, Any]] = {
+        "agx": {},
+        "agx-punchy": {"saturation": 1.4},
+        "agx-golden": {"slope": (1.0, 0.9, 0.5), "power": 0.8, "saturation": 1.2},
+    }
+    for name, look in presets.items():
+        np.testing.assert_array_equal(mapped("agx-custom", look=look), mapped(name))
     punchy = mapped("agx-punchy")
-    np.testing.assert_allclose(mapped("agx-custom", look={"saturation": 1.4}), punchy, atol=2)
+    lifted = mapped("agx-custom", look={"offset": (0.2, 0.0, 0.0)})
+    assert np.all(lifted[..., 0] > mapped("agx")[..., 0])
     dim = mapped("agx-custom", look={"slope": (0.5, 0.5, 0.5)})
     assert np.all(dim <= mapped("agx-custom", look={}))
     assert not np.array_equal(dim, punchy)
