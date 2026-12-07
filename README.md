@@ -20,6 +20,7 @@ else:
     pixels = np.asarray(image)  # decodes now; read-only
 
 rgb = np.asarray(image.convert())  # gray or RGB(A), whatever the file holds
+floats = np.asarray(image.convert(float32=True))  # same, 0.0 to 1.0
 
 for index in range(image.n_frames):
     frame = image.frame(index)
@@ -29,18 +30,20 @@ for index in range(image.n_frames):
 ## modes
 
 pixels come out the way the file holds them. `image.convert()` is the only thing
-that changes that, giving `L`, `LA`, `RGB` or `RGBA`.
+that changes that, giving `L`, `LA`, `RGB` or `RGBA`. with `float32=True` the
+samples are `float32` with integer white at 1.0; files that are already float
+(EXR, Radiance HDR, float TIFF) keep their values.
 
 | mode | what you get |
 | --- | --- |
 | `L`, `LA`, `RGB`, `RGBA` | one `(height, width, channels)` buffer |
 | `CMYK`, `CMYKA` | the inks, 0 meaning none (JPEG, TIFF) |
-| `P` | `(height, width)` indices and `image.palette` (PNG, GIF, BMP, TIFF, JPEG 2000) |
-| `YUV`, `YUVA` | `image.planes`, plus `image.subsampling` and `image.cicp` (AVIF, HEIC, lossy WebP, JPEG 2000) |
+| `P` | `(height, width)` indices and `image.palette` (PNG, GIF, BMP, TGA, TIFF, JPEG 2000) |
+| `YUV`, `YUVA` | `image.planes`, plus `image.subsampling` and `image.cicp` (AVIF, HEIC, lossy WebP, YCbCr TIFF, JPEG 2000) |
 
 - a subsampled picture with an odd size is upsampled to 4:4:4.
-- JPEG, lossy WebP with alpha, TIFF YCbCr and colour-mapped TGA are still handed
-  out as RGB(A). animation frames of palette files are composed into RGB(A).
+- JPEG is handed out as RGB, as is a TIFF whose YCbCr matrix has no standard
+  code. animation frames of palette and WebP files are composed into RGBA.
 - above 8 bits the samples are `uint16` with the value in the low bits
   (a 10-bit white is 1023). float images are `float32`.
 - the file's orientation is applied unless you pass `apply_orientation=False`.
