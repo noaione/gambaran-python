@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
 import gambaran
 
@@ -66,3 +67,11 @@ def test_a_zstandard_page():
     # Written to stand for a compression nothing read.
     image = gambaran.open(FIXTURES / "tiff-webp-unknown.tiff")
     assert np.asarray(image)[0, 0].tolist() == [10, 20, 30]
+
+
+@pytest.mark.parametrize("name", ["associated", "unassociated"])
+def test_alpha_comes_out_straight(name: str):
+    path = FIXTURES / f"tiff-alpha-{name}.tiff"
+    got = np.asarray(gambaran.open(path)).astype(int)
+    want = np.asarray(Image.open(path)).astype(int)
+    assert np.abs(got - want).max() <= 1

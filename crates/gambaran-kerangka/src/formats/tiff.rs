@@ -285,7 +285,7 @@ fn layout_gray_alpha<R: std::io::Read + std::io::Seek>(
     if samples != 2 {
         return Ok(None);
     }
-    // One is unassociated alpha and two is associated alpha; anything else is an
+    // One is associated alpha and two is unassociated alpha; anything else is an
     // extra sample that is not alpha, and this reader does not guess at one.
     let extra = decoder
         .get_tag_u16_vec(tiff::tags::Tag::ExtraSamples)
@@ -1265,6 +1265,16 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         }
         buffer
     };
+    // Associated alpha has the colour multiplied into it already, and every
+    // image here carries the two apart.
+    let associated = decoder
+        .get_tag_u16_vec(tiff::tags::Tag::ExtraSamples)
+        .is_ok_and(|extra| extra.first() == Some(&1));
+    let alpha = crate::pixel::alpha_channel(layout.color_type).is_some()
+        || (layout.separated && layout.channels == 5);
+    if associated && alpha {
+        unassociate(&mut buffer, &layout);
+    }
     let color_type = if layout.separated && demand.preserve_cmyk {
         match (layout.sample_bytes, layout.channels) {
             (1, 5) => ColorType::Cmyka8,
@@ -1856,6 +1866,44 @@ fn packed_indices(
         unpack_row(row, width as usize, bits, &mut indices);
     }
     Ok(indices)
+}
+
+/// Divides the colour of every pixel by its alpha, the last channel. Where there
+/// is no alpha there is no colour either.
+fn unassociate(buffer: &mut [u8], layout: &Layout) {
+    let size = layout.sample_bytes;
+    for pixel in buffer.chunks_exact_mut(layout.channels * size) {
+        let (colour, alpha) = pixel.split_at_mut((layout.channels - 1) * size);
+        match (size, &*alpha) {
+            (1, &[a]) => {
+                for value in colour {
+                    let a = u32::from(a);
+                    *value = (u32::from(*value) * 255 + a / 2)
+                        .checked_div(a)
+                        .map_or(0, |v| v.min(255) as u8);
+                }
+            }
+            (2, &[a, b]) => {
+                let a = u64::from(u16::from_ne_bytes([a, b]));
+                for value in colour.as_chunks_mut::<2>().0 {
+                    let v = u64::from(u16::from_ne_bytes(*value));
+                    let v = (v * 65535 + a / 2)
+                        .checked_div(a)
+                        .map_or(0, |v| v.min(65535) as u16);
+                    value.copy_from_slice(&v.to_ne_bytes());
+                }
+            }
+            (4, &[a, b, c, d]) => {
+                let a = f32::from_ne_bytes([a, b, c, d]);
+                for value in colour.as_chunks_mut::<4>().0 {
+                    let v = f32::from_ne_bytes(*value);
+                    let v = if a > 0.0 { v / a } else { 0.0 };
+                    value.copy_from_slice(&v.to_ne_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn unpack_row(row: &[u8], width: usize, bits: u8, out: &mut Vec<u16>) {
@@ -2582,11 +2630,21 @@ mod tests {
             assert_eq!(info.format.plane_count(), 1, "{name}: one colour plane");
             assert_eq!(info.original_color_type, source, "{name}");
             assert_eq!(planes.len(), 2, "{name}");
-            assert_eq!(
-                planes[0],
-                read(gray),
-                "{name}: the first sample is the colour"
-            );
+            // Associated alpha is divided out of the colour.
+            let mut colour = read(gray);
+            if name.contains("associated") {
+                let floats = |bytes: &[u8]| -> Vec<f32> {
+                    let (samples, _) = bytes.as_chunks::<4>();
+                    samples.iter().map(|b| f32::from_ne_bytes(*b)).collect()
+                };
+                colour = floats(&colour)
+                    .iter()
+                    .zip(floats(&read(alpha)))
+                    .map(|(&v, a)| if a > 0.0 { v / a } else { 0.0 })
+                    .flat_map(f32::to_ne_bytes)
+                    .collect();
+            }
+            assert_eq!(planes[0], colour, "{name}: the first sample is the colour");
             assert_eq!(
                 planes[1],
                 read(alpha),
