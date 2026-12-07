@@ -55,7 +55,11 @@ png = { git = "https://github.com/image-rs/image-png.git", rev = "b2f10c6a7e3127
 tiff = { version = "0.11.3", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"] }
 exr = "1.74.3"
 # HEIC (HEVC) stills
-hpvcd = "0.3.6"
+hpvcd = { git = "https://github.com/awxkee/hpvcd.git", rev = "01f3e740241275f2b7fb154d0f86672811bc9a40", default-features = false, features = [
+    "avx",
+    "sse",
+    "neon",
+] }
 jxl = { version = "0.8.0", default-features = false, features = ["all-simd"] }
 dav1d = { version = "0.12.1", default-features = false }
 tealdust = { version = "0.1.8", default-features = false, features = [
@@ -69,7 +73,7 @@ zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # not published on crates.io, so pinned by revision
-wpd = { git = "https://github.com/halidecx/wpd", rev = "6fa9de20df3eacc5259751573c220ea6a7b03e5b" }
+wpd = { git = "https://github.com/halidecx/wpd.git", rev = "6fa9de20df3eacc5259751573c220ea6a7b03e5b" }
 
 [profile.release]
 opt-level = 3

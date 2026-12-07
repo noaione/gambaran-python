@@ -329,9 +329,8 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hpvcd"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "114aae319482fea7c02a8ee44cf99e34d8ab87216c4e0aae3be25864fe84fe56"
+version = "0.3.7"
+source = "git+https://github.com/awxkee/hpvcd.git?rev=01f3e740241275f2b7fb154d0f86672811bc9a40#01f3e740241275f2b7fb154d0f86672811bc9a40"
 
 [[package]]
 name = "indexmap"
@@ -923,7 +922,7 @@ checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 [[package]]
 name = "wpd"
 version = "0.2.0"
-source = "git+https://github.com/halidecx/wpd?rev=6fa9de20df3eacc5259751573c220ea6a7b03e5b#6fa9de20df3eacc5259751573c220ea6a7b03e5b"
+source = "git+https://github.com/halidecx/wpd.git?rev=6fa9de20df3eacc5259751573c220ea6a7b03e5b#6fa9de20df3eacc5259751573c220ea6a7b03e5b"
 dependencies = [
  "cc",
  "nasm-rs",
