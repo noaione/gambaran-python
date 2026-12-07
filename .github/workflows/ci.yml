@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: lint and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # windows needs a dav1d build of its own, add it with the release wheels
+        os: [ubuntu-26.04, macos-26]
+
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: set up rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: cache rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: install dav1d and nasm
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install dav1d
+          else
+            sudo apt-get update && sudo apt-get install -y libdav1d-dev nasm
+          fi
+
+      - name: check the formatting
+        run: cargo fmt --all -- --check
+
+      - name: run clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: run the rust tests
+        run: cargo test --locked
+
+      - name: install the python tooling
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv maturin "ruff>=0.17.6" "pyrefly>=1.5.0" "pytest>=9" numpy pillow
+
+      - name: lint, build and test the python module
+        working-directory: crates/gambaran
+        run: |
+          ../../.venv/bin/ruff check src-maturin tests
+          ../../.venv/bin/ruff format --check src-maturin tests
+          VIRTUAL_ENV=$PWD/../../.venv ../../.venv/bin/maturin develop --locked
+          ../../.venv/bin/pyrefly check
+          ../../.venv/bin/python -m pytest -q
