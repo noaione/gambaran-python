@@ -625,6 +625,17 @@ impl Transform {
         }
     }
 
+    /// A chroma site (see [`crate::upsample::site_of`]) of the stored picture,
+    /// as it lies on the picture this transform makes.
+    #[must_use]
+    pub fn site(self, (x, y): (f64, f64)) -> (f64, f64) {
+        let (x, y) = if self.transpose { (y, x) } else { (x, y) };
+        (
+            if self.flip_x { 1.0 - x } else { x },
+            if self.flip_y { 1.0 - y } else { y },
+        )
+    }
+
     /// Source sample of the destination sample `(x, y)` of an `output_width` x
     /// `output_height` frame.
     ///

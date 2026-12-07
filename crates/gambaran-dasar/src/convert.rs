@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
 use crate::{
-    color::{ChromaLocation, Cicp, UNSPECIFIED},
+    color::{Cicp, UNSPECIFIED},
     error::{ImgSeqError, Result},
     pixel::{ColorFamily, PixelFormat},
     upsample::{resample, upsample_plane},
@@ -13,9 +13,14 @@ use crate::{
 
 /// The range and matrix a colour description asks for.
 ///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] for a matrix with no conversion here.
+///
+///
 /// A file that states nothing is read as full range BT.601, which is what HEIF
 /// readers conventionally assume.
-fn matrix_of(cicp: Option<Cicp>) -> Result<(YuvRange, YuvStandardMatrix)> {
+pub fn matrix_of(cicp: Option<Cicp>) -> Result<(YuvRange, YuvStandardMatrix)> {
     let Some(cicp) = cicp else {
         return Ok((YuvRange::Full, YuvStandardMatrix::Bt601));
     };
@@ -61,7 +66,7 @@ pub fn yuv_to_rgb(
     width: u32,
     height: u32,
     cicp: Option<Cicp>,
-    location: ChromaLocation,
+    site: (f64, f64),
 ) -> Result<Vec<u8>> {
     let [y, u, v] = planes else {
         return Err(ImgSeqError::new("a YUV picture has three planes"));
@@ -108,7 +113,7 @@ pub fn yuv_to_rgb(
     let subsampled = from != (w, h);
 
     if format.bytes_per_sample() == 1 {
-        let full = |plane: &'_ Vec<u8>| upsample_plane(plane, from, (w, h), bits, location);
+        let full = |plane: &'_ Vec<u8>| upsample_plane(plane, from, (w, h), bits, site);
         let (u, v) = if subsampled {
             (Cow::Owned(full(u)), Cow::Owned(full(v)))
         } else {
@@ -133,7 +138,7 @@ pub fn yuv_to_rgb(
     let full = |plane: &[u8]| {
         let plane = words(plane);
         if subsampled {
-            resample(&plane, from, (w, h), bits, location)
+            resample(&plane, from, (w, h), bits, site)
         } else {
             plane
         }
@@ -171,15 +176,7 @@ mod tests {
     fn subsampled_chroma_is_filtered_rather_than_repeated() {
         // Flat luma and a step in the red chroma of an even sized 4:2:0 picture.
         let planes = [vec![128; 16], vec![128; 4], vec![128, 128, 200, 200]];
-        let rgb = yuv_to_rgb(
-            &planes,
-            PixelFormat::Yuv420P8,
-            8,
-            2,
-            None,
-            ChromaLocation::Left,
-        )
-        .unwrap();
+        let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv420P8, 8, 2, None, (0.0, 0.5)).unwrap();
         let red: Vec<u8> = rgb[..24].iter().step_by(3).copied().collect();
         // Repeating samples would make every pair of columns equal.
         assert!(red.chunks(2).any(|pair| pair[0] != pair[1]), "{red:?}");
@@ -188,28 +185,12 @@ mod tests {
     #[test]
     fn neutral_chroma_converts_to_gray_at_every_depth() {
         let planes = [vec![200u8; 4], vec![128], vec![128]];
-        let rgb = yuv_to_rgb(
-            &planes,
-            PixelFormat::Yuv420P8,
-            2,
-            2,
-            None,
-            ChromaLocation::Left,
-        )
-        .unwrap();
+        let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv420P8, 2, 2, None, (0.0, 0.5)).unwrap();
         assert_eq!(rgb, [200u8; 12]);
 
         let plane = |value: u16| value.to_ne_bytes().repeat(4);
         let planes = [plane(600), plane(512), plane(512)];
-        let rgb = yuv_to_rgb(
-            &planes,
-            PixelFormat::Yuv444P10,
-            2,
-            2,
-            None,
-            ChromaLocation::Left,
-        )
-        .unwrap();
+        let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv444P10, 2, 2, None, (0.0, 0.5)).unwrap();
         // fixed point math is allowed to be one code off
         assert!(words(&rgb).iter().all(|sample| sample.abs_diff(600) <= 1));
     }
@@ -223,16 +204,6 @@ mod tests {
             matrix: 14,
             full_range: true,
         };
-        assert!(
-            yuv_to_rgb(
-                &planes,
-                PixelFormat::Yuv444P8,
-                1,
-                1,
-                Some(cicp),
-                ChromaLocation::Left
-            )
-            .is_err()
-        );
+        assert!(yuv_to_rgb(&planes, PixelFormat::Yuv444P8, 1, 1, Some(cicp), (0.0, 0.5)).is_err());
     }
 }

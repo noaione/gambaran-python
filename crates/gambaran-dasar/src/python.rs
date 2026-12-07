@@ -25,7 +25,7 @@ pub struct ImageLayout {
     pub channels: u8,
     pub bit_depth: u8,
     pub float: bool,
-    /// "L", "LA", "RGB", "RGBA", "CMYK" or "CMYKA".
+    /// "L", "LA", "F", "RGB", "RGBA", "CMYK" or "CMYKA".
     pub mode: String,
     pub icc_profile: Option<Vec<u8>>,
     pub exif: Option<Vec<u8>>,
@@ -47,7 +47,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ImageLayout {
         };
         if !matches!(
             layout.mode.as_str(),
-            "L" | "LA" | "RGB" | "RGBA" | "CMYK" | "CMYKA"
+            "L" | "LA" | "F" | "RGB" | "RGBA" | "CMYK" | "CMYKA"
         ) {
             return Err(PyValueError::new_err(format!(
                 "a {} image is not one interleaved buffer; call convert() first",

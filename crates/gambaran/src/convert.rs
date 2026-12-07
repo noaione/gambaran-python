@@ -1,0 +1,688 @@
+//! Conversion between the layouts an image can hold.
+//!
+//! Gray, RGB and CMYK are one interleaved raster; YUV is one raster per plane.
+//! Everything converts from the pixels an image has now, so a chain of calls
+//! loses what each step loses and nothing comes back.
+
+use gambaran_dasar::{
+    color::Cicp,
+    convert::{matrix_of, yuv_to_rgb},
+    error::{ImgSeqError, Result},
+    layout::ColorType,
+    pixel::{PixelFormat, cmyk_to_rgb_interleaved},
+    raster::Raster,
+    upsample::upsample_plane,
+};
+use yuv::{BufferStoreMut, YuvConversionMode, YuvPlanarImageMut};
+
+/// H.273 matrix codes used when a caller or a file does not choose.
+const BT601: u8 = 6;
+const UNSPECIFIED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    Gray,
+    Rgb,
+    Cmyk,
+    Yuv,
+    /// Indices beside a colour table; only ever a source.
+    Palette,
+}
+
+/// What the rasters of an image hold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub space: Space,
+    pub alpha: bool,
+    /// Bits per sample; 32 is `f32`.
+    pub depth: u8,
+    /// Chroma subsampling as log2 steps across and down.
+    pub sub: (i32, i32),
+    pub cicp: Option<Cicp>,
+    /// Where the chroma samples sit.
+    pub site: (f64, f64),
+}
+
+/// What a conversion was asked for. `None` keeps what the source has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Target {
+    /// `None` is gray or RGB, whichever the source is nearer to.
+    pub space: Option<Space>,
+    pub alpha: Option<bool>,
+    pub depth: Option<u8>,
+    pub sub: Option<(i32, i32)>,
+    pub matrix: Option<u8>,
+    pub full_range: Option<bool>,
+}
+
+fn white(depth: u8) -> f32 {
+    ((1u32 << depth) - 1) as f32
+}
+
+fn sample_bytes(depth: u8) -> usize {
+    usize::from(depth).div_ceil(8)
+}
+
+/// Every sample as stored, integers not yet scaled.
+fn load(raster: &Raster) -> Vec<f32> {
+    if raster.float {
+        let samples = raster.data.as_chunks::<4>().0.iter();
+        samples.map(|b| f32::from_ne_bytes(*b)).collect()
+    } else if raster.bit_depth > 8 {
+        let samples = raster.data.as_chunks::<2>().0.iter();
+        samples.map(|b| f32::from(u16::from_ne_bytes(*b))).collect()
+    } else {
+        raster.data.iter().map(|&v| f32::from(v)).collect()
+    }
+}
+
+/// Packs samples already in the units of `depth`, rounding and clipping integers.
+fn store(
+    width: u32,
+    height: u32,
+    channels: usize,
+    depth: u8,
+    samples: impl ExactSizeIterator<Item = f32>,
+) -> Result<Raster> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(samples.len().saturating_mul(sample_bytes(depth)))
+        .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
+    match depth {
+        32 => data.extend(samples.flat_map(f32::to_ne_bytes)),
+        9.. => {
+            let top = white(depth);
+            data.extend(samples.flat_map(|v| ((v.clamp(0.0, top) + 0.5) as u16).to_ne_bytes()));
+        }
+        _ => data.extend(samples.map(|v| (v.clamp(0.0, 255.0) + 0.5) as u8)),
+    }
+    Ok(Raster {
+        width,
+        height,
+        channels,
+        bit_depth: depth,
+        float: depth == 32,
+        data,
+    })
+}
+
+/// Rewrites a full range raster at another depth and channel layout. `map` fills
+/// one output pixel from one input pixel, both with white at 1.
+fn remap(
+    raster: &Raster,
+    channels: usize,
+    depth: u8,
+    map: impl Fn(&[f32], &mut [f32]),
+) -> Result<Raster> {
+    let from = if raster.float {
+        1.0
+    } else {
+        white(raster.bit_depth)
+    };
+    let to = if depth == 32 { 1.0 } else { white(depth) };
+    let input = load(raster);
+    let pixels = raster.width as usize * raster.height as usize;
+    let mut out = vec![0.0f32; pixels * channels];
+    let mut pixel = [0.0f32; 5];
+    let used = &mut pixel[..raster.channels];
+    for (source, target) in input
+        .chunks_exact(raster.channels)
+        .zip(out.chunks_exact_mut(channels))
+    {
+        for (value, &sample) in used.iter_mut().zip(source) {
+            *value = sample / from;
+        }
+        map(used, target);
+        for value in target {
+            *value *= to;
+        }
+    }
+    store(
+        raster.width,
+        raster.height,
+        channels,
+        depth,
+        out.into_iter(),
+    )
+}
+
+/// Converts gray or RGB, with alpha last, into gray or RGB.
+fn direct(raster: &Raster, alpha: bool, space: Space, keep: bool, depth: u8) -> Result<Raster> {
+    let gray_in = raster.channels < 3;
+    let gray_out = space == Space::Gray;
+    if gray_in == gray_out && alpha == keep && raster.bit_depth == depth {
+        return Ok(raster.clone());
+    }
+    let channels = if gray_out { 1 } else { 3 } + usize::from(keep);
+    remap(raster, channels, depth, |from, to| {
+        if gray_out {
+            // Pillow's weights.
+            to[0] = if gray_in {
+                from[0]
+            } else {
+                0.299 * from[0] + 0.587 * from[1] + 0.114 * from[2]
+            };
+        } else if gray_in {
+            to[..3].fill(from[0]);
+        } else {
+            to[..3].copy_from_slice(&from[..3]);
+        }
+        if keep {
+            to[channels - 1] = if alpha { from[from.len() - 1] } else { 1.0 };
+        }
+    })
+}
+
+fn expand_palette(indices: &Raster, palette: &Raster, alpha: bool) -> Result<Raster> {
+    // The table is `height` entries of `width` channels.
+    let entry = palette.width as usize;
+    let bytes = sample_bytes(palette.bit_depth);
+    let channels = 3 + usize::from(alpha);
+    let mut data = Vec::with_capacity(indices.data.len() * channels * bytes);
+    for &index in &indices.data {
+        let start = usize::from(index) * entry * bytes;
+        let colour = palette
+            .data
+            .get(start..start + entry * bytes)
+            .ok_or_else(|| ImgSeqError::new("a palette index has no entry"))?;
+        data.extend_from_slice(&colour[..channels.min(entry) * bytes]);
+        if channels > entry {
+            data.extend(std::iter::repeat_n(0xff, bytes));
+        }
+    }
+    Ok(Raster {
+        width: indices.width,
+        height: indices.height,
+        channels,
+        bit_depth: palette.bit_depth,
+        float: false,
+        data,
+    })
+}
+
+fn yuv444(depth: u8) -> Result<PixelFormat> {
+    match depth {
+        8 => Ok(PixelFormat::Yuv444P8),
+        10 => Ok(PixelFormat::Yuv444P10),
+        12 => Ok(PixelFormat::Yuv444P12),
+        other => Err(ImgSeqError::new(format!(
+            "{other} bit YUV cannot be converted"
+        ))),
+    }
+}
+
+/// The chroma plane at the size of the luma one.
+fn full_chroma(layout: Layout, plane: &Raster, width: u32, height: u32) -> Vec<u8> {
+    let from = (plane.width as usize, plane.height as usize);
+    let to = (width as usize, height as usize);
+    if from == to {
+        plane.data.clone()
+    } else {
+        upsample_plane(&plane.data, from, to, layout.depth.into(), layout.site)
+    }
+}
+
+/// The source as interleaved gray or RGB at its own depth, alpha last.
+fn to_direct(layout: Layout, planes: &[&Raster], palette: Option<&Raster>) -> Result<Raster> {
+    let first = *planes
+        .first()
+        .ok_or_else(|| ImgSeqError::new("an image has no pixels"))?;
+    match layout.space {
+        Space::Gray | Space::Rgb => Ok(first.clone()),
+        Space::Palette => {
+            let palette = palette.ok_or_else(|| ImgSeqError::new("the palette is missing"))?;
+            expand_palette(first, palette, layout.alpha)
+        }
+        Space::Cmyk => {
+            let color_type = match (layout.depth, layout.alpha) {
+                (8, false) => Some(ColorType::Cmyk8),
+                (8, true) => Some(ColorType::Cmyka8),
+                (16, false) => Some(ColorType::Cmyk16),
+                (16, true) => Some(ColorType::Cmyka16),
+                _ => None,
+            };
+            let channels = 3 + usize::from(layout.alpha);
+            match color_type {
+                Some(color_type) => Ok(Raster {
+                    channels,
+                    data: cmyk_to_rgb_interleaved(color_type, &first.data)?.1,
+                    ..first.clone()
+                }),
+                // Inks at a depth only a conversion made.
+                None => remap(first, channels, layout.depth, |from, to| {
+                    for ink in 0..3 {
+                        to[ink] = (1.0 - from[ink]) * (1.0 - from[3]);
+                    }
+                    if layout.alpha {
+                        to[3] = from[4];
+                    }
+                }),
+            }
+        }
+        Space::Yuv => {
+            let [y, u, v, ..] = planes else {
+                return Err(ImgSeqError::new("a YUV image has three planes"));
+            };
+            let chroma = |plane| full_chroma(layout, plane, y.width, y.height);
+            let full = [y.data.clone(), chroma(u), chroma(v)];
+            let format = yuv444(layout.depth)?;
+            let rgb = yuv_to_rgb(&full, format, y.width, y.height, layout.cicp, layout.site)?;
+            let bytes = sample_bytes(layout.depth);
+            let (channels, data) = match planes.get(3) {
+                Some(alpha) => {
+                    let mut data = Vec::with_capacity(rgb.len() / 3 * 4);
+                    for (colour, a) in rgb
+                        .chunks_exact(3 * bytes)
+                        .zip(alpha.data.chunks_exact(bytes))
+                    {
+                        data.extend_from_slice(colour);
+                        data.extend_from_slice(a);
+                    }
+                    (4, data)
+                }
+                None => (3, rgb),
+            };
+            Ok(Raster {
+                channels,
+                data,
+                ..(*y).clone()
+            })
+        }
+    }
+}
+
+/// Averages neighbouring samples of a full size plane down by `sub`.
+// shortcut: a box filter, which puts the result between the samples it averaged;
+// use a real downscaler when resizing exists.
+fn shrink(plane: &[f32], width: usize, (across, down): (i32, i32)) -> Vec<f32> {
+    let (step_x, step_y) = (1usize << across, 1usize << down);
+    let height = plane.len() / width;
+    let mut out = Vec::with_capacity(plane.len() / (step_x * step_y));
+    for y in (0..height).step_by(step_y) {
+        for x in (0..width).step_by(step_x) {
+            let mut sum = 0.0;
+            for dy in 0..step_y {
+                for dx in 0..step_x {
+                    sum += plane[(y + dy) * width + x + dx];
+                }
+            }
+            out.push(sum / (step_x * step_y) as f32);
+        }
+    }
+    out
+}
+
+/// Code value of zero signal and the size of its range, for one plane.
+fn scale(depth: u8, full: bool, chroma: bool) -> (f32, f32) {
+    let step = (1u32 << (depth - 8)) as f32;
+    match (full, chroma) {
+        (true, false) => (0.0, white(depth)),
+        (true, true) => (128.0 * step, white(depth)),
+        (false, false) => (16.0 * step, 219.0 * step),
+        (false, true) => (128.0 * step, 224.0 * step),
+    }
+}
+
+/// Matrices that mean the same equations share a number.
+fn equations(matrix: u8) -> u8 {
+    match matrix {
+        UNSPECIFIED | 5 => BT601,
+        other => other,
+    }
+}
+
+/// Changes subsampling, depth or range of YUV planes without leaving YUV.
+fn requantize(layout: Layout, planes: &[&Raster], out: Layout) -> Result<Vec<Raster>> {
+    let [y, u, v, ..] = planes else {
+        return Err(ImgSeqError::new("a YUV image has three planes"));
+    };
+    let (width, height) = (y.width, y.height);
+    let full = |cicp: Option<Cicp>| cicp.is_none_or(|c| c.full_range);
+    let range = |plane: &Raster, chroma: bool| -> Result<Raster> {
+        let from = scale(layout.depth, full(layout.cicp), chroma);
+        let to = scale(out.depth, full(out.cicp), chroma);
+        if from == to && layout.depth == out.depth {
+            return Ok(plane.clone());
+        }
+        let samples = load(plane);
+        let samples = samples.iter().map(|v| (v - from.0) / from.1 * to.1 + to.0);
+        store(plane.width, plane.height, 1, out.depth, samples)
+    };
+    let mut result = vec![range(y, false)?];
+    for plane in [u, v] {
+        if layout.sub == out.sub {
+            result.push(range(plane, true)?);
+            continue;
+        }
+        let whole = Raster {
+            width,
+            height,
+            data: full_chroma(layout, plane, width, height),
+            ..(**plane).clone()
+        };
+        let small = shrink(&load(&whole), width as usize, out.sub);
+        let (w, h) = (width >> out.sub.0, height >> out.sub.1);
+        let kept = store(w, h, 1, layout.depth, small.into_iter())?;
+        result.push(range(&kept, true)?);
+    }
+    if out.alpha {
+        result.push(match planes.get(3) {
+            Some(alpha) => direct(alpha, false, Space::Gray, false, out.depth)?,
+            None => opaque(width, height, out.depth)?,
+        });
+    }
+    Ok(result)
+}
+
+fn opaque(width: u32, height: u32, depth: u8) -> Result<Raster> {
+    let pixels = width as usize * height as usize;
+    store(
+        width,
+        height,
+        1,
+        depth,
+        std::iter::repeat_n(white(depth), pixels),
+    )
+}
+
+/// Encodes interleaved RGB at `depth` into three full size planes.
+fn encode(rgb: &Raster, cicp: Cicp) -> Result<[Vec<u8>; 3]> {
+    let (width, height, depth) = (rgb.width, rgb.height, rgb.bit_depth);
+    let pixels = width as usize * height as usize;
+    let (range, matrix) = matrix_of(Some(cicp))?;
+    let stride = width
+        .checked_mul(3)
+        .ok_or_else(|| ImgSeqError::new("image row is too large"))?;
+    macro_rules! image {
+        ($y:ident, $u:ident, $v:ident) => {
+            YuvPlanarImageMut {
+                y_plane: BufferStoreMut::Borrowed(&mut $y),
+                y_stride: width,
+                u_plane: BufferStoreMut::Borrowed(&mut $u),
+                u_stride: width,
+                v_plane: BufferStoreMut::Borrowed(&mut $v),
+                v_stride: width,
+                width,
+                height,
+            }
+        };
+    }
+    if depth == 8 {
+        let (mut y, mut u, mut v) = (vec![0u8; pixels], vec![0u8; pixels], vec![0u8; pixels]);
+        yuv::rgb_to_yuv444(
+            &mut image!(y, u, v),
+            &rgb.data,
+            stride,
+            range,
+            matrix,
+            YuvConversionMode::Balanced,
+        )
+        .map_err(ImgSeqError::from_display)?;
+        return Ok([y, u, v]);
+    }
+    let words: Vec<u16> = rgb
+        .data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_ne_bytes(*b))
+        .collect();
+    let (mut y, mut u, mut v) = (vec![0u16; pixels], vec![0u16; pixels], vec![0u16; pixels]);
+    let convert = match depth {
+        10 => yuv::rgb10_to_i410,
+        _ => yuv::rgb12_to_i412,
+    };
+    convert(&mut image!(y, u, v), &words, stride, range, matrix)
+        .map_err(ImgSeqError::from_display)?;
+    Ok([y, u, v].map(|plane| plane.iter().flat_map(|v| v.to_ne_bytes()).collect()))
+}
+
+/// Converts an image into `target`.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] for a matrix or depth with no conversion, and when
+/// the result does not fit in memory.
+pub fn convert(
+    layout: Layout,
+    planes: &[&Raster],
+    palette: Option<&Raster>,
+    target: Target,
+) -> Result<(Layout, Vec<Raster>)> {
+    let space = target.space.unwrap_or(match layout.space {
+        Space::Gray => Space::Gray,
+        _ => Space::Rgb,
+    });
+    let alpha = target.alpha.unwrap_or(layout.alpha);
+    let mut depth = target.depth.unwrap_or(match layout.space {
+        Space::Palette => palette.map_or(8, |table| table.bit_depth),
+        // Asking for "L" is asking for integers, as in Pillow: float gray is "F".
+        _ if layout.depth == 32 && space == Space::Gray && target.alpha == Some(false) => 8,
+        _ => layout.depth,
+    });
+    let first = *planes
+        .first()
+        .ok_or_else(|| ImgSeqError::new("an image has no pixels"))?;
+    let mut out = Layout {
+        space,
+        alpha,
+        depth,
+        sub: (0, 0),
+        cicp: layout.cicp.map(|c| Cicp {
+            matrix: 0,
+            full_range: true,
+            ..c
+        }),
+        site: layout.site,
+    };
+
+    if space == Space::Cmyk && layout.space == Space::Cmyk {
+        let channels = 4 + usize::from(alpha);
+        let raster = remap(first, channels, depth, |from, to| {
+            to[..4].copy_from_slice(&from[..4]);
+            if alpha {
+                to[4] = if layout.alpha { from[4] } else { 1.0 };
+            }
+        })?;
+        return Ok((out, vec![raster]));
+    }
+
+    if space != Space::Yuv {
+        let source = to_direct(layout, planes, palette)?;
+        let raster = if space == Space::Cmyk {
+            // Pillow's formula: the inks are the inverse and there is no black.
+            let gray = source.channels < 3;
+            remap(&source, 4 + usize::from(alpha), depth, |from, to| {
+                for ink in 0..3 {
+                    to[ink] = 1.0 - from[if gray { 0 } else { ink }];
+                }
+                to[3] = 0.0;
+                if alpha {
+                    to[4] = if layout.alpha {
+                        from[from.len() - 1]
+                    } else {
+                        1.0
+                    };
+                }
+            })?
+        } else {
+            direct(&source, layout.alpha, space, alpha, depth)?
+        };
+        return Ok((out, vec![raster]));
+    }
+
+    // YUV is only defined here at the depths its coders use.
+    if target.depth.is_none() {
+        depth = depth.min(12);
+    }
+    yuv444(depth)?;
+    let source = (layout.space == Space::Yuv)
+        .then_some(layout.cicp)
+        .flatten();
+    let had = layout.space == Space::Yuv;
+    let own = match source {
+        Some(c) if c.matrix != 0 => c.matrix,
+        _ => BT601,
+    };
+    let cicp = Cicp {
+        primaries: layout.cicp.map_or(UNSPECIFIED, |c| c.primaries),
+        transfer: layout.cicp.map_or(UNSPECIFIED, |c| c.transfer),
+        matrix: target.matrix.unwrap_or(own),
+        full_range: target
+            .full_range
+            .unwrap_or_else(|| source.is_none_or(|c| c.full_range)),
+    };
+    let wanted = target.sub.unwrap_or(if had { layout.sub } else { (0, 0) });
+    // An odd size cannot be subsampled without inventing a column or a row.
+    let sub = if first.width.is_multiple_of(1 << wanted.0)
+        && first.height.is_multiple_of(1 << wanted.1)
+    {
+        wanted
+    } else {
+        (0, 0)
+    };
+    let shrunk = |from: i32, to: i32, site: f64| if from == to { site } else { 0.5 };
+    let from_sub = if had { layout.sub } else { (0, 0) };
+    out = Layout {
+        depth,
+        sub,
+        cicp: Some(cicp),
+        site: (
+            shrunk(from_sub.0, sub.0, layout.site.0),
+            shrunk(from_sub.1, sub.1, layout.site.1),
+        ),
+        ..out
+    };
+
+    let same_matrix =
+        had && source.map_or(BT601, |c| equations(c.matrix)) == equations(cicp.matrix);
+    if same_matrix {
+        // A source that states nothing is full range bt.601.
+        let layout = Layout {
+            cicp: source,
+            ..layout
+        };
+        return Ok((out, requantize(layout, planes, out)?));
+    }
+
+    let source = to_direct(layout, planes, palette)?;
+    let rgb = direct(&source, layout.alpha, Space::Rgb, false, depth)?;
+    let (width, height) = (rgb.width, rgb.height);
+    let [y, u, v] = encode(&rgb, cicp)?;
+    let raster = |data, w: u32, h: u32| Raster {
+        width: w,
+        height: h,
+        channels: 1,
+        bit_depth: depth,
+        float: false,
+        data,
+    };
+    let mut result = vec![raster(y, width, height)];
+    for data in [u, v] {
+        let whole = raster(data, width, height);
+        result.push(if sub == (0, 0) {
+            whole
+        } else {
+            let small = shrink(&load(&whole), width as usize, sub);
+            store(width >> sub.0, height >> sub.1, 1, depth, small.into_iter())?
+        });
+    }
+    if alpha {
+        result.push(if layout.alpha {
+            let channels = source.channels;
+            remap(&source, 1, depth, |from, to| to[0] = from[channels - 1])?
+        } else {
+            opaque(width, height, depth)?
+        });
+    }
+    Ok((out, result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raster(width: u32, height: u32, channels: usize, data: Vec<u8>) -> Raster {
+        Raster {
+            width,
+            height,
+            channels,
+            bit_depth: 8,
+            float: false,
+            data,
+        }
+    }
+
+    fn layout(space: Space) -> Layout {
+        Layout {
+            space,
+            alpha: false,
+            depth: 8,
+            sub: (0, 0),
+            cicp: None,
+            site: (0.0, 0.5),
+        }
+    }
+
+    fn to(space: Space) -> Target {
+        Target {
+            space: Some(space),
+            ..Target::default()
+        }
+    }
+
+    #[test]
+    fn rgb_to_limited_420_and_back_keeps_a_flat_colour() {
+        let rgb = raster(4, 2, 3, [200, 40, 90].repeat(8));
+        let target = Target {
+            depth: Some(10),
+            sub: Some((1, 1)),
+            matrix: Some(1),
+            full_range: Some(false),
+            ..to(Space::Yuv)
+        };
+        let (made, planes) = convert(layout(Space::Rgb), &[&rgb], None, target).unwrap();
+        assert_eq!((made.depth, made.sub, planes[1].width), (10, (1, 1), 2));
+        let planes: Vec<&Raster> = planes.iter().collect();
+        let back = Target {
+            depth: Some(8),
+            ..to(Space::Rgb)
+        };
+        let (_, back) = convert(made, &planes, None, back).unwrap();
+        for (a, b) in back[0].data.iter().zip(&rgb.data) {
+            assert!(a.abs_diff(*b) <= 1, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn yuv_range_and_depth_change_without_rgb() {
+        let (y, c) = (raster(2, 2, 1, vec![255; 4]), raster(2, 2, 1, vec![128; 4]));
+        let target = Target {
+            depth: Some(10),
+            full_range: Some(false),
+            ..to(Space::Yuv)
+        };
+        let (_, planes) = convert(layout(Space::Yuv), &[&y, &c, &c], None, target).unwrap();
+        let words: Vec<f32> = planes.iter().map(|plane| load(plane)[0]).collect();
+        assert_eq!(words, [940.0, 512.0, 512.0]);
+    }
+
+    #[test]
+    fn an_odd_size_is_not_subsampled() {
+        let rgb = raster(3, 2, 3, vec![9; 18]);
+        let target = Target {
+            sub: Some((1, 1)),
+            ..to(Space::Yuv)
+        };
+        let (made, planes) = convert(layout(Space::Rgb), &[&rgb], None, target).unwrap();
+        assert_eq!((made.sub, planes[1].width), ((0, 0), 3));
+    }
+
+    #[test]
+    fn rgb_survives_a_trip_through_cmyk() {
+        let rgb = raster(2, 1, 3, vec![0, 128, 255, 10, 20, 30]);
+        let (made, inks) = convert(layout(Space::Rgb), &[&rgb], None, to(Space::Cmyk)).unwrap();
+        assert_eq!(inks[0].data[..4], [255, 127, 0, 0]);
+        let (_, back) = convert(made, &[&inks[0]], None, to(Space::Rgb)).unwrap();
+        assert_eq!(back[0].data, rgb.data);
+    }
+}

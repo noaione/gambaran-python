@@ -224,6 +224,7 @@ dependencies = [
  "gambaran-dasar",
  "gambaran-kerangka",
  "pyo3",
+ "yuv",
 ]
 
 [[package]]

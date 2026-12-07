@@ -34,6 +34,21 @@ fn spline36(t: f64) -> f64 {
     }
 }
 
+/// Where chroma sample 0 sits on the full size grid, across and down: 0 on the
+/// first sample, 0.5 between the first two, 1 on the second.
+#[must_use]
+pub const fn site_of(location: ChromaLocation) -> (f64, f64) {
+    use ChromaLocation as At;
+    match location {
+        At::Left => (0.0, 0.5),
+        At::Center => (0.5, 0.5),
+        At::TopLeft => (0.0, 0.0),
+        At::Top => (0.5, 0.0),
+        At::BottomLeft => (0.0, 1.0),
+        At::Bottom => (0.5, 1.0),
+    }
+}
+
 /// The kernel for a sample `delta` source samples away from its own.
 fn kernel(delta: f64) -> Kernel {
     let first = delta.floor() as isize - 2;
@@ -69,24 +84,14 @@ pub(crate) fn resample<T>(
     (from_width, from_height): (usize, usize),
     (width, height): (usize, usize),
     bits: u32,
-    location: ChromaLocation,
+    (across, down): (f64, f64),
 ) -> Vec<T>
 where
     T: Copy + Default + Into<i32> + TryFrom<i32>,
 {
-    use ChromaLocation as At;
     if width == 0 || height == 0 {
         return Vec::new();
     }
-    let across = match location {
-        At::Left | At::TopLeft | At::BottomLeft => 0.0,
-        At::Center | At::Top | At::Bottom => 0.5,
-    };
-    let down = match location {
-        At::TopLeft | At::Top => 0.0,
-        At::Left | At::Center => 0.5,
-        At::BottomLeft | At::Bottom => 1.0,
-    };
     let (double_x, double_y) = (from_width < width, from_height < height);
     let horizontal = kernels(double_x, across);
     let vertical = kernels(double_y, down);
@@ -164,10 +169,10 @@ pub fn upsample_plane(
     from: (usize, usize),
     to: (usize, usize),
     bits: u32,
-    location: ChromaLocation,
+    site: (f64, f64),
 ) -> Vec<u8> {
     if bits <= 8 {
-        return resample::<u8>(plane, from, to, bits, location);
+        return resample::<u8>(plane, from, to, bits, site);
     }
     let words: Vec<u16> = plane
         .as_chunks::<2>()
@@ -175,7 +180,7 @@ pub fn upsample_plane(
         .iter()
         .map(|bytes| u16::from_ne_bytes(*bytes))
         .collect();
-    resample::<u16>(&words, from, to, bits, location)
+    resample::<u16>(&words, from, to, bits, site)
         .iter()
         .flat_map(|word| word.to_ne_bytes())
         .collect()
@@ -190,7 +195,8 @@ mod tests {
         use ChromaLocation as At;
         for location in [At::Left, At::Center, At::TopLeft, At::Bottom] {
             for (from, to) in [((1, 1), (1, 1)), ((1, 1), (2, 2)), ((3, 2), (5, 3))] {
-                let out = upsample_plane(&vec![200; from.0 * from.1], from, to, 8, location);
+                let out =
+                    upsample_plane(&vec![200; from.0 * from.1], from, to, 8, site_of(location));
                 assert_eq!(out, vec![200; to.0 * to.1]);
             }
         }
@@ -199,7 +205,7 @@ mod tests {
     #[test]
     fn cosited_samples_are_kept_and_the_ones_between_are_spline36() {
         let plane = [0, 0, 0, 100, 0, 0];
-        let out = upsample_plane(&plane, (6, 1), (12, 1), 8, ChromaLocation::Left);
+        let out = upsample_plane(&plane, (6, 1), (12, 1), 8, site_of(ChromaLocation::Left));
         assert_eq!(out.iter().step_by(2).copied().collect::<Vec<_>>(), plane);
         // spline36 at half a sample is 0.599, and its negative lobe clips at 0.
         assert_eq!((out[5], out[7], out[3]), (60, 60, 0));
@@ -211,7 +217,7 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_ne_bytes())
             .collect();
-        let out = upsample_plane(&plane, (4, 1), (8, 1), 10, ChromaLocation::Left);
+        let out = upsample_plane(&plane, (4, 1), (8, 1), 10, site_of(ChromaLocation::Left));
         let words = out
             .as_chunks::<2>()
             .0

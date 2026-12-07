@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -68,7 +69,7 @@ def test_every_fixture_decodes_as_its_header_says(path: Path):
         assert pixels.tobytes() == image.tobytes()
 
     converted = image.convert()
-    assert converted.mode in ("L", "LA", "RGB", "RGBA")
+    assert converted.mode in ("L", "LA", "F", "RGB", "RGBA")
     pixels = np.asarray(converted)
     assert pixels.shape == full + ((converted.channels,) if converted.channels > 1 else ())
     if image.mode == "P":
@@ -134,7 +135,7 @@ def test_exif_does_not_ask_for_a_second_rotation():
 def test_float_output(name: str):
     path = FIXTURES / name
     plain = gambaran.open(path).convert()
-    image = gambaran.open(path).convert(float32=True)
+    image = gambaran.open(path).convert(bit_depth=32)
     pixels = np.asarray(image)
     assert (pixels.dtype, image.is_float, image.bit_depth) == (np.float32, True, 32)
     white = 1 if plain.is_float else (1 << plain.bit_depth) - 1
@@ -152,6 +153,128 @@ def test_lossy_webp_stays_yuv_and_converts_to_the_right_colours(alpha: int):
     assert np.asarray(image.planes[0])[0, 0] == 235
     pixels = np.asarray(image.convert())[0, 0]
     assert pixels.tolist() == [255, 255, 255, alpha][: len(mode)]
+
+
+SOURCES = [
+    "alpha-la8.png",
+    "png-palette8.png",
+    "tiff-cmyk8.tiff",
+    "tiff-cmyk16.tiff",
+    "av2-yuv420p10.avif",
+    "alpha-rgba8.heic",
+    "tiff-gray32f-ramp.tiff",
+    "animation.gif",
+    "orientation-heic-rot-90.heic",
+]
+MODES = ["L", "LA", "F", "RGB", "RGBA", "CMYK", "CMYKA", "YUV", "YUVA"]
+
+
+def shapes(image: gambaran.Image) -> list[tuple[int, ...]]:
+    return [np.asarray(plane).shape for plane in image.planes]
+
+
+@pytest.mark.parametrize("name", SOURCES)
+@pytest.mark.parametrize("mode", MODES)
+def test_every_mode_from_every_kind_of_source(name: str, mode: Any):
+    source = gambaran.open(FIXTURES / name)
+    image = source.convert(mode)
+    assert (image.mode, image.size) == (mode, source.size)
+    full = (image.height, image.width)
+    if mode.startswith("YUV"):
+        assert [shape[0] <= full[0] and shape[1] <= full[1] for shape in shapes(image)] == [True] * image.channels
+    else:
+        assert shapes(image) == [full + ((image.channels,) if image.channels > 1 else ())]
+    # a converted image converts again, from what it holds now
+    assert image.convert("RGB").size == source.size
+
+
+@pytest.mark.parametrize("bit_depth", [8, 10, 12, 16, 32])
+def test_bit_depths(bit_depth: Literal[8, 10, 12, 16, 32]):
+    image = gambaran.open(FIXTURES / "av2-yuv420p10.avif").convert("RGB", bit_depth=bit_depth)
+    expected = np.float32 if bit_depth == 32 else np.uint16 if bit_depth > 8 else np.uint8
+    assert (image.bit_depth, np.asarray(image).dtype) == (bit_depth, expected)
+
+
+def rgb_image(width: int = 16, height: int = 8) -> gambaran.Image:
+    pixels = np.random.default_rng(0).integers(0, 256, (height, width, 3), np.uint8)
+    data = BytesIO()
+    Image.fromarray(pixels, "RGB").save(data, "png")
+    return gambaran.open(data.getvalue())
+
+
+@pytest.mark.parametrize(("matrix", "kr", "kb"), [("bt601", 0.299, 0.114), ("bt709", 0.2126, 0.0722)])
+@pytest.mark.parametrize("full_range", [True, False])
+def test_rgb_to_yuv_follows_the_equations(matrix: Literal["bt601", "bt709"], kr: float, kb: float, full_range: bool):
+    source = rgb_image()
+    image = source.convert("YUV", matrix=matrix, full_range=full_range)
+    assert image.cicp is not None
+    assert (image.subsampling, image.cicp[3]) == ("4:4:4", full_range)
+    r, g, b = np.moveaxis(np.asarray(source) / 255, -1, 0)
+    y = kr * r + (1 - kr - kb) * g + kb * b
+    planes = [y, (b - y) / (2 - 2 * kb), (r - y) / (2 - 2 * kr)]
+    scale = [255, 255, 255] if full_range else [219, 224, 224]
+    offset = [0, 128, 128] if full_range else [16, 128, 128]
+    for plane, ideal, size, zero in zip(image.planes, planes, scale, offset, strict=True):
+        assert np.abs(np.asarray(plane) - np.clip(ideal * size + zero, 0, 255)).max() <= 1.5
+
+
+def test_yuv_to_yuv_keeps_the_luma_and_changes_only_what_was_asked():
+    source = rgb_image().convert("YUV", subsampling="4:2:0", matrix="bt709")
+    assert source.subsampling == "4:2:0"
+    deeper = source.convert("YUV", bit_depth=10)
+    assert deeper.cicp is not None
+    assert (deeper.subsampling, deeper.cicp[2], deeper.bit_depth) == ("4:2:0", 1, 10)
+    expected = np.rint(np.asarray(source.planes[0], np.float64) * 1023 / 255)
+    assert np.array_equal(np.asarray(deeper.planes[0]), expected)
+    wider = source.convert("YUV", subsampling="4:4:4")
+    assert np.array_equal(np.asarray(wider.planes[0]), np.asarray(source.planes[0]))
+    assert shapes(wider) == [(8, 16)] * 3
+
+
+def test_odd_sizes_are_not_subsampled():
+    image = rgb_image(15, 8).convert("YUV", subsampling="4:2:0")
+    assert (image.subsampling, shapes(image)) == ("4:4:4", [(8, 15)] * 3)
+
+
+def test_gray_and_cmyk_follow_pillow():
+    source = rgb_image()
+    pillow = Image.fromarray(np.asarray(source), "RGB")
+    gray = np.asarray(source.convert("L"), np.int16)
+    assert np.abs(gray - np.asarray(pillow.convert("L"), np.int16)).max() <= 1
+    floats = np.asarray(source.convert("F"))
+    assert np.abs(floats * 255 - np.asarray(pillow.convert("F"))).max() <= 0.01
+    assert np.array_equal(np.asarray(source.convert("CMYK")), np.asarray(pillow.convert("CMYK")))
+
+
+def test_conversions_do_not_bring_colour_back():
+    pixels = np.asarray(rgb_image().convert("L").convert("RGB"))
+    assert np.array_equal(pixels[..., 0], pixels[..., 1])
+    assert np.array_equal(pixels[..., 0], pixels[..., 2])
+
+
+def test_a_profile_is_dropped_when_it_stops_describing_the_pixels():
+    source = gambaran.open(FIXTURES / "webp-icc.webp")
+    assert source.convert("RGB").icc_profile == source.icc_profile is not None
+    assert source.convert("L").icc_profile is None
+    assert source.convert("CMYK").icc_profile is None
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs", "message"),
+    [
+        (("P",), {}, "palette"),
+        (("HSV",), {}, "unknown mode"),
+        (("RGB",), {"bit_depth": 9}, "bit_depth"),
+        (("F",), {"bit_depth": 8}, "float"),
+        (("YUV",), {"bit_depth": 16}, "8, 10 or 12"),
+        (("RGB",), {"matrix": "bt709"}, "YUV only"),
+        (("YUV",), {"subsampling": "4:1:1"}, "subsampling"),
+        (("YUV",), {"matrix": "bt1886"}, "matrix"),
+    ],
+)
+def test_conversions_that_are_refused(args: tuple, kwargs: dict, message: str):
+    with pytest.raises(ValueError, match=message):
+        rgb_image().convert(*args, **kwargs)
 
 
 def test_bytes_and_paths_give_the_same_pixels():

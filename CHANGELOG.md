@@ -3,8 +3,9 @@
 ## [Unreleased]
 
 - first version: `gambaran.open`, lazy decoding, animation frames and the buffer protocol.
-- pixels keep the file's layout (YUV planes, CMYK, palette); `Image.convert()`
-  gives gray or RGB, optionally as `float32`.
+- pixels keep the file's layout (YUV planes, CMYK, palette).
+- `Image.convert(mode, bit_depth=, subsampling=, matrix=, full_range=)` converts
+  between gray, RGB, CMYK and YUV; float gray is mode `F`.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.
 - the decoder crates moved here from `vs-imageseqs`. `libheif` is gone: HEIC is

@@ -1,5 +1,7 @@
 //! gambaran native module: open an image, read its header, decode on demand.
 
+mod convert;
+
 use std::{
     ffi::{CStr, c_int, c_void},
     path::PathBuf,
@@ -16,10 +18,12 @@ use gambaran_dasar::{
     pixel::{ColorFamily, SampleType, alpha_channel},
     raster::{Picture, Raster, native_subsampling},
 };
+
+use crate::convert::{Layout, Space, Target};
 use pyo3::{
     buffer::PyBuffer,
     create_exception,
-    exceptions::{PyBufferError, PyException, PyIndexError, PyOSError, PyTypeError},
+    exceptions::{PyBufferError, PyException, PyIndexError, PyOSError, PyTypeError, PyValueError},
     ffi,
     prelude::*,
     types::{PyBytes, PyDict, PyTuple},
@@ -115,86 +119,114 @@ impl Plane {
     }
 }
 
-/// What the pixels of an image hold.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// Interleaved gray or RGB, with any alpha last.
-    Direct,
-    Palette,
-    Cmyk,
-    Yuv,
-}
-
 struct Loaded {
     planes: Vec<Py<Plane>>,
     palette: Option<Py<Plane>>,
     cicp: Option<Cicp>,
+    site: (f64, f64),
 }
 
-/// An opened image, or one frame of an animation. Pixels are decoded on first
-/// use and never change afterwards.
+impl Loaded {
+    fn new(
+        py: Python<'_>,
+        planes: Vec<Raster>,
+        palette: Option<Raster>,
+        cicp: Option<Cicp>,
+        site: (f64, f64),
+    ) -> PyResult<Self> {
+        Ok(Self {
+            planes: planes
+                .into_iter()
+                .map(|plane| Plane::new(py, plane))
+                .collect::<PyResult<_>>()?,
+            palette: palette.map(|palette| Plane::new(py, palette)).transpose()?,
+            cicp,
+            site,
+        })
+    }
+}
+
+/// An opened image, one frame of an animation, or the result of a conversion.
+/// Pixels are decoded on first use and never change afterwards.
 #[pyclass(frozen, module = "gambaran")]
 struct Image {
     segment: Segment,
     index: usize,
     /// Whether the file's orientation was asked for.
     upright: bool,
-    /// What [`Image::convert`] asked for: gray or RGB, as `float32` if true.
-    converted: Option<bool>,
+    /// What a converted image holds; its pixels are loaded from the start.
+    converted: Option<Layout>,
     loaded: OnceLock<Loaded>,
 }
 
 impl Image {
-    fn new(segment: Segment, index: usize, upright: bool, converted: Option<bool>) -> Self {
+    fn new(segment: Segment, index: usize, upright: bool) -> Self {
         Self {
             segment,
             index,
             upright,
-            converted,
+            converted: None,
             loaded: OnceLock::new(),
         }
     }
 
-    fn kind(&self) -> Kind {
+    /// What the file holds, as its header states it.
+    fn file_layout(&self) -> Layout {
         let info = &self.segment.info;
-        if self.converted.is_some() {
-            Kind::Direct
-        } else if matches!(
-            info.original_color_type,
-            SourceColorType::Cmyk8 | SourceColorType::Cmyk16
-        ) {
-            Kind::Cmyk
+        let space = if is_cmyk(info.original_color_type) {
+            Space::Cmyk
         } else if info.original_color_type == SourceColorType::Palette && !self.segment.animated {
             // Animation frames are composed, and the canvas has no palette.
-            Kind::Palette
-        } else if info.format.color_family() == ColorFamily::Yuv {
-            Kind::Yuv
+            Space::Palette
         } else {
-            Kind::Direct
+            match info.format.color_family() {
+                ColorFamily::Yuv => Space::Yuv,
+                ColorFamily::Gray => Space::Gray,
+                ColorFamily::Rgb => Space::Rgb,
+            }
+        };
+        let float = info.format.sample_type() == SampleType::Float;
+        let depth = match space {
+            Space::Palette => 8,
+            _ if float => 32,
+            _ => info.format.bits_per_sample() as u8,
+        };
+        let mut sub = (0, 0);
+        if space == Space::Yuv {
+            sub = native_subsampling(info.format, info.width, info.height);
+            if info.transform.transposes() {
+                sub = (sub.1, sub.0);
+            }
+        }
+        Layout {
+            space,
+            alpha: alpha_channel(info.color_type).is_some(),
+            depth,
+            sub,
+            cicp: info.cicp,
+            site: (0.0, 0.5),
         }
     }
 
-    fn alpha(&self) -> bool {
-        alpha_channel(self.segment.info.color_type).is_some()
+    fn layout(&self) -> Layout {
+        self.converted.unwrap_or_else(|| self.file_layout())
     }
 
     fn count(&self) -> usize {
-        let alpha = usize::from(self.alpha());
-        match self.kind() {
-            Kind::Palette => 1,
-            Kind::Cmyk => 4 + alpha,
-            Kind::Yuv => 3 + alpha,
-            Kind::Direct if self.segment.info.format.color_family() == ColorFamily::Gray => {
-                1 + alpha
-            }
-            Kind::Direct => 3 + alpha,
-        }
+        let layout = self.layout();
+        let colour = match layout.space {
+            Space::Palette => return 1,
+            Space::Gray => 1,
+            Space::Rgb | Space::Yuv => 3,
+            Space::Cmyk => 4,
+        };
+        colour + usize::from(layout.alpha)
     }
 
     fn decode(&self) -> Result<Picture, ImgSeqError> {
         let info = &self.segment.info;
-        let kind = self.kind();
-        let demand = if matches!(kind, Kind::Palette | Kind::Cmyk) {
+        let space = self.file_layout().space;
+        let demand = if matches!(space, Space::Palette | Space::Cmyk) {
             Demand::RAW
         } else {
             Demand::ALL
@@ -203,26 +235,14 @@ impl Image {
             Some(decoder) => decoder.presentation(self.index)?,
             None => gambaran_kerangka::decode(info, demand)?,
         };
-        let picture = if let Some(float32) = self.converted {
-            let mut raster = Raster::from_decoded(decoded, info.cicp, info.chroma_location)?;
-            if float32 {
-                raster = raster.into_float()?;
-            }
-            Picture {
-                planes: vec![raster],
-                palette: None,
-                cicp: None,
-            }
-        } else {
-            Picture::native(decoded, info.cicp, info.chroma_location)?
-        };
+        let picture = Picture::native(decoded, info.cicp, info.chroma_location)?;
         // The header is what the caller has already been told.
-        let planes = if kind == Kind::Yuv { self.count() } else { 1 };
+        let planes = if space == Space::Yuv { self.count() } else { 1 };
         let matches = picture.planes.len() == planes
-            && picture.palette.is_some() == (kind == Kind::Palette)
+            && picture.palette.is_some() == (space == Space::Palette)
             && picture.planes.first().is_some_and(|first| {
                 (first.width, first.height) == self.segment.output_size()
-                    && (kind == Kind::Yuv || first.channels == self.count())
+                    && (space == Space::Yuv || first.channels == self.count())
             });
         if !matches {
             return Err(ImgSeqError::new(format!(
@@ -238,20 +258,85 @@ impl Image {
             return Ok(loaded);
         }
         let picture = py.detach(|| self.decode()).map_err(error)?;
-        let loaded = Loaded {
-            planes: picture
-                .planes
-                .into_iter()
-                .map(|plane| Plane::new(py, plane))
-                .collect::<PyResult<_>>()?,
-            palette: picture
-                .palette
-                .map(|palette| Plane::new(py, palette))
-                .transpose()?,
-            cicp: picture.cicp,
-        };
+        let loaded = Loaded::new(
+            py,
+            picture.planes,
+            picture.palette,
+            picture.cicp,
+            picture.site,
+        )?;
         Ok(self.loaded.get_or_init(|| loaded))
     }
+}
+
+fn is_cmyk(source: SourceColorType) -> bool {
+    matches!(source, SourceColorType::Cmyk8 | SourceColorType::Cmyk16)
+}
+
+/// Turns the arguments of `convert()` into what to convert to.
+fn target_of(
+    mode: Option<&str>,
+    bit_depth: Option<u8>,
+    subsampling: Option<&str>,
+    matrix: Option<&str>,
+    full_range: Option<bool>,
+) -> PyResult<Target> {
+    let invalid = |message: String| Err(PyValueError::new_err(message));
+    let (space, alpha) = match mode {
+        None => (None, None),
+        Some("L") => (Some(Space::Gray), Some(false)),
+        Some("LA") => (Some(Space::Gray), Some(true)),
+        Some("F") => (Some(Space::Gray), Some(false)),
+        Some("RGB") => (Some(Space::Rgb), Some(false)),
+        Some("RGBA") => (Some(Space::Rgb), Some(true)),
+        Some("CMYK") => (Some(Space::Cmyk), Some(false)),
+        Some("CMYKA") => (Some(Space::Cmyk), Some(true)),
+        Some("YUV") => (Some(Space::Yuv), Some(false)),
+        Some("YUVA") => (Some(Space::Yuv), Some(true)),
+        Some("P") => {
+            return invalid(
+                "convert() cannot make a palette image: that needs a palette chosen first".into(),
+            );
+        }
+        Some(other) => return invalid(format!("unknown mode {other:?}")),
+    };
+    if !matches!(bit_depth, None | Some(8 | 10 | 12 | 16 | 32)) {
+        return invalid("bit_depth is 8, 10, 12, 16 or 32 (float)".into());
+    }
+    let bit_depth = match (mode, bit_depth) {
+        (Some("F"), None | Some(32)) => Some(32),
+        (Some("F"), _) => return invalid("mode F is always 32-bit float".into()),
+        (_, depth) => depth,
+    };
+    if space == Some(Space::Yuv) {
+        if !matches!(bit_depth, None | Some(8 | 10 | 12)) {
+            return invalid("YUV is 8, 10 or 12 bit".into());
+        }
+    } else if subsampling.is_some() || matrix.is_some() || full_range.is_some() {
+        return invalid("subsampling, matrix and full_range are for YUV only".into());
+    }
+    let sub = match subsampling {
+        None => None,
+        Some("4:2:0") => Some((1, 1)),
+        Some("4:2:2") => Some((1, 0)),
+        Some("4:4:4") => Some((0, 0)),
+        Some(other) => return invalid(format!("unknown subsampling {other:?}")),
+    };
+    let matrix = match matrix {
+        None => None,
+        Some("bt601") => Some(6),
+        Some("bt709") => Some(1),
+        Some("bt2020") => Some(9),
+        Some(other) => return invalid(format!("unknown matrix {other:?}")),
+    };
+    Ok(Target {
+        space,
+        alpha,
+        depth: bit_depth,
+        sub,
+        matrix,
+        full_range,
+    })
 }
 
 #[pymethods]
@@ -273,17 +358,21 @@ impl Image {
         self.segment.output_size()
     }
 
-    /// "L", "LA", "RGB", "RGBA", "P", "CMYK", "CMYKA", "YUV" or "YUVA".
+    /// "L", "LA", "F", "RGB", "RGBA", "P", "CMYK", "CMYKA", "YUV" or "YUVA".
     #[getter]
     fn mode(&self) -> &'static str {
-        let alpha = self.alpha();
-        match self.kind() {
-            Kind::Palette => "P",
-            Kind::Cmyk if alpha => "CMYKA",
-            Kind::Cmyk => "CMYK",
-            Kind::Yuv if alpha => "YUVA",
-            Kind::Yuv => "YUV",
-            Kind::Direct => ["L", "LA", "RGB", "RGBA"][self.count() - 1],
+        let layout = self.layout();
+        match (layout.space, layout.alpha) {
+            (Space::Palette, _) => "P",
+            (Space::Gray, false) if layout.depth == 32 => "F",
+            (Space::Gray, false) => "L",
+            (Space::Gray, true) => "LA",
+            (Space::Rgb, false) => "RGB",
+            (Space::Rgb, true) => "RGBA",
+            (Space::Cmyk, false) => "CMYK",
+            (Space::Cmyk, true) => "CMYKA",
+            (Space::Yuv, false) => "YUV",
+            (Space::Yuv, true) => "YUVA",
         }
     }
 
@@ -295,61 +384,53 @@ impl Image {
     /// "4:2:0", "4:2:2", "4:4:0" or "4:4:4" for YUV, otherwise None.
     #[getter]
     fn subsampling(&self) -> Option<&'static str> {
-        if self.kind() != Kind::Yuv {
-            return None;
-        }
-        let info = &self.segment.info;
-        let (mut across, mut down) = native_subsampling(info.format, info.width, info.height);
-        if info.transform.transposes() {
-            (across, down) = (down, across);
-        }
-        Some(match (across, down) {
+        let layout = self.layout();
+        let name = match layout.sub {
             (1, 1) => "4:2:0",
             (1, 0) => "4:2:2",
             (0, 1) => "4:4:0",
             _ => "4:4:4",
-        })
+        };
+        (layout.space == Space::Yuv).then_some(name)
     }
 
     /// `(primaries, transfer, matrix, full_range)` as H.273 codes, if stated.
     /// Some HEIC files state it only in the stream, which decodes the image.
     #[getter]
     fn cicp(&self, py: Python<'_>) -> PyResult<Option<(u8, u8, u8, bool)>> {
-        let mut cicp = self.segment.info.cicp;
-        if self.kind() == Kind::Yuv && cicp.is_none() {
+        let layout = self.layout();
+        let mut cicp = layout.cicp;
+        if self.converted.is_none() && layout.space == Space::Yuv && cicp.is_none() {
             cicp = self.loaded(py)?.cicp;
         }
         Ok(cicp.map(|c| (c.primaries, c.transfer, c.matrix, c.full_range)))
     }
 
-    /// Bits per sample; above 8 the samples are 16-bit with the value low.
+    /// Bits per sample; 9 to 16 are 16-bit with the value low, 32 is float.
     #[getter]
     fn bit_depth(&self) -> u8 {
-        if self.converted == Some(true) {
-            return 32;
-        }
-        match self.kind() {
-            Kind::Palette => 8,
-            _ => self.segment.info.format.bits_per_sample() as u8,
-        }
+        self.layout().depth
     }
 
     #[getter]
     fn is_float(&self) -> bool {
-        self.converted == Some(true) || self.segment.info.format.sample_type() == SampleType::Float
+        self.layout().depth == 32
     }
 
     /// The embedded ICC profile, if it describes these pixels. Not applied.
     #[getter]
     fn icc_profile<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         let info = &self.segment.info;
-        // A CMYK profile says nothing true about the RGB made from those inks.
-        let converted_inks = self.converted.is_some()
-            && matches!(
-                info.original_color_type,
-                SourceColorType::Cmyk8 | SourceColorType::Cmyk16
-            );
-        let profile = info.icc_profile.as_ref().filter(|_| !converted_inks)?;
+        // A profile is for gray, RGB or inks, and says nothing true about
+        // pixels converted from one of those into another.
+        let family = |space| match space {
+            Space::Gray => Space::Gray,
+            Space::Cmyk => Space::Cmyk,
+            _ => Space::Rgb,
+        };
+        let original = family(self.file_layout().space);
+        let kept = family(self.layout().space) == original;
+        let profile = info.icc_profile.as_ref().filter(|_| kept)?;
         Some(PyBytes::new(py, profile))
     }
 
@@ -374,14 +455,18 @@ impl Image {
         self.segment.info.orientation.to_exif()
     }
 
+    /// A converted image is the one frame it was made from.
     #[getter]
     fn n_frames(&self) -> usize {
-        self.segment.presentations.len()
+        match self.converted {
+            Some(_) => 1,
+            None => self.segment.presentations.len(),
+        }
     }
 
     #[getter]
     fn is_animated(&self) -> bool {
-        self.segment.animated
+        self.converted.is_none() && self.segment.animated
     }
 
     /// Times an animation repeats (0 is forever), if the file says.
@@ -399,32 +484,56 @@ impl Image {
     }
 
     /// Frame `index` of the image, as an image of its own.
-    fn frame(&self, index: usize) -> PyResult<Self> {
-        if index >= self.n_frames() {
+    fn frame(slf: Bound<'_, Self>, index: usize) -> PyResult<Bound<'_, Self>> {
+        let image = slf.get();
+        if index >= image.n_frames() {
             return Err(PyIndexError::new_err("frame index out of range"));
         }
-        Ok(Self::new(
-            self.segment.clone(),
-            index,
-            self.upright,
-            self.converted,
-        ))
+        if image.converted.is_some() {
+            return Ok(slf);
+        }
+        Bound::new(
+            slf.py(),
+            Self::new(image.segment.clone(), index, image.upright),
+        )
     }
 
-    /// This frame as interleaved "L", "LA", "RGB" or "RGBA".
+    /// A new image holding these pixels as `mode`, or as gray or RGB(A).
     ///
-    /// With `float32` the samples are floats and integer white is 1.0. CMYK is
-    /// converted without its profile.
-    #[pyo3(signature = (*, float32 = false))]
-    fn convert(&self, float32: bool) -> Self {
-        // shortcut: decodes again rather than converting what is loaded, add
-        // that when convert() after load() shows up in a profile.
-        Self::new(
-            self.segment.clone(),
-            self.index,
-            self.upright,
-            Some(float32),
-        )
+    /// What is not given is kept from this image. `bit_depth=32` is float.
+    /// `subsampling` ("4:2:0", "4:2:2", "4:4:4"), `matrix` ("bt601", "bt709",
+    /// "bt2020") and `full_range` are for "YUV" and "YUVA"; an odd size stays
+    /// 4:4:4. CMYK is converted without a profile.
+    #[pyo3(signature = (mode = None, *, bit_depth = None, subsampling = None, matrix = None, full_range = None))]
+    fn convert(
+        &self,
+        py: Python<'_>,
+        mode: Option<&str>,
+        bit_depth: Option<u8>,
+        subsampling: Option<&str>,
+        matrix: Option<&str>,
+        full_range: Option<bool>,
+    ) -> PyResult<Self> {
+        let target = target_of(mode, bit_depth, subsampling, matrix, full_range)?;
+        let loaded = self.loaded(py)?;
+        let layout = Layout {
+            cicp: loaded.cicp.or(self.layout().cicp),
+            site: loaded.site,
+            ..self.layout()
+        };
+        let planes: Vec<&Raster> = loaded.planes.iter().map(|p| &p.get().raster).collect();
+        let palette = loaded.palette.as_ref().map(|p| &p.get().raster);
+        let (layout, planes) = py
+            .detach(|| convert::convert(layout, &planes, palette, target))
+            .map_err(error)?;
+        let loaded = Loaded::new(py, planes, None, layout.cicp, layout.site)?;
+        Ok(Self {
+            segment: self.segment.clone(),
+            index: self.index,
+            upright: self.upright,
+            converted: Some(layout),
+            loaded: OnceLock::from(loaded),
+        })
     }
 
     /// Decodes the pixels now instead of on first use.
@@ -443,7 +552,7 @@ impl Image {
     /// The `(entries, 3 or 4)` colour table of a "P" image.
     #[getter]
     fn palette(&self, py: Python<'_>) -> PyResult<Option<Py<Plane>>> {
-        if self.kind() != Kind::Palette {
+        if self.layout().space != Space::Palette {
             return Ok(None);
         }
         Ok(self.loaded(py)?.palette.as_ref().map(|p| p.clone_ref(py)))
@@ -544,7 +653,7 @@ fn open(py: Python<'_>, source: &Bound<'_, PyAny>, apply_orientation: bool) -> P
             )
         })
         .map_err(error)?;
-    Ok(Image::new(segment, 0, apply_orientation, None))
+    Ok(Image::new(segment, 0, apply_orientation))
 }
 
 #[pymodule(gil_used = false)]

@@ -40,7 +40,8 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
 ## pitfalls
 
 - pictures stay in their file's layout (YUV, CMYK, palette) up to Python.
-  `Picture::native` keeps it; `Raster::from_decoded` converts, only on request.
+  `Picture::native` keeps it; `Image.convert()` (`gambaran/src/convert.rs`) is
+  the only thing that changes it.
 - native planes are upsampled to 4:4:4 only for odd sizes (`Picture::native`).
   `yuv_to_rgb` always upsamples. both use spline36 (`upsample.rs`); readers don't.
 - what the probe states (size, format, alpha) must be what the decode produces.

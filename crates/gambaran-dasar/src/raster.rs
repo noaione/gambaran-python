@@ -2,8 +2,8 @@
 //!
 //! Decoders hand pictures out in whichever layout their format holds.
 //! [`Picture::native`] keeps it: YUV stays planar, CMYK stays CMYK and a palette
-//! stays indices. [`Raster::from_decoded`] is the conversion a caller asks for,
-//! into interleaved gray or RGB with alpha last. Both apply the orientation.
+//! stays indices. [`Raster::from_decoded`] makes interleaved gray or RGB with
+//! alpha last. Both apply the orientation.
 
 use crate::{
     color::{ChromaLocation, Cicp},
@@ -15,7 +15,7 @@ use crate::{
         ColorFamily, PixelFormat, PlaneSource, SampleType, Transform, alpha_channel, write_alpha,
         write_decoded_planes, write_planar,
     },
-    upsample::upsample_plane,
+    upsample::{site_of, upsample_plane},
 };
 
 /// An interleaved picture.
@@ -42,6 +42,8 @@ pub struct Picture {
     pub palette: Option<Raster>,
     /// The colour description of YUV samples.
     pub cicp: Option<Cicp>,
+    /// Where the chroma samples of `planes` sit; see [`site_of`].
+    pub site: (f64, f64),
 }
 
 impl Picture {
@@ -75,6 +77,7 @@ impl Picture {
             })
         };
         let mut palette = None;
+        let site = site_of(location.unwrap_or(ChromaLocation::Left));
         let planes = match decoded.pixels {
             Pixels::Indexed {
                 palette: table,
@@ -113,7 +116,6 @@ impl Picture {
                 let depth = format.bits_per_sample() as u8;
                 let (w, h) = (width as usize, height as usize);
                 let upsample = native_subsampling(format, width, height) != format.sub_sampling();
-                let siting = location.unwrap_or(ChromaLocation::Left);
                 colour
                     .into_iter()
                     .enumerate()
@@ -123,12 +125,10 @@ impl Picture {
                         if index == 1 || index == 2 {
                             size = format.plane_dimensions(index, w, h);
                             if upsample {
-                                data = upsample_plane(&data, size, (w, h), depth.into(), siting);
+                                data = upsample_plane(&data, size, (w, h), depth.into(), site);
                                 size = (w, h);
                             }
                         }
-                        // shortcut: mirroring moves chroma siting by half a
-                        // sample; honour the siting if that ever shows.
                         raster(size.0 as u32, size.1 as u32, 1, depth, data)?.transformed(transform)
                     })
                     .collect::<Result<_>>()?
@@ -143,6 +143,7 @@ impl Picture {
             planes,
             palette,
             cicp,
+            site: transform.site(site),
         })
     }
 }
@@ -228,38 +229,6 @@ impl Raster {
             data,
         };
         raster.transformed(transform)
-    }
-
-    /// The same picture as `f32`, integer white becoming 1.0. A float picture is
-    /// returned as it is, values outside 0 to 1 included.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ImgSeqError`] when the wider samples do not fit in memory.
-    pub fn into_float(self) -> Result<Self> {
-        if self.float {
-            return Ok(self);
-        }
-        // shortcut: scales the converted integers, so YUV and CMYK carry that
-        // conversion's rounding; convert in float if resizing needs better.
-        let white = ((1u32 << self.bit_depth) - 1) as f32;
-        let wide = self.bit_depth > 8;
-        let samples = self.data.len() / if wide { 2 } else { 1 };
-        let mut data = buffer(samples.saturating_mul(4))?;
-        for (index, out) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let value = if wide {
-                u16::from_ne_bytes([self.data[index * 2], self.data[index * 2 + 1]])
-            } else {
-                u16::from(self.data[index])
-            };
-            *out = (f32::from(value) / white).to_ne_bytes();
-        }
-        Ok(Self {
-            bit_depth: 32,
-            float: true,
-            data,
-            ..self
-        })
     }
 
     fn transformed(self, transform: Transform) -> Result<Self> {
@@ -424,8 +393,8 @@ fn interleave(
     let mut colour_step = 1;
     if format.color_family() == ColorFamily::Yuv {
         // A file that states no siting is read the way video is.
-        let location = location.unwrap_or(ChromaLocation::Left);
-        colour = vec![yuv_to_rgb(&colour, format, width, height, cicp, location)?];
+        let site = site_of(location.unwrap_or(ChromaLocation::Left));
+        colour = vec![yuv_to_rgb(&colour, format, width, height, cicp, site)?];
         colour_step = 3;
         if alpha.is_none() {
             return Ok((3, colour.remove(0)));

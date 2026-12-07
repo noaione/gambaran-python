@@ -20,7 +20,7 @@ else:
     pixels = np.asarray(image)  # decodes now; read-only
 
 rgb = np.asarray(image.convert())  # gray or RGB(A), whatever the file holds
-floats = np.asarray(image.convert(float32=True))  # same, 0.0 to 1.0
+floats = np.asarray(image.convert(bit_depth=32))  # same, 0.0 to 1.0
 
 for index in range(image.n_frames):
     frame = image.frame(index)
@@ -29,20 +29,18 @@ for index in range(image.n_frames):
 
 ## modes
 
-pixels come out the way the file holds them. `image.convert()` is the only thing
-that changes that, giving `L`, `LA`, `RGB` or `RGBA`. with `float32=True` the
-samples are `float32` with integer white at 1.0; files that are already float
-(EXR, Radiance HDR, float TIFF) keep their values.
+pixels come out the way the file holds them until you ask for something else.
 
 | mode | what you get |
 | --- | --- |
 | `L`, `LA`, `RGB`, `RGBA` | one `(height, width, channels)` buffer |
+| `F` | float gray, `(height, width)` |
 | `CMYK`, `CMYKA` | the inks, 0 meaning none (JPEG, TIFF) |
 | `P` | `(height, width)` indices and `image.palette` (PNG, GIF, BMP, TGA, TIFF, JPEG 2000) |
 | `YUV`, `YUVA` | `image.planes`, plus `image.subsampling` and `image.cicp` (AVIF, HEIC, lossy WebP, YCbCr TIFF, JPEG 2000) |
 
 - `planes` stay subsampled, except that an odd size is upsampled to 4:4:4.
-  `convert()` always upsamples chroma. both use spline36.
+  converting out of YUV upsamples any chroma. both use spline36.
 - JPEG is handed out as RGB, as is a TIFF whose YCbCr matrix has no standard
   code. animation frames of palette and WebP files are composed into RGBA.
 - above 8 bits the samples are `uint16` with the value in the low bits
@@ -50,8 +48,29 @@ samples are `float32` with integer white at 1.0; files that are already float
 - the file's orientation is applied unless you pass `apply_orientation=False`.
   `exif` is adjusted to match, so saving it does not rotate twice.
 - `icc_profile`, `exif` and `dpi` are passed through. the profile is **not**
-  applied, and `convert()` of CMYK ignores it and drops it.
+  applied, and converting between gray, RGB and CMYK drops it.
 - failures raise `gambaran.DecodeError`; file system errors raise `OSError`.
+
+## converting
+
+`convert()` returns a new image. what you leave out is kept from the source.
+
+```python
+image.convert()  # gray or RGB(A), whatever the file holds
+image.convert("RGB", bit_depth=16)
+image.convert("F")  # float gray; bit_depth=32 makes any mode float
+image.convert("CMYK")
+image.convert("YUV", subsampling="4:2:0", bit_depth=10, matrix="bt709", full_range=False)
+```
+
+- modes: `L`, `LA`, `F`, `RGB`, `RGBA`, `CMYK`, `CMYKA`, `YUV`, `YUVA`. not `P`,
+  which needs a palette chosen first.
+- depths: 8, 10, 12, 16 and 32 (float, integer white at 1.0). YUV is 8, 10 or 12.
+- `matrix` is `bt601`, `bt709` or `bt2020`. YUV to YUV with the same matrix does
+  not go through RGB.
+- an odd width or height cannot be subsampled and stays 4:4:4.
+- CMYK is converted with a plain formula, without a profile.
+- chroma is upsampled with spline36 and downsampled by averaging.
 
 ## saving with lukisan
 
