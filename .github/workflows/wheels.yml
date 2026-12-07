@@ -108,6 +108,8 @@ jobs:
       - name: build the wheels
         shell: bash
         run: |
+          # git bash has a unix `link` ahead of msvc's, which sits next to cl.
+          if [ "$RUNNER_OS" = "Windows" ]; then PATH="$(dirname "$(which cl)"):$PATH"; fi
           uv python install 3.12 3.14t 3.15
           cd crates/gambaran
           uvx maturin build --release --locked --out ../../dist \

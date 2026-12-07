@@ -87,6 +87,8 @@ jobs:
         # uv puts the venv in VIRTUAL_ENV, which maturin develop needs, and finds
         # its programs on every platform.
         run: |
+          # git bash has a unix `link` ahead of msvc's, which sits next to cl.
+          if [ "$RUNNER_OS" = "Windows" ]; then PATH="$(dirname "$(which cl)"):$PATH"; fi
           run="uv run --no-project --python ../../.venv"
           $run ruff check src-maturin tests
           $run ruff format --check src-maturin tests
