@@ -629,6 +629,12 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     reader
         .next_frame(&mut buffer)
         .map_err(|error| image_error("decode", label, error))?;
+    // The file's sixteen bit samples are big endian.
+    if color_type.bytes_per_sample() == 2 {
+        for sample in buffer.as_chunks_mut::<2>().0 {
+            *sample = u16::from_be_bytes(*sample).to_ne_bytes();
+        }
+    }
     let read = read_started.elapsed();
     Ok(Some(DecodedImage {
         width: info.width,
