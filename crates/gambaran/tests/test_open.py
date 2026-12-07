@@ -907,3 +907,12 @@ def test_errors():
         gambaran.open(b"not an image at all")
     with pytest.raises(TypeError):
         gambaran.open(1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("unit", "dpi"), [(1, 300.0), (2, 762.0), (0, None)])
+def test_jpeg_density_from_the_jfif_header(unit: int, dpi: float | None):
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8)).save(buffer, "JPEG", dpi=(300, 300))
+    data = bytearray(buffer.getvalue())
+    data[13] = unit
+    assert gambaran.open(bytes(data)).dpi == (dpi and (dpi, dpi))

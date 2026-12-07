@@ -122,6 +122,23 @@ fn open_stream<'a>(
     Ok(file)
 }
 
+/// The density of the JFIF header, which the format puts right after the start
+/// marker. `zune-jpeg` skips it.
+fn jfif_dpi(start: &[u8; 18]) -> Option<(f64, f64)> {
+    if start[2..4] != [0xff, 0xe0] || &start[6..11] != b"JFIF\0" {
+        return None;
+    }
+    // 1 is dots an inch and 2 dots a centimetre; 0 states only an aspect ratio.
+    let inch = match start[13] {
+        1 => 1.0,
+        2 => 2.54,
+        _ => return None,
+    };
+    let across = u16::from_be_bytes([start[14], start[15]]);
+    let down = u16::from_be_bytes([start[16], start[17]]);
+    (across > 0 && down > 0).then(|| (f64::from(across) * inch, f64::from(down) * inch))
+}
+
 /// Probes `source` without decoding its picture.
 ///
 /// Returns `None` for a file this module does not read, which is what leaves a
@@ -145,8 +162,13 @@ pub fn image_info(
     ) {
         return Ok(None);
     }
+    let mut start = [0; 18];
+    let jfif = std::io::Read::read_exact(open_stream(file, label)?, &mut start)
+        .ok()
+        .and_then(|()| jfif_dpi(&start));
     let decoder = read_headers(open_stream(file, label)?, label)?;
-    let header = header(&decoder, label)?;
+    let mut header = header(&decoder, label)?;
+    header.dpi = header.dpi.or(jfif);
     Ok(Some(info(source, &header, apply_rotation)))
 }
 
@@ -206,20 +228,7 @@ fn header<T: ZByteReaderTrait>(decoder: &JpegDecoder<T>, path: &Path) -> Result<
         .as_deref()
         .and_then(orientation_of)
         .unwrap_or(Orientation::NoTransforms);
-    let jfif_dpi = decoder.info().and_then(|info| {
-        if info.x_density == 0 || info.y_density == 0 {
-            return None;
-        }
-        match info.pixel_density {
-            1 => Some((f64::from(info.x_density), f64::from(info.y_density))),
-            2 => Some((
-                f64::from(info.x_density) * 2.54,
-                f64::from(info.y_density) * 2.54,
-            )),
-            _ => None,
-        }
-    });
-    let dpi = exif.as_deref().and_then(dpi_of).or(jfif_dpi);
+    let dpi = exif.as_deref().and_then(dpi_of);
 
     Ok(Header {
         width,

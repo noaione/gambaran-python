@@ -13,6 +13,7 @@
   black point compensation and moxcms's options.
 - `LAB` and `XYZ` modes from `icc_transform`.
 - `Image.hasalpha`.
+- fixed: `Image.dpi` was None for a JPEG that states it only in its JFIF header.
 - every page of a multi-page TIFF, by `Image.n_frames` and `Image.frame`.
 - HEIC image sequences.
 - compressed and tiled palette TIFFs.
