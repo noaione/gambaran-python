@@ -81,3 +81,16 @@ def test_a_damaged_heic_sequence_is_refused():
     with pytest.raises(gambaran.DecodeError):
         for index in range(image.n_frames):
             image.frame(index).load()
+
+
+@pytest.mark.parametrize("name", ["lzw", "predictor", "packbits", "tiled", "pages"])
+def test_compressed_and_tiled_palettes(name: str):
+    path = PAGES.parent / f"tiff-palette-{name}.tiff"
+    image = gambaran.open(path)
+    with Image.open(path) as reference:
+        # Later pages first, which walks to them rather than starting there.
+        for index in reversed(range(image.n_frames)):
+            reference.seek(index)
+            page = image.frame(index)
+            assert page.mode == "P"
+            np.testing.assert_array_equal(np.asarray(page.convert("RGB")), np.asarray(reference.convert("RGB")))

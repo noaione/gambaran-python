@@ -1717,15 +1717,14 @@ fn palette_indices<R: std::io::Read + std::io::Seek>(
     height: u32,
     bits: u8,
 ) -> Result<Vec<u16>> {
-    let compression = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::Compression)
-        .unwrap_or(1);
-    if compression != 1 {
-        return Err(image_error(
-            "decode",
-            path,
-            format!("a palette compressed with {compression} is not one this reader decodes"),
-        ));
+    // Plain strips are read here; anything compressed or tiled is the crate's.
+    if compression_of(decoder) != 1
+        || decoder
+            .find_tag(tiff::tags::Tag::TileOffsets)
+            .is_ok_and(|tag| tag.is_some())
+    {
+        let page = decoder.ifd_pointer().map(|pointer| pointer.0);
+        return packed_indices(data, page, path, width, height, bits);
     }
     let offsets = tag_numbers(decoder, tiff::tags::Tag::StripOffsets, path, "decode")?;
     let counts = tag_numbers(decoder, tiff::tags::Tag::StripByteCounts, path, "decode")?;
@@ -1805,6 +1804,87 @@ fn palette_indices<R: std::io::Read + std::io::Seek>(
 /// specification gives a one bit fax. The caller sized the row to hold every
 /// index, so the reads below are inside it and a row that was shorter would read
 /// as zero rather than panicking.
+/// The indices of a palette page the crate has to unpack. It reads no palettes,
+/// but they are stored exactly as gray is, so it is given a copy of the file in
+/// which this page calls itself gray.
+fn packed_indices(
+    data: &[u8],
+    page: Option<u64>,
+    path: &Path,
+    width: u32,
+    height: u32,
+    bits: u8,
+) -> Result<Vec<u16>> {
+    let broken = || image_error("decode", path, "the palette page cannot be found again");
+    let at = page
+        .and_then(|page| photometric_at(data, page))
+        .ok_or_else(broken)?;
+    let mut gray = data.to_vec();
+    // 1 is BlackIsZero, in the file's own byte order.
+    let one = if data.starts_with(b"II") {
+        [1, 0]
+    } else {
+        [0, 1]
+    };
+    gray.get_mut(at..at + 2)
+        .ok_or_else(broken)?
+        .copy_from_slice(&one);
+    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(gray))
+        .map_err(|error| image_error("decode", path, error))?;
+    // Walk to the same directory: the first was read on opening.
+    while decoder.ifd_pointer().map(|pointer| pointer.0) != page {
+        decoder
+            .next_image()
+            .map_err(|error| image_error("decode", path, error))?;
+    }
+    let tiff::decoder::DecodingResult::U8(packed) = decoder
+        .read_image()
+        .map_err(|error| image_error("decode", path, error))?
+    else {
+        return Err(image_error("decode", path, "the indices are not bytes"));
+    };
+    // A row of indices is padded to a byte boundary.
+    let row_bytes = (width as usize * usize::from(bits)).div_ceil(8);
+    if row_bytes == 0 || packed.len() != row_bytes * height as usize {
+        return Err(image_error(
+            "decode",
+            path,
+            "the page holds a different number of indices than it states",
+        ));
+    }
+    let mut indices = Vec::new();
+    for row in packed.chunks_exact(row_bytes) {
+        unpack_row(row, width as usize, bits, &mut indices);
+    }
+    Ok(indices)
+}
+
+/// Where the value of the photometric tag sits in the directory at `ifd`.
+fn photometric_at(data: &[u8], ifd: u64) -> Option<usize> {
+    let little = data.starts_with(b"II");
+    let number = |at: usize, size: usize| -> Option<u64> {
+        let bytes = data.get(at..at.checked_add(size)?)?;
+        let add = |value: u64, byte: &u8| value << 8 | u64::from(*byte);
+        Some(if little {
+            bytes.iter().rev().fold(0, add)
+        } else {
+            bytes.iter().fold(0, add)
+        })
+    };
+    // BigTIFF has a wider count and wider entries.
+    let (count_size, entry, value) = if number(2, 2)? == 43 {
+        (8, 20, 12)
+    } else {
+        (2, 12, 8)
+    };
+    let start = usize::try_from(ifd).ok()?;
+    let count = usize::try_from(number(start, count_size)?).ok()?;
+    (0..count.min(data.len() / entry))
+        .map(|index| start + count_size + index * entry)
+        .find(|&at| number(at, 2) == Some(262))
+        .map(|at| at + value)
+}
+
 fn unpack_row(row: &[u8], width: usize, bits: u8, out: &mut Vec<u16>) {
     let bits = u32::from(bits);
     let mut at = 0usize;
