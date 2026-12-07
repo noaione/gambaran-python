@@ -46,4 +46,5 @@ pub mod pnm;
 pub mod qoi;
 pub mod tga;
 pub mod tiff;
+mod tiff_plain;
 pub mod webp;

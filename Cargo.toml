@@ -54,6 +54,12 @@ png = { git = "https://github.com/image-rs/image-png.git", rev = "b2f10c6a7e3127
     "zlib-rs"
 ] }
 tiff = { version = "0.11.3", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"] }
+# TIFF compressions and layouts the tiff crate does not read
+weezl = "0.1.12"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", "xz"] }
+hayro-ccitt = "0.6.0"
 exr = "1.74.3"
 # HEIC (HEVC) stills
 hpvcd = { git = "https://github.com/awxkee/hpvcd.git", rev = "01f3e740241275f2b7fb154d0f86672811bc9a40", default-features = false, features = [

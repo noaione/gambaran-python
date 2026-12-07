@@ -16,6 +16,9 @@
 - every page of a multi-page TIFF, by `Image.n_frames` and `Image.frame`.
 - HEIC image sequences.
 - compressed and tiled palette TIFFs.
+- TIFF with fax G3, Zstandard or LZMA, tiled LZW, planar tiles, and compressed
+  or tiled YCbCr.
+- fixed: TIFF with a reversed bit order (`FillOrder=2`) decoded to wrong pixels.
 - `from_array`, `new`, `merge` and `join`; `Image.crop`, `rot`, `flip`, `lut`,
   `histogram`, `extrema`, `channel`, `flatten`, `paste` and `embed`.
 - the `area` kernel is now the exact area average.

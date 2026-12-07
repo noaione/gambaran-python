@@ -11,6 +11,11 @@ description = "Image and animated sequence decoders for gambaran-dasar"
 [dependencies]
 gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.1" }
 tiff.workspace = true
+weezl.workspace = true
+flate2.workspace = true
+ruzstd.workspace = true
+lzma-rust2.workspace = true
+hayro-ccitt.workspace = true
 exr.workspace = true
 hpvcd.workspace = true
 jxl.workspace = true

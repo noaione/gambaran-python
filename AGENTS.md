@@ -61,6 +61,8 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
   `genga-python`: don't add them here.
 - only `gainforge`'s curves are used, on linear light; see
   `docs/implementation.md` before changing `tone.rs`.
+- the `tiff` crate reads a reversed bit order as wrong pixels, fails on LZW
+  tiles and panics on planar ones. `formats/tiff_plain.rs` unpacks such pages.
 - do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
   unwind into a Python exception.
 - `hpvcd` does not apply the clean aperture or orientation on its planar path;

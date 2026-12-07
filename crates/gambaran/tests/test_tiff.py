@@ -1,0 +1,68 @@
+"""Pages the `tiff` crate cannot read as they stand.
+
+Each is a lossless rewrite, by `tiffcp`, of a plain file kept beside it.
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import gambaran
+
+FIXTURES = Path(__file__).parents[3] / "tests" / "fixtures"
+
+
+def samples(name: str, page: int = 0):
+    image = gambaran.open(FIXTURES / f"tiff-plain-{name}.tiff").frame(page)
+    return np.asarray(image)
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("gray-reversed", "gray"),
+        ("gray-tiled-lzw", "gray"),
+        ("gray-zstd", "gray"),
+        ("rgb-tiled-lzma", "rgb"),
+        ("rgb-planar-tiles", "rgb"),
+        ("float-planar-tiles", "float"),
+        ("bilevel-rle", "bilevel"),
+        ("bilevel-g3", "bilevel"),
+        ("bilevel-g3-2d", "bilevel"),
+        ("bilevel-g4-reversed", "bilevel"),
+    ],
+)
+def test_rewritten_pages_match_their_source(name: str, source: str):
+    got, want = samples(name), samples(source)
+    assert got.dtype == want.dtype
+    np.testing.assert_array_equal(got, want)
+
+
+def test_a_later_page_is_rewritten_too():
+    assert gambaran.open(FIXTURES / "tiff-plain-gray-pages.tiff").n_frames == 2
+    for page in (0, 1):
+        np.testing.assert_array_equal(samples("gray-pages", page), samples("gray"))
+
+
+def test_tiled_and_compressed_ycbcr():
+    tiled = gambaran.open(FIXTURES / "tiff-plain-ycbcr-tiled.tiff")
+    plain = gambaran.open(FIXTURES / "tiff-ycbcr-420.tiff")
+    for got, want in zip(tiled.planes, plain.planes, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize("name", ["gray-tiled-lzw", "gray-zstd", "bilevel-g3"])
+def test_a_damaged_page_is_refused(name: str):
+    data = (FIXTURES / f"tiff-plain-{name}.tiff").read_bytes()
+    # Zeroes the chunks and leaves the header and the directory at the end.
+    directory = int.from_bytes(data[4:8], "little")
+    broken = data[:8] + bytes(directory - 8) + data[directory:]
+    with pytest.raises(gambaran.DecodeError):
+        gambaran.open(broken).load()
+
+
+def test_a_zstandard_page():
+    # Written to stand for a compression nothing read.
+    image = gambaran.open(FIXTURES / "tiff-webp-unknown.tiff")
+    assert np.asarray(image)[0, 0].tolist() == [10, 20, 30]

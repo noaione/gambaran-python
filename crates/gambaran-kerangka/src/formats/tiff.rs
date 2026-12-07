@@ -217,7 +217,7 @@ fn layout_of<R: std::io::Read + std::io::Seek>(
     let compression = compression_of(decoder);
     if !matches!(
         compression,
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 32773 | 32946 | WEBP_COMPRESSION
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 32773 | 32946 | 34925 | 50000 | WEBP_COMPRESSION
     ) {
         return Err(image_error(
             action,
@@ -549,7 +549,14 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
     let compression = decoder
         .get_tag_unsigned::<u16>(tiff::tags::Tag::Compression)
         .unwrap_or(1);
-    if !matches!(compression, 1 | 6 | 7) {
+    // Anything but JPEG is unpacked into plain units, which the predictor would
+    // still have to be taken off, and is not.
+    let predicted = decoder
+        .get_tag_unsigned::<u16>(tiff::tags::Tag::Predictor)
+        .unwrap_or(1)
+        != 1;
+    let unpacked = matches!(compression, 5 | 8 | 32773 | 32946 | 34925 | 50000) && !predicted;
+    if !matches!(compression, 1 | 6 | 7) && !unpacked {
         return Err(image_error(
             action,
             path,
@@ -1082,6 +1089,15 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             .seek_to_image(page)
             .map_err(|error| image_error("decode", label, error))?;
     }
+    // A page the crate cannot read as it stands is read from a copy that has it
+    // unpacked, as that copy's only page.
+    let rewritten = super::tiff_plain::plain(&mut decoder, &data, label)?;
+    let data: &[u8] = rewritten.as_deref().unwrap_or(&data);
+    let mut decoder = match &rewritten {
+        Some(_) => tiff::decoder::Decoder::new(std::io::Cursor::new(data))
+            .map_err(|error| image_error("decode", label, error))?,
+        None => decoder,
+    };
     let (width, height) = decoder
         .dimensions()
         .map_err(|error| image_error("decode", label, error))?;
@@ -1103,7 +1119,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // A page whose coefficients name no matrix VapourSynth can name is converted
     // to rgb here, because a frame of planes nothing can label is of no use.
     if let (Some((horiz, vert)), None) = (layout.ycbcr, layout.cicp) {
-        let planes = ycbcr_planes(&mut decoder, &data, label, width, height, horiz, vert)?;
+        let planes = ycbcr_planes(&mut decoder, data, label, width, height, horiz, vert)?;
         let coefficients = tag_fractions(&mut decoder, 529, label, "decode")?;
         let buffer = ycbcr_to_rgb(
             &planes,
@@ -1132,7 +1148,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         });
     }
     if let Some((horiz, vert)) = layout.ycbcr {
-        let planes = ycbcr_planes(&mut decoder, &data, label, width, height, horiz, vert)?;
+        let planes = ycbcr_planes(&mut decoder, data, label, width, height, horiz, vert)?;
         return Ok(DecodedImage {
             width,
             height,
@@ -1158,7 +1174,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         && demand.preserve_palette
         && bits <= 8
     {
-        let pixels = palette_indexed(&mut decoder, &data, label, width, height, bits)?;
+        let pixels = palette_indexed(&mut decoder, data, label, width, height, bits)?;
         let read = read_started.elapsed();
         return Ok(DecodedImage {
             width,
@@ -1176,9 +1192,9 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         });
     }
     let mut buffer = if let Some(bits) = layout.palette {
-        palette_buffer(&mut decoder, &data, label, width, height, bits)?
+        palette_buffer(&mut decoder, data, label, width, height, bits)?
     } else if compression_of(&mut decoder) == WEBP_COMPRESSION {
-        webp_buffer(&mut decoder, &data, label, width, height, layout.channels)?
+        webp_buffer(&mut decoder, data, label, width, height, layout.channels)?
     } else {
         // Every plane, not the first one: see the note at the head of the file.
         let mut result = match (layout.sample_bytes, layout.float) {
@@ -1815,28 +1831,11 @@ fn packed_indices(
     height: u32,
     bits: u8,
 ) -> Result<Vec<u16>> {
-    let broken = || image_error("decode", path, "the palette page cannot be found again");
-    let at = page
-        .and_then(|page| photometric_at(data, page))
-        .ok_or_else(broken)?;
-    let mut gray = data.to_vec();
-    // 1 is BlackIsZero, in the file's own byte order.
-    let one = if data.starts_with(b"II") {
-        [1, 0]
-    } else {
-        [0, 1]
-    };
-    gray.get_mut(at..at + 2)
-        .ok_or_else(broken)?
-        .copy_from_slice(&one);
+    let gray = page
+        .and_then(|page| super::tiff_plain::as_gray(data, page))
+        .ok_or_else(|| image_error("decode", path, "the palette page cannot be rewritten"))?;
     let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(gray))
         .map_err(|error| image_error("decode", path, error))?;
-    // Walk to the same directory: the first was read on opening.
-    while decoder.ifd_pointer().map(|pointer| pointer.0) != page {
-        decoder
-            .next_image()
-            .map_err(|error| image_error("decode", path, error))?;
-    }
     let tiff::decoder::DecodingResult::U8(packed) = decoder
         .read_image()
         .map_err(|error| image_error("decode", path, error))?
@@ -1857,32 +1856,6 @@ fn packed_indices(
         unpack_row(row, width as usize, bits, &mut indices);
     }
     Ok(indices)
-}
-
-/// Where the value of the photometric tag sits in the directory at `ifd`.
-fn photometric_at(data: &[u8], ifd: u64) -> Option<usize> {
-    let little = data.starts_with(b"II");
-    let number = |at: usize, size: usize| -> Option<u64> {
-        let bytes = data.get(at..at.checked_add(size)?)?;
-        let add = |value: u64, byte: &u8| value << 8 | u64::from(*byte);
-        Some(if little {
-            bytes.iter().rev().fold(0, add)
-        } else {
-            bytes.iter().fold(0, add)
-        })
-    };
-    // BigTIFF has a wider count and wider entries.
-    let (count_size, entry, value) = if number(2, 2)? == 43 {
-        (8, 20, 12)
-    } else {
-        (2, 12, 8)
-    };
-    let start = usize::try_from(ifd).ok()?;
-    let count = usize::try_from(number(start, count_size)?).ok()?;
-    (0..count.min(data.len() / entry))
-        .map(|index| start + count_size + index * entry)
-        .find(|&at| number(at, 2) == Some(262))
-        .map(|at| at + value)
 }
 
 fn unpack_row(row: &[u8], width: usize, bits: u8, out: &mut Vec<u16>) {
@@ -3048,13 +3021,9 @@ mod tests {
     /// cannot promise a frame the decode would refuse to produce.
     #[test]
     fn a_ycbcr_page_this_reader_cannot_take_is_refused_at_identify() {
-        for (name, said) in [
-            ("tiff-ycbcr-16bit.tiff", "16"),
-            ("tiff-ycbcr-lzw.tiff", "compressed"),
-        ] {
-            let error = image_info_at(&fixture(name), true, None).expect_err("the page is refused");
-            assert!(error.to_string().contains(said), "{name}: {error}");
-        }
+        let error = image_info_at(&fixture("tiff-ycbcr-16bit.tiff"), true, None)
+            .expect_err("the page is refused");
+        assert!(error.to_string().contains("16"), "{error}");
     }
 
     /// A page whose coefficients name no matrix VapourSynth can name is converted
