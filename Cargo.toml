@@ -24,7 +24,9 @@ thiserror = "2.0.21"
 
 ## Decoders
 # zlib-rs is the faster deflate backend; without it flate2 falls back to miniz_oxide.
-png = { version = "0.18.1", default-features = false, features = ["zlib-rs"] }
+png = { git = "https://github.com/image-rs/image-png.git", rev = "b2f10c6a7e3127d4aaf231f3eae731a33e6eb0bc", default-features = false, features = [
+    "zlib-rs"
+] }
 tiff = { version = "0.11.3", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"] }
 exr = "1.74.3"
 # HEIC (HEVC) stills
