@@ -6,12 +6,15 @@ Without files it makes 12 MP pictures in a temporary directory. Two tasks:
 ``native`` decodes into whatever layout the library prefers, ``rgb`` ends with
 an RGB NumPy array from both, which is the like for like comparison.
 
-Needs a release build (``maturin develop --release``) and a Unix.
+Needs a release build (``maturin develop --release``) and a Unix. JPEG XL is
+compared when ``pillow-jxl-plugin`` is installed.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib.util
 import json
 import resource
 import statistics
@@ -31,6 +34,9 @@ def reader(library: str, task: str):
     """A function that reads one file and returns what has to stay alive."""
     if library == "pillow":
         from PIL import Image
+
+        with contextlib.suppress(ImportError):
+            import pillow_jxl  # pyright: ignore[missing-import] # ruff: ignore[unused-import]
 
         Image.MAX_IMAGE_PIXELS = None
 
@@ -95,6 +101,14 @@ def samples(directory: Path) -> list[Path]:
         ("gif.gif", photo, {}),
         ("bmp.bmp", photo, {}),
     ]
+    if importlib.util.find_spec("pillow_jxl"):
+        import pillow_jxl  # pyright: ignore[missing-import] # ruff: ignore[unused-import]
+
+        files += [
+            ("jxl-lossy.jxl", photo, {"quality": 90, "lossless_jpeg": False}),
+            ("jxl-lossless.jxl", photo, {"lossless": True}),
+            ("jxl-gray.jxl", gray, {"quality": 90}),
+        ]
     for name, image, options in files:
         image.save(directory / name, **options)
     return [directory / name for name, _, _ in files]
