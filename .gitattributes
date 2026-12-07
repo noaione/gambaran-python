@@ -1,0 +1,2 @@
+# test files are compared byte for byte, so no line ending rewrites
+tests/fixtures/** binary

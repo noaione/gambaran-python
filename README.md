@@ -111,6 +111,9 @@ limits:
 needs Rust 1.95 or newer, Python 3.12 or newer, [dav1d](https://code.videolan.org/videolan/dav1d)
 discoverable through `pkg-config`, and `nasm` on x86-64. x86-64 builds require AVX2.
 
+wheels bundle a pinned `dav1d`: `tools/build-dav1d.sh` builds it on Linux and
+macOS, and `tools/setup-windows.ps1` installs it with vcpkg.
+
 ```console
 uv venv .venv
 uv pip install --python .venv maturin pytest numpy

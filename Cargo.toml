@@ -31,7 +31,11 @@ exr = "1.74.3"
 hpvcd = "0.3.6"
 jxl = { version = "0.8.0", default-features = false, features = ["all-simd"] }
 dav1d = { version = "0.12.1", default-features = false }
-tealdust = "=0.1.8"
+tealdust = { version = "0.1.8", default-features = false, features = [
+    "adaptive_cdf",
+    "avx",
+    "sse",
+] }
 hayro-jpeg2000 = { version = "0.5.0", default-features = false, features = ["std", "simd"] }
 zune-core = { version = "0.5.4", default-features = false, features = ["std"] }
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "neon", "x86"] }

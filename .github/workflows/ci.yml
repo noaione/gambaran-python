@@ -23,8 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # windows needs a dav1d build of its own, add it with the release wheels
-        os: [ubuntu-26.04, macos-26]
+        os: [ubuntu-26.04, macos-26, windows-2025]
 
     steps:
       - name: check out source
@@ -42,12 +41,31 @@ jobs:
         uses: astral-sh/setup-uv@v10.4.0
 
       - name: install dav1d and nasm
+        if: runner.os != 'Windows'
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
             brew install dav1d
           else
             sudo apt-get update && sudo apt-get install -y libdav1d-dev nasm
           fi
+
+      - name: install nasm
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+
+      - name: set up msvc
+        if: runner.os == 'Windows'
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+
+      - name: install dav1d with vcpkg
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/setup-windows.ps1
 
       - name: check the formatting
         run: cargo fmt --all -- --check
@@ -64,10 +82,14 @@ jobs:
           uv pip install --python .venv maturin "ruff>=0.17.6" "pyrefly>=1.5.0" "pytest>=9" numpy pillow
 
       - name: lint, build and test the python module
+        shell: bash
         working-directory: crates/gambaran
+        # uv puts the venv in VIRTUAL_ENV, which maturin develop needs, and finds
+        # its programs on every platform.
         run: |
-          ../../.venv/bin/ruff check src-maturin tests
-          ../../.venv/bin/ruff format --check src-maturin tests
-          VIRTUAL_ENV=$PWD/../../.venv ../../.venv/bin/maturin develop --locked
-          ../../.venv/bin/pyrefly check
-          ../../.venv/bin/python -m pytest -q
+          run="uv run --no-project --python ../../.venv"
+          $run ruff check src-maturin tests
+          $run ruff format --check src-maturin tests
+          $run maturin develop --locked
+          $run pyrefly check
+          $run python -m pytest -q

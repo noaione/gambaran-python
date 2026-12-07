@@ -1,0 +1,7 @@
+{
+  "name": "gambaran-native-deps",
+  "version-string": "0.1.0",
+  "dependencies": ["dav1d"],
+  "overrides": [{ "name": "dav1d", "version": "1.5.5" }],
+  "builtin-baseline": "74f5ea45ca78988784b810ad9bbb148ea7ff76d8"
+}

@@ -1,0 +1,120 @@
+# Builds the wheels and keeps them as artifacts. Nothing is published.
+name: wheels
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: wheel ${{ matrix.target.name }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: linux-x86_64, triple: x86_64-unknown-linux-gnu, manylinux: manylinux_2_28, image: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { name: musllinux-x86_64, triple: x86_64-unknown-linux-musl, manylinux: musllinux_1_2, image: quay.io/pypa/musllinux_1_2_x86_64 }
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: build the wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/gambaran
+          target: ${{ matrix.target.triple }}
+          manylinux: ${{ matrix.target.manylinux }}
+          # the pypa image, so that dav1d is built natively for its libc.
+          container: ${{ matrix.target.image }}
+          args: --release --locked --out ../../dist -i python3.12 python3.14t python3.15
+          before-script-linux: |
+            if command -v apk > /dev/null; then
+              apk add --no-cache nasm pkgconf
+              # a shared module cannot link musl statically.
+              export RUSTFLAGS="-C target-feature=-crt-static"
+            else
+              dnf install -y nasm
+            fi
+            /opt/python/cp312-cp312/bin/python -m pip install meson ninja
+            export PATH="$PATH:/opt/python/cp312-cp312/bin"
+            sh ../../tools/build-dav1d.sh /opt/dav1d
+            export PKG_CONFIG_PATH=/opt/dav1d/lib/pkgconfig
+            # where the wheel repair looks for the library to bundle.
+            export LD_LIBRARY_PATH=/opt/dav1d/lib
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  native:
+    name: wheel ${{ matrix.target.name }}
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: macos-arm64, runner: macos-26 }
+          - { name: windows-x64, runner: windows-2025 }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: set up rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cache rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: build dav1d
+        if: runner.os == 'macOS'
+        run: |
+          brew install meson ninja pkg-config
+          sh tools/build-dav1d.sh "$PWD/target/dav1d"
+          echo "PKG_CONFIG_PATH=$PWD/target/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: install nasm
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+
+      - name: set up msvc
+        if: runner.os == 'Windows'
+        uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+
+      - name: install dav1d
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/setup-windows.ps1
+
+      - name: build the wheels
+        shell: bash
+        run: |
+          uv python install 3.12 3.14t 3.15
+          cd crates/gambaran
+          uvx maturin build --release --locked --out ../../dist \
+            -i "$(uv python find 3.12)" "$(uv python find 3.14t)" "$(uv python find 3.15)"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target.name }}
+          path: dist/*.whl
+          if-no-files-found: error

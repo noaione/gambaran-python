@@ -13,6 +13,7 @@ and not started.
   in `src/animation/`.
 - `crates/gambaran`: the pyo3 module. python sources in `src-maturin/gambaran`,
   tests in `tests/`.
+- `tools`: the pinned `dav1d` for wheels and Windows (`vcpkg.json`).
 - `tests/fixtures`: sample files shared by the Rust and Python suites. the crates
   came from `vs-imageseqs`, whose `tests/make-*-fixtures.py` generated them.
 
