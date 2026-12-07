@@ -1160,14 +1160,21 @@ fn thread_count(threads: i64) -> PyResult<NonZeroUsize> {
 /// Opens an image from a path or bytes. Only the header is read.
 ///
 /// `threads` is how many a decode of this image may use, -1 for every core.
-/// Some formats are always single-threaded.
+/// Some formats are always single-threaded. `max_pixels` refuses a larger
+/// picture before it is decoded, for input you do not trust. `allow_truncated`
+/// keeps what a cut-off or damaged PNG still holds and leaves the rest zero; a
+/// cut-off JPEG decodes either way.
 #[pyfunction]
-#[pyo3(signature = (source, *, apply_orientation = true, threads = -1))]
+#[pyo3(signature = (
+    source, *, apply_orientation = true, threads = -1, max_pixels = None, allow_truncated = false
+))]
 fn open(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     apply_orientation: bool,
     threads: i64,
+    max_pixels: Option<u64>,
+    allow_truncated: bool,
 ) -> PyResult<Image> {
     let threads = thread_count(threads)?;
     let source = source_of(source)?;
@@ -1181,7 +1188,7 @@ fn open(
         export_icc_profile: true,
         export_exif: true,
     };
-    let segment = py
+    let mut segment = py
         .detach(|| {
             // The rate only matters to callers resampling onto a clock, which
             // this module does not: frames are read by their own index.
@@ -1192,6 +1199,14 @@ fn open(
             )
         })
         .map_err(error)?;
+    let (width, height) = (segment.info.width, segment.info.height);
+    // Only headers have been read, so nothing the size of the picture exists yet.
+    if max_pixels.is_some_and(|limit| u64::from(width) * u64::from(height) > limit) {
+        return Err(DecodeError::new_err(format!(
+            "{width}x{height} is more pixels than max_pixels allows"
+        )));
+    }
+    segment.info.extra.allow_truncated = allow_truncated;
     Ok(Image::new(segment, 0, apply_orientation, threads))
 }
 

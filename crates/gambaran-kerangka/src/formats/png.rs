@@ -213,7 +213,10 @@ pub fn image_info(
     };
 
     Ok(Some(ImageInfo {
-        extra: gambaran_dasar::decoder::Extra { palette_bits },
+        extra: gambaran_dasar::decoder::Extra {
+            palette_bits,
+            ..Default::default()
+        },
         route: None,
         subimage: None,
         source: source.clone(),
@@ -638,9 +641,12 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     })?;
     let mut buffer = vec![0u8; size];
     let read_started = Instant::now();
-    reader
-        .next_frame(&mut buffer)
-        .map_err(|error| image_error("decode", label, error))?;
+    // What was read before the failure is already in the buffer.
+    if let Err(error) = reader.next_frame(&mut buffer)
+        && !info.extra.allow_truncated
+    {
+        return Err(image_error("decode", label, error));
+    }
     // The file's sixteen bit samples are big endian.
     if color_type.bytes_per_sample() == 2 {
         for sample in buffer.as_chunks_mut::<2>().0 {
@@ -719,14 +725,16 @@ fn decode_indexed_png<R: BufRead + Seek>(
     })?;
     let mut raw = vec![0u8; size];
     let read_started = Instant::now();
-    let frame_info = reader
-        .next_frame(&mut raw)
-        .map_err(|error| image_error("decode", label, error))?;
+    if let Err(error) = reader.next_frame(&mut raw)
+        && !info.extra.allow_truncated
+    {
+        return Err(image_error("decode", label, error));
+    }
     let read = read_started.elapsed();
 
     let w = width as usize;
     let h = height as usize;
-    let row_bytes = frame_info.line_size;
+    let row_bytes = size / h;
     let indices = if bits == 8 && row_bytes == w {
         raw.truncate(w * h);
         raw

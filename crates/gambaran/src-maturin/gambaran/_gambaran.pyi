@@ -338,6 +338,8 @@ def open(
     *,
     apply_orientation: bool = True,
     threads: int = -1,
+    max_pixels: int | None = None,
+    allow_truncated: bool = False,
 ) -> Image: ...
 def from_array(
     array: Buffer,

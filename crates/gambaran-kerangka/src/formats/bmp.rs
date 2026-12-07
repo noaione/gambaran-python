@@ -1239,6 +1239,7 @@ pub fn image_info_headed(
                 ImageType::Palette | ImageType::Rle4 | ImageType::Rle8
             )
             .then_some(header.bit_count as u8),
+            ..Default::default()
         },
         route: None,
         subimage: None,

@@ -202,6 +202,8 @@ impl Default for ProbeOptions {
 pub struct Extra {
     /// Bits per index of a palette file, which its indices outgrow once read.
     pub palette_bits: Option<u8>,
+    /// Keep the rows read before a PNG's data runs out or turns bad.
+    pub allow_truncated: bool,
 }
 
 #[derive(Clone, Debug)]

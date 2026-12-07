@@ -53,6 +53,9 @@ pixels come out the way the file holds them until you ask for something else.
 - for anything more with metadata (XMP, JPEG XL and HEIF EXIF, writing,
   stripping), use [prasasti-gambar](https://github.com/noaione/prasasti-gambar).
 - failures raise `gambaran.DecodeError`; file system errors raise `OSError`.
+- for input you do not trust, `open(source, max_pixels=100_000_000)` refuses a
+  larger picture before decoding it. `allow_truncated=True` loads what a cut-off
+  PNG still holds.
 
 ## converting
 
