@@ -316,6 +316,7 @@ pub fn stream(info: &ImageInfo) -> Result<DecodedImage> {
             buffer: std::time::Duration::ZERO,
             read: std::time::Duration::ZERO,
         },
+        cicp: None,
     })
 }
 

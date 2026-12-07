@@ -618,6 +618,8 @@ pub struct DecodedImage {
     pub transform: Transform,
     pub pixels: Pixels,
     pub timings: DecodeTimings,
+    /// Colour description only the coded stream states; overrides the probe's.
+    pub cicp: Option<crate::color::Cicp>,
 }
 
 impl DecodedImage {

@@ -574,6 +574,7 @@ impl PngSource {
                 buffer: std::time::Duration::ZERO,
                 read: std::time::Duration::ZERO,
             },
+            cicp: None,
         }
     }
 

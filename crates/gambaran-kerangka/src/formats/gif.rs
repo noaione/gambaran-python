@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::{
     animation::gif as composite,
-    decoder::{DecodedImage, ImageInfo, InputReader, Source},
+    decoder::{DecodedImage, Demand, ImageInfo, InputReader, Source},
     error::{ImgSeqError, Result},
     formats::identify,
     layout::{ColorType, Orientation, SourceColorType},
@@ -57,7 +57,7 @@ pub fn image_info(
     if !identify::route_agrees_source(route, crate::formats::identify::Format::Gif, source) {
         return Ok(None);
     }
-    let (width, height, icc_profile) = composite::screen(file, label)?;
+    let (width, height, icc_profile, indexable) = composite::screen(file, label)?;
     let profile = icc_profile.map(Arc::<[u8]>::from);
     Ok(Some(ImageInfo {
         route: None,
@@ -66,7 +66,11 @@ pub fn image_info(
         width,
         height,
         color_type: COLOR_TYPE,
-        original_color_type: SourceColorType::Rgba8,
+        original_color_type: if indexable {
+            SourceColorType::Palette
+        } else {
+            SourceColorType::Rgba8
+        },
         has_icc_profile: profile.is_some(),
         icc_profile: profile,
         dpi: None,
@@ -99,7 +103,10 @@ pub fn image_info(
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    if demand.preserve_palette && info.original_color_type == SourceColorType::Palette {
+        return composite::indexed(&info.source, info.transform, info.format);
+    }
     // The compositor qualifies its own errors with the path already, so there is
     // nothing to add here: wrapping them would read "failed to decode image 'x':
     // failed to decode image 'x': ...".

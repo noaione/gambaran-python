@@ -825,6 +825,7 @@ pub fn stream(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
             buffer: std::time::Duration::ZERO,
             read: std::time::Duration::ZERO,
         },
+        cicp: None,
     }))
 }
 
@@ -917,6 +918,10 @@ pub(crate) fn palette_pixels(header: &Header, data: &[u8]) -> Result<(Palette, V
     let mut out = vec![0u8; size];
     match header.image_type {
         ImageType::Rle4 | ImageType::Rle8 => {
+            // The RGB path leaves what no run paints black, so mark it with an
+            // index past the table and give that index a black entry below.
+            // shortcut: a full table has no spare index and shows entry 0.
+            out.fill(u8::try_from(header.palette.len()).unwrap_or(0));
             rle_walk(header, data, |x, target_row, index| {
                 out[target_row * width + x] = u8::try_from(index).unwrap_or(0);
             })?;
@@ -956,6 +961,11 @@ pub(crate) fn palette_pixels(header: &Header, data: &[u8]) -> Result<(Palette, V
     let mut entries = Vec::with_capacity(header.palette.len() * 3);
     for rgb in &header.palette {
         entries.extend_from_slice(rgb);
+    }
+    if matches!(header.image_type, ImageType::Rle4 | ImageType::Rle8)
+        && out.iter().any(|&i| usize::from(i) == header.palette.len())
+    {
+        entries.extend_from_slice(&[0, 0, 0]);
     }
     let palette = Palette::new(PaletteFormat::Rgb8, entries)?;
     Ok((palette, out))
@@ -1231,7 +1241,12 @@ pub fn image_info_headed(
         width: header.width,
         height: header.height,
         color_type: header.color_type(),
-        original_color_type: if header.has_alpha {
+        original_color_type: if matches!(
+            header.image_type,
+            ImageType::Palette | ImageType::Rle4 | ImageType::Rle8
+        ) {
+            SourceColorType::Palette
+        } else if header.has_alpha {
             SourceColorType::Rgba8
         } else {
             SourceColorType::Rgb8
@@ -1336,6 +1351,7 @@ pub(crate) fn decode_dib(
             buffer: std::time::Duration::ZERO,
             read,
         },
+        cicp: None,
     })
 }
 

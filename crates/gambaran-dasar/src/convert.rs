@@ -93,6 +93,24 @@ pub fn yuv_to_rgb(
             return Err(ImgSeqError::new("a YUV plane has the wrong size"));
         }
     }
+
+    // The identity matrix stores green, blue, red rather than a luma and two
+    // chromas, so there is nothing to compute.
+    if cicp.is_some_and(|cicp| cicp.matrix == 0) && format.sub_sampling() == (0, 0) {
+        let bytes = format.bytes_per_sample();
+        let mut out = Vec::with_capacity(w * h * 3 * bytes);
+        for ((g, b), r) in y
+            .chunks_exact(bytes)
+            .zip(u.chunks_exact(bytes))
+            .zip(v.chunks_exact(bytes))
+        {
+            out.extend_from_slice(r);
+            out.extend_from_slice(g);
+            out.extend_from_slice(b);
+        }
+        return Ok(out);
+    }
+
     let (range, matrix) = matrix_of(cicp)?;
     let chroma_width = format.plane_dimensions(1, w, h).0 as u32;
     let row = width

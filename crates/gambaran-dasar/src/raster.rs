@@ -1,13 +1,13 @@
-//! One decoded picture as an upright, interleaved gray or RGB buffer.
+//! One decoded picture as upright buffers.
 //!
-//! Decoders hand pictures out in whichever layout their format holds. This is
-//! the one place that turns any of them into what an ordinary image consumer
-//! wants: YUV and CMYK become RGB, palettes are expanded, alpha is the last
-//! channel and the file's orientation is applied.
+//! Decoders hand pictures out in whichever layout their format holds.
+//! [`Picture::native`] keeps it: YUV stays planar, CMYK stays CMYK and a palette
+//! stays indices. [`Raster::from_decoded`] is the conversion a caller asks for,
+//! into interleaved gray or RGB with alpha last. Both apply the orientation.
 
 use crate::{
     color::Cicp,
-    convert::yuv_to_rgb,
+    convert::{upsample_plane, yuv_to_rgb},
     decoder::{DecodedImage, Pixels, PlaneRows, RowSink},
     error::{ImgSeqError, Result},
     layout::ColorType,
@@ -30,6 +30,128 @@ pub struct Raster {
     pub bit_depth: u8,
     pub float: bool,
     pub data: Vec<u8>,
+}
+
+/// A picture in the layout its file holds.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// One interleaved raster, or Y, U, V and any alpha as one raster each.
+    pub planes: Vec<Raster>,
+    /// `height` entries of `width` (3 or 4) channels, when `planes` holds indices.
+    pub palette: Option<Raster>,
+    /// The colour description of YUV samples.
+    pub cicp: Option<Cicp>,
+}
+
+impl Picture {
+    /// # Errors
+    ///
+    /// The same as [`Raster::from_decoded`].
+    pub fn native(decoded: DecodedImage, cicp: Option<Cicp>) -> Result<Self> {
+        let cicp = decoded.cicp.or(cicp);
+        let (width, height, format, transform) = (
+            decoded.width,
+            decoded.height,
+            decoded.format,
+            decoded.transform,
+        );
+        let raster = |width: u32, height: u32, channels: usize, depth: u8, data: Vec<u8>| {
+            let samples = width as usize * height as usize * channels;
+            if data.len() != samples * usize::from(depth).div_ceil(8) {
+                return Err(ImgSeqError::new("the decoded picture has the wrong size"));
+            }
+            Ok(Raster {
+                width,
+                height,
+                channels,
+                bit_depth: depth,
+                float: false,
+                data,
+            })
+        };
+        let mut palette = None;
+        let planes = match decoded.pixels {
+            Pixels::Indexed {
+                palette: table,
+                indices,
+            } => {
+                let color_type = table.format.color_type();
+                let channels = color_type.channels();
+                let depth = (color_type.bytes_per_sample() * 8) as u8;
+                // A malformed file can name an entry its table does not have;
+                // pad so that looking an index up is always in range.
+                let named = indices.iter().max().map_or(0, |&i| usize::from(i) + 1);
+                let entry = table.format.bytes_per_entry();
+                let mut table_entries = table.entries;
+                table_entries.resize(table_entries.len().max(named * entry), 0);
+                let entries = table_entries.len() / entry;
+                palette = Some(raster(
+                    channels as u32,
+                    entries as u32,
+                    1,
+                    depth,
+                    table_entries,
+                )?);
+                vec![raster(width, height, 1, 8, indices.to_vec())?.transformed(transform)?]
+            }
+            Pixels::Interleaved { color_type, buffer } if color_type.is_cmyk() => {
+                let depth = (color_type.bytes_per_sample() * 8) as u8;
+                let channels = color_type.channels();
+                vec![
+                    raster(width, height, channels, depth, buffer.to_vec())?
+                        .transformed(transform)?,
+                ]
+            }
+            pixels if format.color_family() == ColorFamily::Yuv => {
+                let (mut colour, alpha) = planes(pixels, format, width, height)?;
+                colour.extend(alpha);
+                let depth = format.bits_per_sample() as u8;
+                let (w, h) = (width as usize, height as usize);
+                let upsample = native_subsampling(format, width, height) != format.sub_sampling();
+                colour
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mut data)| {
+                        // The fourth plane is alpha, which is full size.
+                        let mut size = (w, h);
+                        if index == 1 || index == 2 {
+                            size = format.plane_dimensions(index, w, h);
+                            if upsample {
+                                data =
+                                    upsample_plane(&data, size, (w, h), depth.div_ceil(8).into());
+                                size = (w, h);
+                            }
+                        }
+                        // shortcut: mirroring moves chroma siting by half a
+                        // sample; honour the siting if that ever shows.
+                        raster(size.0 as u32, size.1 as u32, 1, depth, data)?.transformed(transform)
+                    })
+                    .collect::<Result<_>>()?
+            }
+            pixels => vec![Raster::from_decoded(
+                DecodedImage { pixels, ..decoded },
+                cicp,
+            )?],
+        };
+        Ok(Self {
+            planes,
+            palette,
+            cicp,
+        })
+    }
+}
+
+/// The chroma subsampling [`Picture::native`] hands a `width` x `height` picture
+/// out with, as log2 steps across and down. A size the subsampling does not
+/// divide is upsampled to 4:4:4, which no consumer has to guess the shape of.
+#[must_use]
+pub fn native_subsampling(format: PixelFormat, width: u32, height: u32) -> (i32, i32) {
+    let (across, down) = format.sub_sampling();
+    if width.is_multiple_of(1 << across) && height.is_multiple_of(1 << down) {
+        (across, down)
+    } else {
+        (0, 0)
+    }
 }
 
 fn rows(plane: &mut [u8], row_bytes: usize) -> PlaneRows<'_> {
@@ -64,6 +186,7 @@ impl Raster {
             pixels,
             ..
         } = decoded;
+        let cicp = decoded.cicp.or(cicp);
         let bytes = format.bytes_per_sample();
         let packed = match &pixels {
             // Already what is wanted: no plane round trip.
@@ -298,6 +421,34 @@ mod tests {
     use crate::{decoder::DecodeTimings, layout::Orientation};
 
     #[test]
+    fn native_yuv_keeps_even_chroma_upsamples_odd_and_turns_every_plane() {
+        let shapes = |width: u32, planes: Vec<Vec<u8>>| {
+            let decoded = DecodedImage {
+                width,
+                height: 2,
+                format: PixelFormat::Yuv420P8,
+                transform: Transform::from_orientation(Orientation::Rotate90),
+                pixels: Pixels::Planar {
+                    planes,
+                    alpha: None,
+                },
+                timings: DecodeTimings::default(),
+                cicp: None,
+            };
+            let picture = Picture::native(decoded, None).unwrap();
+            picture
+                .planes
+                .iter()
+                .map(|p| (p.width, p.height))
+                .collect::<Vec<_>>()
+        };
+        let even = shapes(4, vec![vec![0; 8], vec![0; 2], vec![0; 2]]);
+        assert_eq!(even, [(2, 4), (1, 2), (1, 2)]);
+        let odd = shapes(3, vec![vec![0; 6], vec![0; 2], vec![0; 2]]);
+        assert_eq!(odd, [(2, 3), (2, 3), (2, 3)]);
+    }
+
+    #[test]
     fn planes_become_upright_interleaved_pixels_with_alpha_last() {
         let decoded = DecodedImage {
             width: 2,
@@ -309,6 +460,7 @@ mod tests {
                 alpha: Some(vec![7, 8]),
             },
             timings: DecodeTimings::default(),
+            cicp: None,
         };
         let raster = Raster::from_decoded(decoded, None).unwrap();
         assert_eq!((raster.width, raster.height, raster.channels), (1, 2, 4));

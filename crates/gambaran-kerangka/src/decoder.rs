@@ -74,7 +74,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         // one frame draws a rectangle onto it, so `formats/gif.rs` composes the
         // picture rather than the crate handing a sub-rectangle back as the whole
         // image.
-        Some(Format::Gif) => formats::gif::decode(info),
+        Some(Format::Gif) => formats::gif::decode(info, demand),
         // A png is [`decode`]'s tail rather than one decode here: the row walk,
         // and then the whole-frame read for the shapes the walk will not take.
         // A file no module here claims is one no reader in this tree knows.
@@ -613,6 +613,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             transform: info.transform,
             pixels,
             timings: DecodeTimings::default(),
+            cicp: None,
         });
     }
     // An interlaced png is the one shape the row walk refuses: Adam7 hands the file

@@ -55,6 +55,29 @@ pub fn orientation_of(exif: &[u8]) -> Option<Orientation> {
     None
 }
 
+/// Rewrites the orientation tag to "upright", for pixels that were already
+/// turned: saved next to the old tag they would be turned a second time.
+pub fn reset_orientation(exif: &mut [u8]) {
+    let start = exif.len() - tiff_payload(exif).len();
+    let upright = |tiff: &[u8]| -> Option<(usize, [u8; 2])> {
+        let reader = Tiff::new(tiff)?;
+        let ifd = usize::try_from(reader.u32(4)?).ok()?;
+        let entry = (0..usize::from(reader.u16(ifd)?))
+            .map(|index| ifd.saturating_add(2 + index * 12))
+            .find(|&entry| reader.u16(entry) == Some(0x0112))?;
+        let value = entry.checked_add(8)?;
+        let one = if tiff.starts_with(b"II") {
+            1u16.to_le_bytes()
+        } else {
+            1u16.to_be_bytes()
+        };
+        reader.u16(value).map(|_| (value, one))
+    };
+    if let Some((at, one)) = upright(&exif[start..]) {
+        exif[start + at..start + at + 2].copy_from_slice(&one);
+    }
+}
+
 /// Horizontal and vertical DPI stated by IFD0 `XResolution`/`YResolution`/`ResolutionUnit`.
 #[must_use]
 pub fn dpi_of(exif: &[u8]) -> Option<(f64, f64)> {
@@ -162,6 +185,18 @@ impl<'a> Tiff<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reset_orientation_reads_as_upright_in_either_byte_order() {
+        for mut exif in [
+            b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0".to_vec(),
+            b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0".to_vec(),
+        ] {
+            assert_eq!(super::orientation_of(&exif).map(|o| o.to_exif()), Some(6));
+            super::reset_orientation(&mut exif);
+            assert_eq!(super::orientation_of(&exif).map(|o| o.to_exif()), Some(1));
+        }
+    }
+
     use super::{Tiff, dpi_of, orientation_of};
     use crate::layout::Orientation;
 

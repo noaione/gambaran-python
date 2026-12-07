@@ -441,6 +441,7 @@ impl Source {
                         buffer: composed.into(),
                     },
                     timings: DecodeTimings::default(),
+                    cicp: None,
                 });
             }
         }

@@ -42,7 +42,7 @@ use crate::{
     },
     error::{ImgSeqError, Result},
     layout::ColorType,
-    pixel::PixelFormat,
+    pixel::{Palette, PaletteFormat, PixelFormat},
 };
 
 use super::{AnimationDecoder, AnimationSource, Presentation, Rate, SegmentInfo};
@@ -144,7 +144,8 @@ pub fn segment_info(
     }))
 }
 
-/// The logical screen and the embedded profile, from the header alone.
+/// The logical screen, the embedded profile and whether the first frame can be
+/// handed out as palette indices, from the front of the file.
 ///
 /// The still path asks for these here rather than opening the file a second
 /// way: the options and the colour output have to be the ones the compositor
@@ -154,17 +155,88 @@ pub fn segment_info(
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is not a gif.
-pub fn screen(file: &mut InputReader, path: &Path) -> Result<(u32, u32, Option<Vec<u8>>)> {
+pub fn screen(file: &mut InputReader, path: &Path) -> Result<(u32, u32, Option<Vec<u8>>, bool)> {
     // The logical screen is at the front of the file, so the walk starts there
     // whatever the caller left the reader at.
     file.rewind()
         .map_err(|error| image_error("open", path, error))?;
-    let decoder = open_with(&mut *file, path)?;
-    Ok((
-        u32::from(decoder.width()),
-        u32::from(decoder.height()),
-        decoder.icc_profile().map(<[u8]>::to_vec),
-    ))
+    let mut decoder = open_with(&mut *file, path)?;
+    let (width, height) = (decoder.width(), decoder.height());
+    let profile = decoder.icc_profile().map(<[u8]>::to_vec);
+    let global = decoder.global_palette().is_some();
+    // Only a frame that covers the screen is the picture by itself; a smaller one
+    // needs the canvas around it, which has no index.
+    let indexable = decoder
+        .next_frame_info()
+        .map_err(|error| image_error("identify", path, error))?
+        .is_some_and(|frame| {
+            (frame.left, frame.top, frame.width, frame.height) == (0, 0, width, height)
+                && (global || frame.palette.is_some())
+        });
+    Ok((u32::from(width), u32::from(height), profile, indexable))
+}
+
+/// Reads the first frame of a gif [`screen`] called indexable as its indices.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
+pub fn indexed(
+    image_source: &ImageSource,
+    transform: crate::pixel::Transform,
+    format: PixelFormat,
+) -> Result<DecodedImage> {
+    let label = image_source.label_path();
+    let failed = |error: ::gif::DecodingError| image_error("decode", label, error);
+    let mut options = ::gif::DecodeOptions::new();
+    options.set_color_output(::gif::ColorOutput::Indexed);
+    let mut decoder = options
+        .read_info(image_source.open_reader()?)
+        .map_err(failed)?;
+    let (width, height) = (decoder.width(), decoder.height());
+    let global = decoder.global_palette().map(<[u8]>::to_vec);
+    let frame = decoder
+        .read_next_frame()
+        .map_err(failed)?
+        .filter(|frame| (frame.width, frame.height) == (width, height))
+        .ok_or_else(|| image_error("decode", label, "the first frame is gone"))?;
+    let rgb = frame
+        .palette
+        .clone()
+        .or(global)
+        .ok_or_else(|| image_error("decode", label, "there is no colour table"))?;
+    let palette = match frame.transparent {
+        Some(transparent) => {
+            let entries = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .enumerate()
+                .flat_map(|(index, [r, g, b])| {
+                    let alpha = if index == usize::from(transparent) {
+                        0
+                    } else {
+                        255
+                    };
+                    [*r, *g, *b, alpha]
+                })
+                .collect();
+            Palette::new(PaletteFormat::Rgba8, entries)?
+        }
+        None => Palette::new(PaletteFormat::Rgb8, rgb)?,
+    };
+    Ok(DecodedImage {
+        width: u32::from(width),
+        height: u32::from(height),
+        format,
+        transform,
+        pixels: Pixels::Indexed {
+            palette,
+            indices: frame.buffer.to_vec().into(),
+        },
+        timings: DecodeTimings::default(),
+        cicp: None,
+    })
 }
 
 /// Decodes the one picture a gif that displays one picture shows.
@@ -226,6 +298,7 @@ pub fn still(
             buffer: buffer.into(),
         },
         timings: DecodeTimings::default(),
+        cicp: None,
     })
 }
 
@@ -569,6 +642,7 @@ impl Source {
                         buffer: composed.into(),
                     },
                     timings: DecodeTimings::default(),
+                    cicp: None,
                 });
             }
         }

@@ -132,30 +132,20 @@ struct BitstreamHeader {
 /// size fits and which the decoder produces just as well. The swap a stored
 /// orientation applies does not matter here, because exchanging the two axes
 /// leaves the parity of each of them where it was.
-pub fn output_format(
-    path: &Path,
-    color_type: ColorType,
-    width: u32,
-    height: u32,
-) -> Option<PixelFormat> {
+pub fn output_format(path: &Path, color_type: ColorType) -> Option<PixelFormat> {
     if !has_webp_extension(path) || color_type != ColorType::Rgb8 {
         return None;
     }
-    output_format_source(&Source::from_path(path), color_type, width, height)
+    output_format_source(&Source::from_path(path), color_type)
 }
 
-fn output_format_source(
-    source: &Source,
-    color_type: ColorType,
-    width: u32,
-    height: u32,
-) -> Option<PixelFormat> {
+fn output_format_source(source: &Source, color_type: ColorType) -> Option<PixelFormat> {
     if !source.as_path().is_none_or(has_webp_extension) || color_type != ColorType::Rgb8 {
         return None;
     }
     let header = bitstream_header(source)?;
     let planes = !header.lossless && !header.has_alpha;
-    (planes && PixelFormat::Yuv420P8.fits(width, height)).then_some(PixelFormat::Yuv420P8)
+    planes.then_some(PixelFormat::Yuv420P8)
 }
 
 /// The byte a webp container's chunk walk ends at, from its `RIFF` header.
@@ -417,7 +407,7 @@ pub fn image_info(
         } else {
             Transform::IDENTITY
         },
-        format: output_format_source(source, color_type, header.width, header.height)
+        format: output_format_source(source, color_type)
             .or_else(|| PixelFormat::from_color_type(color_type))
             .ok_or_else(|| {
                 ImgSeqError::new(format!(
@@ -912,6 +902,7 @@ impl Still {
             transform: self.transform,
             pixels: Pixels::Stream(Box::new(self)),
             timings: DecodeTimings::default(),
+            cicp: None,
         }
     }
 
@@ -952,6 +943,7 @@ impl Still {
                 buffer,
                 read,
             },
+            cicp: None,
         })
     }
 
@@ -1219,8 +1211,7 @@ mod tests {
         let (width, height) = (width as usize, height as usize);
         let mut colour: Vec<Vec<u8>> = (0..format.plane_count())
             .map(|plane| {
-                let (plane_width, plane_height) =
-                    format.frame_plane_dimensions(plane, width, height);
+                let (plane_width, plane_height) = format.plane_dimensions(plane, width, height);
                 vec![0; plane_width * plane_height]
             })
             .collect();
@@ -1229,7 +1220,7 @@ mod tests {
             .iter_mut()
             .enumerate()
             .map(|(plane, buffer)| {
-                let row_bytes = format.frame_plane_dimensions(plane, width, height).0;
+                let row_bytes = format.plane_dimensions(plane, width, height).0;
                 PlaneRows {
                     bytes: buffer.as_mut_slice(),
                     stride: row_bytes,
@@ -1500,39 +1491,29 @@ mod tests {
         let lossy = riff(&[(b"VP8 ", vec![0; 8])]);
         let path = write_temp("format-lossy.webp", &lossy);
         assert_eq!(
-            output_format(&path, ColorType::Rgb8, 16, 16),
+            output_format(&path, ColorType::Rgb8),
             Some(PixelFormat::Yuv420P8)
         );
         // The probe reports `Rgba8` for a file with an alpha channel, and an
         // alpha plane needs the interleaved buffer this module writes for rgb.
-        assert_eq!(output_format(&path, ColorType::Rgba8, 16, 16), None);
-        // A 4:2:0 frame has to be a whole multiple of its subsampling, so an
-        // odd size keeps the interleaved layout rather than a frame that cannot
-        // be created.
-        assert_eq!(output_format(&path, ColorType::Rgb8, 15, 16), None);
-        assert_eq!(output_format(&path, ColorType::Rgb8, 16, 15), None);
-        assert_eq!(
-            output_format(&path, ColorType::Rgb8, 1515, 2150),
-            None,
-            "the size that started this: an odd width cannot be 4:2:0"
-        );
+        assert_eq!(output_format(&path, ColorType::Rgba8), None);
         let _ = std::fs::remove_file(&path);
 
         // The extension decides which module decodes the file, so a copy under
         // another name keeps the color type the probe reported.
         let path = write_temp("format-lossy.png", &lossy);
-        assert_eq!(output_format(&path, ColorType::Rgb8, 16, 16), None);
+        assert_eq!(output_format(&path, ColorType::Rgb8), None);
         let _ = std::fs::remove_file(&path);
 
         let path = write_temp("format-lossless.webp", &riff(&[(b"VP8L", vec![0; 8])]));
-        assert_eq!(output_format(&path, ColorType::Rgb8, 16, 16), None);
+        assert_eq!(output_format(&path, ColorType::Rgb8), None);
         let _ = std::fs::remove_file(&path);
 
         let path = write_temp(
             "format-alpha.webp",
             &riff(&[(b"VP8X", vp8x(0x10)), (b"VP8 ", vec![0; 8])]),
         );
-        assert_eq!(output_format(&path, ColorType::Rgb8, 16, 16), None);
+        assert_eq!(output_format(&path, ColorType::Rgb8), None);
         let _ = std::fs::remove_file(&path);
     }
 

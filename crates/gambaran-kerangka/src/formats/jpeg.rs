@@ -383,5 +383,6 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             buffer: allocate,
             read,
         },
+        cicp: None,
     })
 }

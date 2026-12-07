@@ -832,6 +832,7 @@ pub fn stream(info: &ImageInfo) -> Result<Option<DecodedImage>> {
             buffer: std::time::Duration::ZERO,
             read: std::time::Duration::ZERO,
         },
+        cicp: None,
     }))
 }
 
@@ -938,6 +939,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             buffer: std::time::Duration::ZERO,
             read,
         },
+        cicp: None,
     })
 }
 

@@ -20,15 +20,13 @@ use hpvcd::{
 };
 
 use crate::{
-    color::{Cicp, UNSPECIFIED},
-    convert::{upsample_plane, yuv_to_rgb},
+    color::Cicp,
     decoder::{
         DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
     },
-    error::{ImgSeqError, Result},
+    error::Result,
     layout::{ColorType, Orientation},
     pixel::{ColorFamily, PixelFormat, Transform},
-    planar::packed_to_planar,
 };
 
 /// What the container states about the primary image.
@@ -65,7 +63,7 @@ pub fn image_info(
         full_range: cicp.full_range,
     });
     let color_type = color_type(header.chroma, depth, header.has_alpha);
-    let format = output_format(header.chroma, depth, cicp, width, height)?;
+    let format = output_format(header.chroma, depth, cicp)?;
     let orientation =
         crate::formats::avif::container_orientation(file).unwrap_or(Orientation::NoTransforms);
     let icc_profile: Option<Arc<[u8]>> = header.color.icc.map(Arc::from);
@@ -153,26 +151,15 @@ fn color_type(chroma: ChromaFormat, depth: u8, alpha: bool) -> ColorType {
 }
 
 /// The format the planes are handed out as.
-fn output_format(
-    chroma: ChromaFormat,
-    depth: u8,
-    cicp: Option<Cicp>,
-    width: u32,
-    height: u32,
-) -> Option<PixelFormat> {
+fn output_format(chroma: ChromaFormat, depth: u8, cicp: Option<Cicp>) -> Option<PixelFormat> {
     let plain = || {
         Some(PixelFormat::from_color_type(color_type(chroma, depth, false))?.at_depth(depth.into()))
     };
-    let matrix = cicp.map_or(UNSPECIFIED, |cicp| cicp.matrix);
-    if chroma.is_monochrome() || matrix == 0 || matrix == UNSPECIFIED {
+    // Only a stated identity matrix means the planes are not luma and chroma.
+    if chroma.is_monochrome() || cicp.is_some_and(|cicp| cicp.matrix == 0) {
         return plain();
     }
-    let yuv = crate::formats::avif::yuv_format(layout_code(chroma), depth)?;
-    if yuv.fits(width, height) {
-        Some(yuv)
-    } else {
-        crate::formats::avif::yuv_format(0, depth)
-    }
+    crate::formats::avif::yuv_format(layout_code(chroma), depth)
 }
 
 /// `av1C`'s spelling of a subsampled layout, which [`yuv_format`] takes.
@@ -206,6 +193,13 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         .with_decode_gain_map(false)
         .decode_yuv(&data)
         .map_err(|error| image_error("decode", label, error))?;
+    // A file with no `colr` matrix states it only in the stream.
+    let cicp = picture.color.cicp.map(|cicp| Cicp {
+        primaries: cicp.primaries as u8,
+        transfer: cicp.transfer as u8,
+        matrix: cicp.matrix as u8,
+        full_range: cicp.full_range,
+    });
     let (planes, alpha) = arrange(info, picture, expects_alpha)?;
 
     Ok(DecodedImage {
@@ -214,6 +208,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Planar { planes, alpha },
+        cicp,
         timings: DecodeTimings {
             open,
             read: read_started.elapsed(),
@@ -290,30 +285,12 @@ fn arrange(info: &ImageInfo, picture: DecodedYuv, expects_alpha: bool) -> Result
         for plane in &mut planes[1..] {
             *plane = window(plane, stride, (x / across, y / down), sub, bytes);
         }
-        let family = info.format.color_family();
-        if family != ColorFamily::Yuv || info.format.sub_sampling() == (0, 0) {
-            for plane in &mut planes[1..] {
-                *plane = upsample_plane(plane, sub, (width, height), bytes);
+        if info.format.color_family() == ColorFamily::Rgb {
+            // The identity matrix stores green, blue, red.
+            if sub != (width, height) {
+                return Err(image_error("decode", label, "identity colour is not 4:4:4"));
             }
-        }
-        if family == ColorFamily::Rgb {
-            let identity = info.cicp.is_some_and(|cicp| cicp.matrix == 0);
-            if identity {
-                // The identity matrix stores green, blue, red.
-                planes.rotate_right(1);
-            } else {
-                let vui = picture.color.cicp.map(|cicp| Cicp {
-                    primaries: cicp.primaries as u8,
-                    transfer: cicp.transfer as u8,
-                    matrix: cicp.matrix as u8,
-                    full_range: cicp.full_range,
-                });
-                if vui.is_some_and(|cicp| cicp.matrix == 0) {
-                    planes.rotate_right(1);
-                } else {
-                    planes = to_rgb_planes(info, &planes, vui)?;
-                }
-            }
+            planes.rotate_right(1);
         }
     }
     if planes.len() != info.format.plane_count()
@@ -329,20 +306,6 @@ fn arrange(info: &ImageInfo, picture: DecodedYuv, expects_alpha: bool) -> Result
         ));
     }
     Ok((planes, alpha))
-}
-
-/// Converts full resolution YUV planes into R, G and B planes.
-fn to_rgb_planes(info: &ImageInfo, planes: &[Vec<u8>], cicp: Option<Cicp>) -> Result<Vec<Vec<u8>>> {
-    let depth = info.format.bits_per_sample() as u8;
-    let full = crate::formats::avif::yuv_format(0, depth)
-        .ok_or_else(|| ImgSeqError::new("no 4:4:4 format of this depth"))?;
-    let rgb = yuv_to_rgb(planes, full, info.width, info.height, cicp)?;
-    let color_type = if depth > 8 {
-        ColorType::Rgb16
-    } else {
-        ColorType::Rgb8
-    };
-    packed_to_planar(&rgb, color_type, info.width, info.height)
 }
 
 fn tight8(plane: &PlaneBuffer<u8>) -> Vec<u8> {
@@ -400,12 +363,16 @@ mod tests {
     }
 
     #[test]
-    fn an_odd_sized_picture_with_alpha_is_upsampled() {
+    fn an_odd_sized_picture_with_alpha_stays_as_coded() {
         let (info, planes, alpha) = planes_of("alpha-rgba8.heic");
         assert_eq!((info.width, info.height), (3, 2));
-        assert_eq!(info.format, PixelFormat::Yuv444P8);
+        assert_eq!(info.format, PixelFormat::Yuv420P8);
         assert_eq!(info.color_type, ColorType::Rgba8);
-        assert!(planes.iter().all(|plane| plane.len() == 6));
+        // 4:2:0 of 3x2 rounds the chroma up; the odd size is the caller's to widen.
+        assert_eq!(
+            planes.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![6, 2, 2]
+        );
         assert_eq!(alpha.map(|alpha| alpha.len()), Some(6));
     }
 

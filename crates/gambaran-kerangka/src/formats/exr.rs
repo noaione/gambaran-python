@@ -508,6 +508,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             // so it lands in `open` with the rest of the read.
             read: std::time::Duration::ZERO,
         },
+        cicp: None,
     })
 }
 

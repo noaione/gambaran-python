@@ -26,7 +26,6 @@ use dav1d::{PixelLayout, PlanarImageComponent};
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
-    convert::upsample_plane,
     decoder::{
         DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
     },
@@ -134,7 +133,7 @@ pub fn image_info(
         let payload = read_ranges(&mut *file, file_len as u64, &ranges).ok()?;
         sequence_header_cicp(&payload)
     });
-    let format = output_format(&header, cicp, width, height)?;
+    let format = output_format(&header, cicp)?;
     let color_type = header.color_type(has_alpha);
     Some(ImageInfo {
         route: None,
@@ -214,6 +213,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Planar { planes, alpha },
+        cicp: None,
         timings: DecodeTimings {
             open,
             metadata,
@@ -434,19 +434,7 @@ pub(crate) fn arrange(coded: Coded, info: &ImageInfo) -> Result<Vec<Vec<u8>>> {
             _ => PixelLayout::I444,
         };
         if layout != coded.layout {
-            // Only the upsample of a size the subsampling does not divide.
-            if layout != PixelLayout::I444 {
-                return Err(mismatch());
-            }
-            let size = (coded.width, coded.height);
-            for (index, plane) in planes.iter_mut().enumerate().skip(1) {
-                *plane = upsample_plane(
-                    plane,
-                    coded_plane(coded.layout, index, size.0, size.1),
-                    size,
-                    info.format.bytes_per_sample(),
-                );
-            }
+            return Err(mismatch());
         }
     }
     Ok(planes)
@@ -622,12 +610,7 @@ pub(crate) const fn yuv_format(chroma: u8, depth: u8) -> Option<PixelFormat> {
 
 /// The format the planes of an image are handed out as, or `None` when no
 /// format describes them.
-fn output_format(
-    header: &AvifHeader,
-    cicp: Option<Cicp>,
-    width: u32,
-    height: u32,
-) -> Option<PixelFormat> {
+fn output_format(header: &AvifHeader, cicp: Option<Cicp>) -> Option<PixelFormat> {
     let identity = cicp.is_some_and(|cicp| cicp.matrix == 0);
     if header.monochrome || identity {
         // The identity matrix only means anything at full resolution.
@@ -637,12 +620,7 @@ fn output_format(
         let color_type = header.color_type(false);
         return Some(PixelFormat::from_color_type(color_type)?.at_depth(header.depth.into()));
     }
-    let format = yuv_format(header.chroma, header.depth)?;
-    if format.fits(width, height) {
-        Some(format)
-    } else {
-        yuv_format(0, header.depth)
-    }
+    yuv_format(header.chroma, header.depth)
 }
 
 /// The orientation the container's own `irot` and `imir` properties describe.

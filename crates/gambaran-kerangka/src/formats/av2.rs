@@ -69,10 +69,6 @@ fn description(
         }
     };
 
-    if !format.fits(header.width, header.height) {
-        return None;
-    }
-
     let cicp = header.color_info.map(|c| Cicp {
         primaries: c.color_primaries as u8,
         transfer: c.transfer_characteristics as u8,
@@ -328,6 +324,7 @@ fn decode_inner(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Planar { planes, alpha },
+        cicp: None,
         timings: DecodeTimings {
             read: started.elapsed(),
             ..Default::default()

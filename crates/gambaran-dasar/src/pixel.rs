@@ -423,12 +423,6 @@ impl PixelFormat {
         }
     }
 
-    /// Width and height of one plane of a `width` x `height` frame as a
-    /// decoder lays it out, which rounds a half size plane up.
-    ///
-    /// VapourSynth rounds the other way, so on an odd size the two disagree by
-    /// one row or column; [`Self::frame_plane_dimensions`] is the size a frame
-    /// actually holds.
     pub fn plane_dimensions(self, plane: usize, width: usize, height: usize) -> (usize, usize) {
         match (self.sub_sampling(), plane) {
             (_, 0) => (width, height),
@@ -436,36 +430,6 @@ impl PixelFormat {
             ((1, 0), _) => (width.div_ceil(2), height),
             _ => (width, height),
         }
-    }
-
-    /// Width and height of one plane of a `width` x `height` VapourSynth frame.
-    ///
-    /// A subsampled plane is half the size of the frame, truncated, whatever
-    /// the decoder produced, because that is what the frame holds.
-    pub fn frame_plane_dimensions(
-        self,
-        plane: usize,
-        width: usize,
-        height: usize,
-    ) -> (usize, usize) {
-        match (self.sub_sampling(), plane) {
-            (_, 0) => (width, height),
-            ((1, 1), _) => (width / 2, height / 2),
-            ((1, 0), _) => (width / 2, height),
-            _ => (width, height),
-        }
-    }
-
-    /// Whether VapourSynth can create a frame of `width` x `height` in this
-    /// format.
-    ///
-    /// A subsampled frame has to be a whole multiple of its subsampling, which
-    /// the core checks when the frame is created, so a picture with an odd
-    /// width or height cannot be handed out as the planes it holds. A format
-    /// that subsamples nothing fits every size.
-    pub const fn fits(self, width: u32, height: u32) -> bool {
-        let (across, down) = self.sub_sampling();
-        width.is_multiple_of(1u32 << across) && height.is_multiple_of(1u32 << down)
     }
 
     /// Bytes one plane of a `width` x `height` frame occupies when it is
@@ -1598,7 +1562,7 @@ fn write_sample_planes<T: Sample>(
         // The frame can be a row or a column smaller than the decoder's plane
         // on an odd size, and the extra samples have nowhere to go.
         let (frame_width, frame_height) =
-            format.frame_plane_dimensions(index, output_width, output_height);
+            format.plane_dimensions(index, output_width, output_height);
         let row_bytes = frame_width
             .checked_mul(sample_bytes)
             .ok_or_else(|| ImgSeqError::new("image plane row is too large"))?;
@@ -1907,24 +1871,6 @@ mod tests {
             seen.sort_unstable();
             assert_eq!(seen, [1, 2, 3, 4, 5, 6], "{orientation:?}");
         }
-    }
-
-    #[test]
-    fn only_a_whole_multiple_of_the_subsampling_fits() {
-        // The rule the core enforces when it creates a frame, which is why a
-        // decoder has to pick a format the picture's size can actually hold.
-        assert!(PixelFormat::Yuv420P8.fits(1514, 2150));
-        assert!(!PixelFormat::Yuv420P8.fits(1515, 2150));
-        assert!(!PixelFormat::Yuv420P8.fits(1514, 2149));
-        assert!(PixelFormat::Yuv422P8.fits(1514, 2151));
-        assert!(
-            !PixelFormat::Yuv422P8.fits(1515, 2150),
-            "an odd height is fine, a width is not"
-        );
-        // A format that subsamples nothing fits every size, and that is what a
-        // picture of an odd size is handed out as instead.
-        assert!(PixelFormat::Rgb8.fits(1515, 2150));
-        assert!(PixelFormat::Yuv444P8.fits(2999, 4264));
     }
 
     #[test]

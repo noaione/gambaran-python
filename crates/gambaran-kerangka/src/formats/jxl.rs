@@ -529,6 +529,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             buffer,
             read,
         },
+        cicp: None,
     })
 }
 

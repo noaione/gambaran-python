@@ -940,7 +940,11 @@ pub fn image_info(
         width,
         height,
         color_type: layout.color_type,
-        original_color_type: layout.source,
+        original_color_type: if layout.palette.is_some_and(|bits| bits <= 8) {
+            SourceColorType::Palette
+        } else {
+            layout.source
+        },
         has_icc_profile: icc_profile.is_some(),
         icc_profile,
         dpi,
@@ -1066,6 +1070,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
                 buffer: std::time::Duration::ZERO,
                 read: read_started.elapsed(),
             },
+            cicp: None,
         });
     }
     if let Some((horiz, vert)) = layout.ycbcr {
@@ -1085,6 +1090,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
                 buffer: std::time::Duration::ZERO,
                 read: read_started.elapsed(),
             },
+            cicp: None,
         });
     }
     // A palette and a WebP strip are both read here rather than by the decoder: the
@@ -1108,6 +1114,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
                 buffer: std::time::Duration::ZERO,
                 read,
             },
+            cicp: None,
         });
     }
     let mut buffer = if let Some(bits) = layout.palette {
@@ -1173,6 +1180,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
                         buffer: std::time::Duration::ZERO,
                         read: read_started.elapsed(),
                     },
+                    cicp: None,
                 });
             }
             // The planes arrive one after another, and a frame is interleaved.
@@ -1214,6 +1222,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             buffer: std::time::Duration::ZERO,
             read,
         },
+        cicp: None,
     })
 }
 
@@ -2754,9 +2763,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} is taken over"));
             assert_eq!((info.width, info.height), (37, 23), "{name}");
             assert_eq!(info.color_type, ColorType::Rgb8, "{name}");
-            // The label is the layout the samples expand to rather than the
-            // indices the file holds, which is what a palette png reports.
-            assert_eq!(info.original_color_type, SourceColorType::Rgb8, "{name}");
+            // The label says the indices can be had as they are.
+            assert_eq!(info.original_color_type, SourceColorType::Palette, "{name}");
             assert_eq!(info.format, PixelFormat::Rgb8, "{name}");
             // Every one of these is 37 samples wide and 23 rows tall.
             let width = 37usize;

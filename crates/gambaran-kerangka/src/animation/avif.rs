@@ -301,6 +301,7 @@ impl AnimationDecoder for AvifSource {
             transform: self.info.transform,
             pixels: Pixels::Planar { planes, alpha },
             timings: DecodeTimings::default(),
+            cicp: None,
         })
     }
 }

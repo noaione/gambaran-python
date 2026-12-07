@@ -16,6 +16,8 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyAnyMethods};
 ///
 /// The buffer is C-contiguous `height x width x channels` of `u8` for 8 bits,
 /// `u16` with the value in the low bits from 9 to 16, and `f32` when `float`.
+/// Palette and YUV images have no such buffer and are refused: the caller asks
+/// for `image.convert()` first.
 #[derive(Clone, Debug)]
 pub struct ImageLayout {
     pub width: u32,
@@ -23,7 +25,10 @@ pub struct ImageLayout {
     pub channels: u8,
     pub bit_depth: u8,
     pub float: bool,
+    /// "L", "LA", "RGB", "RGBA", "CMYK" or "CMYKA".
+    pub mode: String,
     pub icc_profile: Option<Vec<u8>>,
+    pub exif: Option<Vec<u8>>,
 }
 
 impl<'a, 'py> FromPyObject<'a, 'py> for ImageLayout {
@@ -36,10 +41,18 @@ impl<'a, 'py> FromPyObject<'a, 'py> for ImageLayout {
             channels: image.getattr("channels")?.extract()?,
             bit_depth: image.getattr("bit_depth")?.extract()?,
             float: image.getattr("is_float")?.extract()?,
+            mode: image.getattr("mode")?.extract()?,
             icc_profile: image.getattr("icc_profile")?.extract()?,
+            exif: image.getattr("exif")?.extract()?,
         };
-        if !(1..=4).contains(&layout.channels) {
-            return Err(PyValueError::new_err("an image has one to four channels"));
+        if !matches!(
+            layout.mode.as_str(),
+            "L" | "LA" | "RGB" | "RGBA" | "CMYK" | "CMYKA"
+        ) {
+            return Err(PyValueError::new_err(format!(
+                "a {} image is not one interleaved buffer; call convert() first",
+                layout.mode
+            )));
         }
         Ok(layout)
     }

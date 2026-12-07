@@ -580,6 +580,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             buffer: std::time::Duration::ZERO,
             read,
         },
+        cicp: None,
     })
 }
 

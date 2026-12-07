@@ -161,6 +161,8 @@ pub enum SourceColorType {
     Cmyk8,
     /// Sixteen-bit cmyk.
     Cmyk16,
+    /// Indices into a colour table the decoder can hand out as they are.
+    Palette,
 }
 
 impl SourceColorType {
@@ -193,6 +195,7 @@ impl SourceColorType {
             Self::L32F => "L32F",
             Self::Cmyk8 => "Cmyk8",
             Self::Cmyk16 => "Cmyk16",
+            Self::Palette => "Palette",
         }
     }
 
