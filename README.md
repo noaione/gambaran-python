@@ -258,6 +258,16 @@ data = png.encode(
 samples of 10 and 12 bits keep their value, so pick an encoder format that says
 so (`lukisan.jxl` has `rgb10` and `rgb12`); a 16-bit PNG would look dark.
 
+a palette image goes in as its indices and its colours:
+
+```python
+page = gambaran.open("page.png").convert("L").quantize([0, 85, 170, 255])
+data = png.encode(
+    page, page.width, page.height,
+    format="indexed", bit_depth=2, palette=bytes(page.palette),
+)
+```
+
 ## HDR
 
 `tonemap()` brings PQ, HLG and linear float pictures into an SDR profile, by

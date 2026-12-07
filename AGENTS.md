@@ -12,12 +12,13 @@ fast. it opens, decodes, converts, resizes and applies ICC profiles.
   in `src/animation/`.
 - `crates/gambaran`: the pyo3 module. python sources in `src-maturin/gambaran`,
   tests in `tests/`. conversions, resizing and colour management are in
-  `src/convert.rs`, `resize.rs`, `icc.rs` and `profile.rs`.
+  `src/convert.rs`, `resize.rs`, `icc.rs` and `profile.rs`; making and editing
+  images in `edit.rs`, `ops.rs` and `filter.rs`; HDR in `tone.rs` and `gain.rs`.
 - `tools`: the pinned `dav1d` for wheels and Windows (`vcpkg.json`).
 - `tests/fixtures`: sample files shared by the Rust and Python suites. the crates
   came from `vs-imageseqs`, whose `tests/make-*-fixtures.py` generated them.
 
-`docs/implementation.md` is what to build next and why.
+`docs/implementation.md` is what is left to build and why.
 
 python 3.12 or newer, stable-ABI (`abi3-py312`) plus `abi3t-py315`.
 
@@ -56,6 +57,10 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
 - moxcms's `update_rgb_colorimetry_from_cicp` returns false when it worked.
 - every pic-scale kernel is exposed, except that `area` is our own: neither
   pic-scale's `box` nor its `area` is an exact area average.
+- metadata belongs to `prasasti-gambar` and levels and posterize to
+  `genga-python`: don't add them here.
+- `gainforge` is only right in linear RGB above 8 bits; see
+  `docs/implementation.md` before changing `tone.rs`.
 - do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
   unwind into a Python exception.
 - `hpvcd` does not apply the clean aperture or orientation on its planar path;
