@@ -50,6 +50,8 @@ pixels come out the way the file holds them until you ask for something else.
 - `icc_profile`, `exif` and `dpi` are passed through. the profile is applied
   only when you ask (`icc_transform`, `thumbnail`); `convert()` between gray,
   RGB and CMYK drops it.
+- for anything more with metadata (XMP, JPEG XL and HEIF EXIF, writing,
+  stripping), use [prasasti-gambar](https://github.com/noaione/prasasti-gambar).
 - failures raise `gambaran.DecodeError`; file system errors raise `OSError`.
 
 ## converting

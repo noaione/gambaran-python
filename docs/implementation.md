@@ -107,7 +107,7 @@ also cover `area` above.
 | `thumbnail(path, w, height=h)` | web previews | `thumbnail`, but decodes the whole page |
 | `icc_transform("srgb", embedded=True)` | non-sRGB pages | `icc_transform("srgb")` |
 | `get("icc-profile-data")`, `remove` | profile checks | `profile.description`, `with_profile(None)` |
-| `get("exif-data"/"xmp-data"/"orientation")` | JXL metadata | `exif`, `orientation`; **no XMP** |
+| `get("exif-data"/"xmp-data"/"orientation")` | JXL metadata | `exif`, `orientation`; XMP is prasasti-gambar's |
 | `get("n-pages")`, `get_fields` | page info | `n_frames` |
 | `palette`, `bits-per-sample` | rewrite `P` PNGs as they were | `P` opens, but reports 8 bits for a 2-bit file |
 | `pngsave`, `webpsave`, `heifsave` | output | lukisan, see below |
@@ -172,7 +172,6 @@ image.convert("L", weights=(0.2126, 0.7152, 0.0722))
 
 ### 5. smaller gaps
 
-- XMP next to EXIF.
 - `thumbnail` decoding at reduced size: JPEG scaling, JPEG 2000 resolution levels
   and WebP scaling. this is most of why libvips is fast at previews.
 - a tolerant mode for truncated files, if a damaged PNG page should still load.
@@ -233,6 +232,10 @@ projects write, to check against lukisan (not checked):
 - ICC, EXIF, XMP and orientation carried over.
 
 ## not ours
+
+metadata: reading, writing and stripping EXIF and XMP is
+[prasasti-gambar](https://github.com/noaione/prasasti-gambar)'s. we pass on only
+what the decode already reads (profile, EXIF, dpi, orientation).
 
 PDF handling (`pymupdf`, `pikepdf`, `pdfimages`), model inference (torch, ONNX
 Runtime), FFT and signal processing (numpy, scipy), VapourSynth, `exiftool`,
