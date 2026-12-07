@@ -5,7 +5,8 @@
 - first version: `gambaran.open`, lazy decoding, animation frames and the buffer protocol.
 - pixels keep the file's layout (YUV planes, CMYK, palette); `Image.convert()`
   gives gray or RGB, optionally as `float32`.
-- odd-sized subsampled pictures are upsampled to 4:4:4 with spline36.
+- chroma is upsampled with spline36: in `convert()`, and in the planes of
+  odd-sized pictures.
 - the decoder crates moved here from `vs-imageseqs`. `libheif` is gone: HEIC is
   decoded by `hpvcd` and every AVIF by `dav1d`.
 - no longer supported compared with `libheif`: animated HEIC, AV1 inside HEIC and

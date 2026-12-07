@@ -41,8 +41,8 @@ samples are `float32` with integer white at 1.0; files that are already float
 | `P` | `(height, width)` indices and `image.palette` (PNG, GIF, BMP, TGA, TIFF, JPEG 2000) |
 | `YUV`, `YUVA` | `image.planes`, plus `image.subsampling` and `image.cicp` (AVIF, HEIC, lossy WebP, YCbCr TIFF, JPEG 2000) |
 
-- a subsampled picture with an odd size is upsampled to 4:4:4 with spline36,
-  both in `planes` and in `convert()`. even sizes stay subsampled.
+- `planes` stay subsampled, except that an odd size is upsampled to 4:4:4.
+  `convert()` always upsamples chroma. both use spline36.
 - JPEG is handed out as RGB, as is a TIFF whose YCbCr matrix has no standard
   code. animation frames of palette and WebP files are composed into RGBA.
 - above 8 bits the samples are `uint16` with the value in the low bits

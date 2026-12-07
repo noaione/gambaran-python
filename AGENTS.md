@@ -41,8 +41,8 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
 
 - pictures stay in their file's layout (YUV, CMYK, palette) up to Python.
   `Picture::native` keeps it; `Raster::from_decoded` converts, only on request.
-- odd-sized subsampled YUV, and only that, is upsampled to 4:4:4 (spline36,
-  `upsample.rs`) in `Picture::native` and `yuv_to_rgb`, not in the readers.
+- native planes are upsampled to 4:4:4 only for odd sizes (`Picture::native`).
+  `yuv_to_rgb` always upsamples. both use spline36 (`upsample.rs`); readers don't.
 - what the probe states (size, format, alpha) must be what the decode produces.
 - do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
   unwind into a Python exception.

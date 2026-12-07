@@ -8,8 +8,7 @@ use crate::{
     color::{ChromaLocation, Cicp, UNSPECIFIED},
     error::{ImgSeqError, Result},
     pixel::{ColorFamily, PixelFormat},
-    raster::native_subsampling,
-    upsample::upsample_plane,
+    upsample::{resample, upsample_plane},
 };
 
 /// The range and matrix a colour description asks for.
@@ -101,63 +100,59 @@ pub fn yuv_to_rgb(
     let samples = (row as usize)
         .checked_mul(h)
         .ok_or_else(|| ImgSeqError::new("image is too large"))?;
-    // An odd size is upsampled the way its native planes are; an even one stays
-    // subsampled and the converter takes it as it is.
+    // Chroma goes to full size here rather than inside the converter, which
+    // would repeat samples instead of filtering them. The native planes are not
+    // touched by this.
     let bits = format.bits_per_sample() as u32;
-    let odd = native_subsampling(format, width, height) != format.sub_sampling();
     let from = format.plane_dimensions(1, w, h);
-    let full = |plane: &Vec<u8>| upsample_plane(plane, from, (w, h), bits, location);
-    let (u, v) = if odd {
-        (Cow::Owned(full(u)), Cow::Owned(full(v)))
-    } else {
-        (Cow::Borrowed(u.as_slice()), Cow::Borrowed(v.as_slice()))
-    };
-    let (sub, chroma_width) = if odd {
-        ((0, 0), width)
-    } else {
-        (format.sub_sampling(), from.0 as u32)
-    };
+    let subsampled = from != (w, h);
 
     if format.bytes_per_sample() == 1 {
+        let full = |plane: &'_ Vec<u8>| upsample_plane(plane, from, (w, h), bits, location);
+        let (u, v) = if subsampled {
+            (Cow::Owned(full(u)), Cow::Owned(full(v)))
+        } else {
+            (Cow::Borrowed(u.as_slice()), Cow::Borrowed(v.as_slice()))
+        };
         let image = YuvPlanarImage {
             y_plane: y,
             y_stride: width,
             u_plane: &u,
-            u_stride: chroma_width,
+            u_stride: width,
             v_plane: &v,
-            v_stride: chroma_width,
+            v_stride: width,
             width,
             height,
         };
-        let convert = match sub {
-            (1, 1) => yuv::yuv420_to_rgb,
-            (1, 0) => yuv::yuv422_to_rgb,
-            _ => yuv::yuv444_to_rgb,
-        };
         let mut rgb = vec![0u8; samples];
-        convert(&image, &mut rgb, row, range, matrix).map_err(ImgSeqError::from_display)?;
+        yuv::yuv444_to_rgb(&image, &mut rgb, row, range, matrix)
+            .map_err(ImgSeqError::from_display)?;
         return Ok(rgb);
     }
 
-    let (y, u, v) = (words(y), words(&u), words(&v));
+    let full = |plane: &[u8]| {
+        let plane = words(plane);
+        if subsampled {
+            resample(&plane, from, (w, h), bits, location)
+        } else {
+            plane
+        }
+    };
+    let (y, u, v) = (words(y), full(u), full(v));
     let image = YuvPlanarImage {
         y_plane: &y,
         y_stride: width,
         u_plane: &u,
-        u_stride: chroma_width,
+        u_stride: width,
         v_plane: &v,
-        v_stride: chroma_width,
+        v_stride: width,
         width,
         height,
     };
-    let convert = match (bits, sub) {
-        (10, (1, 1)) => yuv::i010_to_rgb10,
-        (10, (1, 0)) => yuv::i210_to_rgb10,
-        (10, _) => yuv::i410_to_rgb10,
-        (12, (1, 1)) => yuv::i012_to_rgb12,
-        (12, (1, 0)) => yuv::i212_to_rgb12,
-        (12, _) => yuv::i412_to_rgb12,
-        (bits, _) => {
+    let convert = match bits {
+        10 => yuv::i410_to_rgb10,
+        12 => yuv::i412_to_rgb12,
+        bits => {
             return Err(ImgSeqError::new(format!(
                 "{bits} bit YUV cannot be converted to RGB"
             )));
@@ -171,6 +166,24 @@ pub fn yuv_to_rgb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subsampled_chroma_is_filtered_rather_than_repeated() {
+        // Flat luma and a step in the red chroma of an even sized 4:2:0 picture.
+        let planes = [vec![128; 16], vec![128; 4], vec![128, 128, 200, 200]];
+        let rgb = yuv_to_rgb(
+            &planes,
+            PixelFormat::Yuv420P8,
+            8,
+            2,
+            None,
+            ChromaLocation::Left,
+        )
+        .unwrap();
+        let red: Vec<u8> = rgb[..24].iter().step_by(3).copied().collect();
+        // Repeating samples would make every pair of columns equal.
+        assert!(red.chunks(2).any(|pair| pair[0] != pair[1]), "{red:?}");
+    }
 
     #[test]
     fn neutral_chroma_converts_to_gray_at_every_depth() {

@@ -64,7 +64,7 @@ fn mirror(index: isize, len: usize) -> usize {
     index.min(period - 1 - index) as usize
 }
 
-fn resample<T>(
+pub(crate) fn resample<T>(
     plane: &[T],
     (from_width, from_height): (usize, usize),
     (width, height): (usize, usize),
