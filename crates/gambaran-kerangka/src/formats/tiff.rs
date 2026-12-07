@@ -121,7 +121,8 @@ fn layout(kind: tiff::ColorType) -> Result<Layout> {
         Tiff::Gray(bits @ (8 | 16 | 32)) => {
             let (color, source) = match bits {
                 8 => (ColorType::L8, SourceColorType::L8),
-                _ => (ColorType::L16, SourceColorType::L16),
+                16 => (ColorType::L16, SourceColorType::L16),
+                _ => (ColorType::L32F, SourceColorType::L16),
             };
             (bits, 1, color, source, false)
         }
@@ -833,9 +834,8 @@ fn format(layout: &Layout) -> PixelFormat {
     }
     let base = match (layout.color_type, layout.sample_bytes) {
         (ColorType::L8 | ColorType::La8, _) => PixelFormat::Gray8,
-        (ColorType::L16 | ColorType::La16, 4) => PixelFormat::Gray32F,
         (ColorType::L16 | ColorType::La16, _) => PixelFormat::Gray16,
-        (ColorType::La32F, _) => PixelFormat::Gray32F,
+        (ColorType::L32F | ColorType::La32F, _) => PixelFormat::Gray32F,
         (ColorType::Rgb8 | ColorType::Rgba8, _) => PixelFormat::Rgb8,
         (ColorType::Rgb16 | ColorType::Rgba16, _) => PixelFormat::Rgb16,
         _ => PixelFormat::Rgb32F,
