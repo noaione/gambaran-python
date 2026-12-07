@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+authors = ["noaione <noaione@n4o.xyz>", "serik.at collective <intra@serik.at>"]
+license = "MPL-2.0"
+repository = "https://github.com/noaione/gambaran-python"
+rust-version = "1.95.0"
+keywords = ["image", "decoder", "jxl", "avif", "heic"]
+categories = ["multimedia::images"]
+
+[workspace.dependencies]
+# Python bridge
+pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
+
+# Error handling
+thiserror = "2.0.21"
+
+## Decoders
+# zlib-rs is the faster deflate backend; without it flate2 falls back to miniz_oxide.
+png = { version = "0.18.1", default-features = false, features = ["zlib-rs"] }
+tiff = { version = "0.11.3", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"] }
+exr = "1.74.3"
+libheif-rs = { version = "3.0.0", default-features = false, features = ["v1_23"] }
+# HEIC (HEVC) stills
+hpvcd = "0.3.6"
+jxl = { version = "0.8.0", default-features = false, features = ["all-simd"] }
+dav1d = { version = "0.12.1", default-features = false }
+tealdust = "=0.1.8"
+hayro-jpeg2000 = { version = "0.5.0", default-features = false, features = ["std", "simd"] }
+zune-core = { version = "0.5.4", default-features = false, features = ["std"] }
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "neon", "x86"] }
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
+qoi = { version = "0.4.1", default-features = false, features = ["std"] }
+# not published on crates.io, so pinned by revision
+wpd = { git = "https://github.com/halidecx/wpd", rev = "6fa9de20df3eacc5259751573c220ea6a7b03e5b" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = "limited"
+
+# decoder tests are far too slow at opt-level 0
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
