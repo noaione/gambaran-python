@@ -258,6 +258,21 @@ data = png.encode(
 samples of 10 and 12 bits keep their value, so pick an encoder format that says
 so (`lukisan.jxl` has `rgb10` and `rgb12`); a 16-bit PNG would look dark.
 
+## HDR
+
+`tonemap()` brings PQ, HLG and linear float pictures into an SDR profile, by
+[gainforge](https://github.com/awxkee/gainforge).
+
+```python
+image = gambaran.open("hdr.avif")
+sdr = image.tonemap()  # ITU-R BT.2408 into sRGB
+sdr = image.tonemap("display-p3", method="aces", exposure=1.2)
+```
+
+`content_peak` (cd/m²) defaults to what the file states (`image.content_peak`),
+else 1000. float samples are light with 1.0 at SDR white, 203 cd/m², and come
+out at 16 bits.
+
 ## threads
 
 a decode uses every core by default (`threads=-1`). `gambaran.open(path,

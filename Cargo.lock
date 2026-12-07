@@ -229,9 +229,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gainforge"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d22ef65904351a4c007171e1dd34c39790d23eec6193d0ce1abf74ffe85a727"
+dependencies = [
+ "moxcms",
+ "num-traits",
+ "pxfm",
+]
+
+[[package]]
 name = "gambaran"
 version = "0.0.1"
 dependencies = [
+ "gainforge",
  "gambaran-dasar",
  "gambaran-kerangka",
  "moxcms",

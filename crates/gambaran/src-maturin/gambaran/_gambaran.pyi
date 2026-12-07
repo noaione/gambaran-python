@@ -298,6 +298,31 @@ class Image(Buffer):
     def extrema(self) -> tuple[Any, ...]: ...
     def channel(self, channel: int | str) -> Image: ...
     def median(self, size: int = 3) -> Image: ...
+    def tonemap(
+        self,
+        profile: Profile | str | Buffer | None = None,
+        *,
+        method: Literal[
+            "bt2408",
+            "reinhard",
+            "reinhard-tuned",
+            "reinhard-extended",
+            "reinhard-jodie",
+            "filmic",
+            "filmic-spline",
+            "aces",
+            "agx",
+            "agx-punchy",
+            "agx-golden",
+            "clamp",
+        ] = "bt2408",
+        content_peak: float | None = None,
+        display_peak: float = 203.0,
+        exposure: float = 1.0,
+        input_profile: Profile | str | Buffer | None = None,
+    ) -> Image: ...
+    @property
+    def content_peak(self) -> float | None: ...
     def quantize(
         self,
         palette: Image | Buffer | Sequence[int] | Sequence[Sequence[int]] | None = None,

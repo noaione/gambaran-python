@@ -135,8 +135,17 @@ pub fn image_info(
     });
     let format = output_format(&header, cicp)?;
     let color_type = header.color_type(has_alpha);
+    // `clli`: the brightest pixel, then the brightest average, in cd/m².
+    let content_peak = meta.primary_properties().and_then(|properties| {
+        let light = properties.iter().find(|p| p.kind == b"clli")?;
+        let peak = u16::from_be_bytes(light.payload.get(..2)?.try_into().ok()?);
+        (peak > 0).then_some(f32::from(peak))
+    });
     Some(ImageInfo {
-        extra: Default::default(),
+        extra: gambaran_dasar::decoder::Extra {
+            content_peak,
+            ..Default::default()
+        },
         route: None,
         subimage: None,
         source: source.clone(),

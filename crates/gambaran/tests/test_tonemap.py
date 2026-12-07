@@ -1,0 +1,174 @@
+import struct
+import zlib
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+
+import gambaran
+
+FIXTURES = Path(__file__).parents[3] / "tests" / "fixtures"
+M1, M2 = 0.1593017578125, 78.84375
+C1, C2, C3 = 0.8359375, 18.8515625, 18.6875
+
+
+def pq(nits: Any) -> Any:
+    power = np.power(np.clip(np.asarray(nits, float) / 10000, 0, 1), M1)
+    return np.power((C1 + C2 * power) / (1 + C3 * power), M2)
+
+
+def pq_nits(coded: Any) -> Any:
+    power = np.power(coded, 1 / M2)
+    return np.power(np.maximum(power - C1, 0) / (C2 - C3 * power), 1 / M1) * 10000
+
+
+def bt2408(nits: Any, content: float, display: float = 203) -> Any:
+    """The EETF of ITU-R BT.2408 annex 5, with black at zero, as 8-bit sRGB."""
+    top = pq(content)
+    value = np.minimum(pq(nits) / top, 1)
+    peak = pq(display) / top
+    knee = 1.5 * peak - 0.5
+    t = (value - knee) / (1 - knee)
+    spline = (2 * t**3 - 3 * t**2 + 1) * knee + (t**3 - 2 * t**2 + t) * (1 - knee) + (-2 * t**3 + 3 * t**2) * peak
+    light = pq_nits(np.where(value < knee, value, spline) * top) / display
+    return srgb(np.minimum(light, 1))
+
+
+def srgb(light: Any) -> Any:
+    curve = 1.055 * np.power(light, 1 / 2.4) - 0.055
+    return np.round(np.where(light <= 0.0031308, light * 12.92, curve) * 255)
+
+
+def gray_row(values: Any, depth: int) -> gambaran.Image:
+    top = (1 << depth) - 1
+    coded = np.round(np.asarray(values) * top)
+    dtype = np.uint8 if depth == 8 else np.uint16
+    array = np.dstack([coded[None, :].astype(dtype)] * 3)
+    depths: Any = depth
+    return gambaran.from_array(array, bit_depth=depths)
+
+
+def eight_bit(image: gambaran.Image) -> Any:
+    return np.asarray(image.convert(bit_depth=8)).astype(int)
+
+
+NITS = [0, 1, 10, 50, 100, 203, 400, 700, 1000, 4000]
+
+
+@pytest.mark.parametrize("depth", [8, 10, 12, 16])
+@pytest.mark.parametrize("content", [1000, 4000])
+def test_pq_matches_bt2408(depth: int, content: float):
+    image = gray_row(pq(NITS), depth)
+    out = image.tonemap(input_profile="bt2020-pq", content_peak=content)
+    assert (out.mode, out.bit_depth) == ("RGB", depth)
+    result = eight_bit(out)[0]
+    assert np.ptp(result, axis=1).max() == 0, "neutral gray stays neutral"
+    # What the input depth could say, not what was asked of it.
+    stored = pq_nits(np.round(pq(NITS) * ((1 << depth) - 1)) / ((1 << depth) - 1))
+    assert np.abs(result[:, 0] - bt2408(stored, content)).max() <= 1
+
+
+def test_hlg_matches_bt2408():
+    signal = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    scene = np.where(
+        signal <= 0.5,
+        signal**2 / 3,
+        (np.exp((signal - 0.55991073) / 0.17883277) + 0.28466892) / 12,
+    )
+    nits = 1000 * scene**1.2
+    out = gray_row(signal, 16).tonemap(input_profile="bt2020-hlg")
+    assert np.abs(eight_bit(out)[0, :, 0] - bt2408(nits, 1000)).max() <= 1
+
+
+def test_float_is_light_with_one_at_sdr_white():
+    light = np.array([0.0, 0.05, 0.5, 1.0, 4.0], np.float32)
+    image = gambaran.from_array(np.dstack([light[None, :]] * 3))
+    out = image.tonemap(content_peak=1000)
+    assert out.bit_depth == 16
+    assert np.abs(eight_bit(out)[0, :, 0] - bt2408(light * 203, 1000)).max() <= 1
+
+
+def test_wide_gamut_is_converted():
+    red = np.array([[[pq(100), 0, 0]]])
+    image = gambaran.from_array(np.round(red * 65535).astype(np.uint16), bit_depth=16)
+    out = eight_bit(image.tonemap(input_profile="bt2020-pq", method="clamp"))[0, 0]
+    # BT.2020 red is outside sRGB: the rest clips to zero.
+    assert abs(out[0] - srgb(1.6605 * 100 / 203)) <= 1
+    assert out[1:].tolist() == [0, 0]
+
+
+@pytest.mark.parametrize("name", ["pq.avif", "pq.heic", "pq.jxl"])
+def test_files_that_say_they_are_pq(name: str):
+    image = gambaran.open(FIXTURES / name)
+    peak = image.content_peak
+    assert peak is not None
+    assert peak == (10000 if name.endswith("jxl") else 800)
+    out = image.tonemap()
+    patches = eight_bit(out)[0, 8::16]
+    expected = bt2408([10, 100, 203, 1000], peak)
+    # The patches were written in 8-bit PQ.
+    assert np.abs(patches - expected[:, None]).max() <= 2, patches.tolist()
+    assert out.icc_profile is not None
+
+
+def with_chunks(data: bytes, *chunks: tuple[bytes, bytes]) -> bytes:
+    made = b"".join(
+        struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body)) for kind, body in chunks
+    )
+    # After the signature and IHDR.
+    return data[:33] + made + data[33:]
+
+
+def test_png_states_pq_and_its_light_level():
+    data = BytesIO()
+    value = round(float(pq(100)) * 255)
+    Image.new("RGB", (4, 4), (value, value, value)).save(data, "png")
+    tagged = with_chunks(
+        data.getvalue(),
+        (b"cICP", bytes([9, 16, 0, 1])),
+        (b"cLLI", struct.pack(">II", 600 * 10000, 100 * 10000)),
+    )
+    image = gambaran.open(tagged)
+    assert image.content_peak == 600
+    assert abs(eight_bit(image.tonemap())[0, 0, 0] - bt2408(pq_nits(value / 255), 600)) <= 1
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "reinhard",
+        "reinhard-tuned",
+        "reinhard-extended",
+        "reinhard-jodie",
+        "filmic",
+        "filmic-spline",
+        "aces",
+        "agx",
+        "agx-punchy",
+        "agx-golden",
+        "clamp",
+    ],
+)
+def test_every_method_keeps_order(method: Any):
+    rgba = np.dstack([np.round(pq(NITS) * 65535).astype(np.uint16)[None, :]] * 4)
+    image = gambaran.from_array(rgba, bit_depth=16)
+    out = image.tonemap(input_profile="bt2020-pq", method=method)
+    result = np.asarray(out)[0]
+    assert np.all(np.diff(result[:, 0].astype(int)) >= 0)
+    np.testing.assert_array_equal(result[:, 3], rgba[0, :, 3])
+
+
+def test_refusals():
+    sdr = gambaran.new("RGB", (2, 2))
+    with pytest.raises(gambaran.DecodeError, match="not PQ or HLG"):
+        sdr.tonemap()
+    hdr = gray_row(pq(NITS), 16)
+    with pytest.raises(gambaran.DecodeError, match="unknown"):
+        hdr.tonemap(input_profile="bt2020-pq", method="magic")  # pyrefly: ignore
+    with pytest.raises(ValueError, match="positive"):
+        hdr.tonemap(input_profile="bt2020-pq", content_peak=0)
+    with pytest.raises(ValueError, match="RGB"):
+        hdr.tonemap("gray", input_profile="bt2020-pq")

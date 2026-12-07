@@ -7,6 +7,7 @@ mod icc;
 mod ops;
 mod profile;
 mod resize;
+mod tone;
 
 use std::{
     borrow::Cow,
@@ -981,6 +982,115 @@ impl Image {
         self.derived(py, layout, vec![raster], icc)
     }
 
+    /// HDR (PQ, HLG or linear float) brought into an SDR `profile`.
+    ///
+    /// `method` is "bt2408", "reinhard", "reinhard-tuned", "reinhard-extended",
+    /// "reinhard-jodie", "filmic", "filmic-spline", "aces", "agx", "agx-punchy",
+    /// "agx-golden" or "clamp", applied to linear RGB. The peaks are in cd/m²; `content_peak` defaults to what the file states, else 1000.
+    /// The pixels are read as `input_profile`, else the file's PQ or HLG colour
+    /// codes, else its profile. The depth stays, except that float becomes 16.
+    #[pyo3(signature = (
+        profile = None, *, method = "bt2408", content_peak = None, display_peak = 203.0,
+        exposure = 1.0, input_profile = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn tonemap(
+        &self,
+        py: Python<'_>,
+        profile: Option<&Bound<'_, PyAny>>,
+        method: &str,
+        content_peak: Option<f32>,
+        display_peak: f32,
+        exposure: f32,
+        input_profile: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let target = match profile {
+            Some(profile) => Profile::of(profile)?,
+            None => Profile::of(pyo3::types::PyString::new(py, "srgb").as_any())?,
+        };
+        if icc::space_of(&target.inner).map_err(error)? != Space::Rgb {
+            return Err(PyValueError::new_err(
+                "tonemap() needs an RGB target profile",
+            ));
+        }
+        let given = input_profile.map(Profile::of).transpose()?;
+        let content_peak = content_peak
+            .or_else(|| self.content_peak())
+            .unwrap_or(1000.0);
+        let positive = |v: f32| v.is_finite() && v > 0.0;
+        if ![content_peak, display_peak, exposure]
+            .into_iter()
+            .all(positive)
+        {
+            return Err(PyValueError::new_err(
+                "content_peak, display_peak and exposure are positive numbers",
+            ));
+        }
+        let settings = tone::Settings {
+            method,
+            content_peak,
+            display_peak,
+            exposure,
+        };
+        let (layout, planes, palette) = self.pixels(py)?;
+        let embedded = self.icc.as_deref();
+        let float_file = self.float_file();
+        let threads = self.threads.get();
+        let (layout, raster) = py
+            .detach(|| {
+                let (mut layout, raster) = interleaved(layout, &planes, palette)?;
+                let mut raster = raster.into_owned();
+                let mut source = match given {
+                    Some(source) => source.inner,
+                    // The file's codes come before a profile that, for HDR, is
+                    // only a fallback for readers that do not know them.
+                    None => match (
+                        embedded,
+                        icc::assumed(layout.space, layout.cicp, float_file),
+                    ) {
+                        (_, Ok(coded)) if tone::transfer_of(&coded).is_some() => coded,
+                        (Some(bytes), _) => icc::parse(bytes)?,
+                        (None, coded) => coded?,
+                    },
+                };
+                // Gray, and depths with no tone mapper, are widened first.
+                let (float, stored) = (layout.depth == 32, layout.depth);
+                let depth = match layout.depth {
+                    10 | 12 | 14 | 16 | 32 => layout.depth,
+                    _ => 16,
+                };
+                if layout.space != Space::Rgb || depth != layout.depth {
+                    let wanted = Target {
+                        space: Some(Space::Rgb),
+                        depth: Some(depth),
+                        ..Target::default()
+                    };
+                    let (made, mut planes) = convert::convert(layout, &[&raster], None, wanted)?;
+                    (layout, raster) = (made, planes.remove(0));
+                }
+                if float {
+                    raster = tone::pq_from_light(&raster, &mut source)?;
+                    layout.depth = 16;
+                }
+                let mut mapped = tone::tonemap(&raster, &source, &target.inner, settings, threads)?;
+                let mut layout = Layout {
+                    cicp: None,
+                    ..layout
+                };
+                if !float && stored != layout.depth {
+                    let wanted = Target {
+                        depth: Some(stored),
+                        ..Target::default()
+                    };
+                    let (made, mut planes) = convert::convert(layout, &[&mapped], None, wanted)?;
+                    (layout, mapped) = (made, planes.remove(0));
+                }
+                Ok::<_, ImgSeqError>((layout, mapped))
+            })
+            .map_err(error)?;
+        self.derived(py, layout, vec![raster], Some(Arc::clone(&target.bytes)))
+    }
+
     /// A new image with these pixels moved into another ICC `profile`: a
     /// `Profile`, bytes, or a built-in name.
     ///
@@ -1049,6 +1159,12 @@ impl Image {
     #[getter]
     fn planes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, self.loaded(py)?.planes.iter().map(|p| p.clone_ref(py)))
+    }
+
+    /// The brightest the file says it gets, in cd/m², for HDR files that say.
+    #[getter]
+    fn content_peak(&self) -> Option<f32> {
+        self.origin.as_ref()?.segment.info.extra.content_peak
     }
 
     /// Bits per index the palette file stored: 1, 2, 4 or 8. None otherwise.

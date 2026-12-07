@@ -167,6 +167,7 @@ pub fn image_info(
         exif,
         orientation,
         palette_bits,
+        content_peak,
     ) = {
         let mut decoder = png::Decoder::new(&mut *file);
         // The one transformation `image`'s own png decoder sets, so the layout this
@@ -209,12 +210,25 @@ pub fn image_info(
             exif,
             orientation,
             (header.color_type == png::ColorType::Indexed).then_some(header.bit_depth as u8),
+            // `cLLi`, else the mastering display, in units of 0.0001 cd/m².
+            header
+                .content_light_level
+                .map(|light| light.max_content_light_level)
+                .filter(|&peak| peak > 0)
+                .or_else(|| {
+                    header
+                        .mastering_display_color_volume
+                        .map(|display| display.max_luminance)
+                })
+                .filter(|&peak| peak > 0)
+                .map(|peak| peak as f32 / 10000.0),
         )
     };
 
     Ok(Some(ImageInfo {
         extra: gambaran_dasar::decoder::Extra {
             palette_bits,
+            content_peak,
             ..Default::default()
         },
         route: None,

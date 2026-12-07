@@ -204,6 +204,8 @@ pub struct Extra {
     pub palette_bits: Option<u8>,
     /// Keep the rows read before a PNG's data runs out or turns bad.
     pub allow_truncated: bool,
+    /// The brightest the picture gets, in cd/m², as an HDR file states it.
+    pub content_peak: Option<f32>,
 }
 
 #[derive(Clone, Debug)]

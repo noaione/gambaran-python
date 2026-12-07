@@ -123,6 +123,8 @@ pub struct Header {
     /// The colour description the codestream states with its codes, which is
     /// `None` for a file that carries an icc profile instead.
     cicp: Option<Cicp>,
+    /// The brightness the codestream is meant for, in cd/m².
+    intensity_target: f32,
 }
 
 impl Header {
@@ -173,6 +175,7 @@ impl Header {
                 JxlColorProfile::Simple(_) => None,
             },
             cicp: cicp_of(profile),
+            intensity_target: info.tone_mapping.intensity_target,
         })
     }
 
@@ -388,7 +391,14 @@ pub fn image_info(
     let header = Header::read(&decoder, label)?;
     Ok((
         ImageInfo {
-            extra: Default::default(),
+            // SDR files state a target too, which says nothing about them.
+            extra: gambaran_dasar::decoder::Extra {
+                content_peak: header
+                    .cicp
+                    .filter(|cicp| matches!(cicp.transfer, 16 | 18))
+                    .map(|_| header.intensity_target),
+                ..Default::default()
+            },
             route: None,
             subimage: None,
             source: source.clone(),

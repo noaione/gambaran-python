@@ -18,6 +18,7 @@
 - the `area` kernel is now the exact area average.
 - `Image.median`, `Image.quantize`, `Image.palette_bit_depth` and
   `convert(weights=)`.
+- `Image.tonemap` for HDR, and `Image.content_peak`.
 - `open(max_pixels=)` and `open(allow_truncated=)`.
 - `thumbnail` of an unread JPEG, WebP or JPEG 2000 file decodes it at reduced
   size, unless `linear=True`.
