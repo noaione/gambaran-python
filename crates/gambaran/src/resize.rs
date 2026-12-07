@@ -121,8 +121,87 @@ where
     Ok(out)
 }
 
+/// For each of `to` outputs along an axis of `from` samples: the first sample it
+/// covers, and the share of itself that each sample it covers makes up.
+fn coverage(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+    let (from, to) = (from as u64, to as u64);
+    (0..to)
+        .map(|index| {
+            // In units of 1 / (from * to) every edge is a whole number.
+            let (low, high) = (index * from, (index + 1) * from);
+            let shares = (low / to..high.div_ceil(to))
+                .map(|at| (((at + 1) * to).min(high) - (at * to).max(low)) as f32 / from as f32)
+                .collect();
+            ((low / to) as usize, shares)
+        })
+        .collect()
+}
+
+/// The exact area average, which pic-scale's `area` is not: its window spans
+/// twice the scale.
+// shortcut: single threaded; split the rows if it ever shows in a profile.
+fn area(raster: &Raster, to: (u32, u32), alpha: bool) -> Result<Raster> {
+    let channels = raster.channels;
+    let opaque = if raster.float {
+        1.0
+    } else {
+        white(raster.bit_depth)
+    };
+    let mut values = Vec::new();
+    load_into(&raster.data, raster.bit_depth, &mut values);
+    // Premultiplied, so colour under transparent pixels does not bleed out.
+    if alpha {
+        for pixel in values.chunks_exact_mut(channels) {
+            let covered = pixel[channels - 1] / opaque;
+            pixel[..channels - 1].iter_mut().for_each(|v| *v *= covered);
+        }
+    }
+    let wide = coverage(raster.width as usize, to.0 as usize);
+    let tall = coverage(raster.height as usize, to.1 as usize);
+    let row = to.0 as usize * channels;
+    let mut across = vec![0.0f32; row * raster.height as usize];
+    for (line, source) in across
+        .chunks_exact_mut(row)
+        .zip(values.chunks_exact(raster.width as usize * channels))
+    {
+        for (pixel, (start, shares)) in line.chunks_exact_mut(channels).zip(&wide) {
+            for (from, share) in source[start * channels..]
+                .chunks_exact(channels)
+                .zip(shares)
+            {
+                pixel
+                    .iter_mut()
+                    .zip(from)
+                    .for_each(|(sum, v)| *sum += v * share);
+            }
+        }
+    }
+    drop(values);
+    let mut out = vec![0.0f32; row * to.1 as usize];
+    for (line, (start, shares)) in out.chunks_exact_mut(row).zip(&tall) {
+        for (source, share) in across[start * row..].chunks_exact(row).zip(shares) {
+            line.iter_mut()
+                .zip(source)
+                .for_each(|(sum, v)| *sum += v * share);
+        }
+    }
+    if alpha {
+        for pixel in out.chunks_exact_mut(channels) {
+            let covered = pixel[channels - 1] / opaque;
+            let undo = if covered > 1e-6 { covered.recip() } else { 0.0 };
+            pixel[..channels - 1].iter_mut().for_each(|v| *v *= undo);
+        }
+    }
+    let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
+    store_into(raster.bit_depth, out.into_iter(), &mut data);
+    Ok(raster_of(to.0, to.1, channels, raster.bit_depth, data))
+}
+
 /// One to four interleaved channels; `alpha` says the last one is coverage.
 fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Result<Raster> {
+    if matches!(options.kernel, ResamplingFunction::Area) {
+        return area(raster, to, alpha);
+    }
     let from = (raster.width as usize, raster.height as usize);
     let size = (to.0 as usize, to.1 as usize);
     let (source, target) = (
@@ -460,7 +539,8 @@ pub fn resize(
         return linear_yuv(layout, planes, to, options);
     }
     if layout.space != Space::Yuv {
-        let raster = if first.channels > 4 {
+        let any_count = matches!(options.kernel, ResamplingFunction::Area);
+        let raster = if first.channels > 4 && !any_count {
             each_channel(first, to, options)?
         } else if options.linear && matches!(layout.space, Space::Gray | Space::Rgb) {
             let curve = if options.light {

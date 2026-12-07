@@ -110,6 +110,35 @@ def test_cmyk_with_only_black_at_full_size():
     np.testing.assert_array_equal(np.asarray(gambaran.open(path)), np.asarray(Image.open(path)))
 
 
+def covered(length: int, to: int) -> np.ndarray:
+    """How much of each of `length` samples falls into each of `to` outputs."""
+    edges = np.arange(to + 1) * length / to
+    at = np.arange(length)
+    overlap = np.minimum(edges[1:, None], at + 1) - np.maximum(edges[:-1, None], at)
+    return np.clip(overlap, 0, None) * to / length
+
+
+@pytest.mark.parametrize("size", [(48, 32), (37, 29), (96, 5), (7, 64), (150, 100)])
+def test_area_is_the_exact_average(size: tuple[int, int]):
+    gray = np.random.default_rng(0).integers(0, 256, (64, 96), np.uint8)
+    data = BytesIO()
+    Image.fromarray(gray).save(data, "png")
+    image = gambaran.open(data.getvalue())
+    exact = covered(64, size[1]) @ gray @ covered(96, size[0]).T
+    for depth, scale in ((8, 1), (16, 257), (32, 1 / 255)):
+        got = np.asarray(image.convert(bit_depth=depth).resize(size, "area")) / scale
+        assert np.abs(got - exact).max() <= 0.51, depth
+
+
+def test_area_does_not_bleed_colour_from_transparent_pixels():
+    rgba = np.zeros((2, 2, 4), np.uint8)
+    rgba[0] = (200, 100, 50, 255)
+    rgba[1] = (0, 255, 0, 0)
+    data = BytesIO()
+    Image.fromarray(rgba, "RGBA").save(data, "png")
+    assert np.asarray(gambaran.open(data.getvalue()).resize((1, 1), "area"))[0, 0].tolist() == [200, 100, 50, 128]
+
+
 @pytest.mark.parametrize(("size", "subsampling"), [((16, 8), "4:2:0"), ((15, 8), "4:4:4"), ((16, 7), "4:4:4")])
 def test_odd_sized_yuv_is_upsampled(size: tuple[int, int], subsampling: str):
     data = BytesIO()

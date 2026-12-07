@@ -54,8 +54,8 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
 - whether float values are linear follows the file, not the current depth.
 - moxcms rewrites lookup-table profiles wrongly: `Profile` never re-encodes one.
 - moxcms's `update_rgb_colorimetry_from_cicp` returns false when it worked.
-- every pic-scale kernel is exposed. neither its `box` nor its `area` is an
-  exact area average (`docs/implementation.md`).
+- every pic-scale kernel is exposed, except that `area` is our own: neither
+  pic-scale's `box` nor its `area` is an exact area average.
 - do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
   unwind into a Python exception.
 - `hpvcd` does not apply the clean aperture or orientation on its planar path;
