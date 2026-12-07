@@ -17,6 +17,8 @@ fast. it opens, decodes, converts, resizes and applies ICC profiles.
 - `tests/fixtures`: sample files shared by the Rust and Python suites. the crates
   came from `vs-imageseqs`, whose `tests/make-*-fixtures.py` generated them.
 
+`docs/implementation.md` is what to build next and why.
+
 python 3.12 or newer, stable-ABI (`abi3-py312`) plus `abi3t-py315`.
 
 ## rules
@@ -52,7 +54,8 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
 - whether float values are linear follows the file, not the current depth.
 - moxcms rewrites lookup-table profiles wrongly: `Profile` never re-encodes one.
 - moxcms's `update_rgb_colorimetry_from_cicp` returns false when it worked.
-- every pic-scale kernel is exposed. its `box` is not an area average (`area` is).
+- every pic-scale kernel is exposed. neither its `box` nor its `area` is an
+  exact area average (`docs/implementation.md`).
 - do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
   unwind into a Python exception.
 - `hpvcd` does not apply the clean aperture or orientation on its planar path;

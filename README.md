@@ -99,8 +99,8 @@ image.thumbnail((256, 256), crop=True)  # fills the box
   soft`, `lagrange2`, `lagrange3`, `ewa-mitchell-netravalli`, `ewa-catmull-
   rom`, `area`.
   `linear` and `mitchell` also work.
-- `box` is `pic-scale`'s own and is wider than Pillow's. for an area average,
-  use `area`.
+- `box` and `area` are `pic-scale`'s own, and neither is an exact area average:
+  both span twice the scale, so they blur more than Pillow's `BOX`.
 - alpha is premultiplied while filtering, except in YUV planes and CMYK.
 - `linear=True` uses the file's sRGB, PQ or HLG curve. it does nothing for CMYK.
 - `thumbnail` returns gray or RGB(A), converted to sRGB if the file is in
