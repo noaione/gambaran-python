@@ -22,15 +22,19 @@ is. report it upstream.
 
 ### tone mapping
 
-notes for updating `gainforge` (0.5.2 here), all worth reporting upstream:
+only `gainforge`'s curves are used (0.5.2 here); the pipeline around them is in
+`tone.rs`. its own is not, and these are worth reporting upstream:
 
-- its Yrg working space tints neutral gray and its JzAzBz one puts curves made
-  for light onto a perceptual lightness. only its curves and its linear RGB path
-  are used; `yrg` and `jzazbz` are ours, in `tone.rs`.
-- its 8-bit mappers come out far darker than the others, so 8-bit pictures are
-  mapped at 16 bits.
-- its BT.2408 curve reads 1.0 as the content peak while its PQ and HLG tables do
-  not scale to that. `tone.rs` corrects with the exposure.
+- luminance weights come from the D50 adapted profile matrix.
+- the Yrg working space tints neutral gray, and the JzAzBz one puts curves made
+  for light onto a perceptual lightness.
+- the 8-bit mappers come out far darker than the others.
+- the BT.2408 curve reads 1.0 as the content peak while the PQ and HLG tables do
+  not scale to that.
+
+the three spaces were compared with `colour-science` on random colours, to about
+one 8-bit code. how much colourfulness `jzazbz` keeps as highlights dim is our
+own choice: it falls with lightness.
 
 filmic spline runs on its default parameters.
 

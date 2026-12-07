@@ -1,14 +1,19 @@
-//! HDR to SDR, by `gainforge`.
+//! HDR to SDR: `gainforge`'s curves, applied to linear light here.
+//!
+//! Only the curves are used. Its own pipeline takes luminance weights from the
+//! D50 adapted profile matrix, comes out far darker at 8 bits, hands BT.2408
+//! values on another scale than it reads, tints gray in its Yrg space and puts
+//! curves made for light onto a perceptual lightness in its `JzAzBz` one.
 
 use gainforge::{
     AgxCustomLook, AgxLook, FilmicSplineParameters, GainHdrMetadata, GamutClipping,
-    MappingColorSpace, RgbToneMapperParameters, ToneMapping, ToneMappingMethod,
+    MappingColorSpace, RgbToneMapperParameters, ToneMappingMethod,
 };
 use gambaran_dasar::{
     error::{ImgSeqError, Result},
     raster::Raster,
 };
-use moxcms::{CicpProfile, ColorProfile, MatrixCoefficients, Rgb, TransferCharacteristics};
+use moxcms::{ColorProfile, Rgb, TransferCharacteristics, Xyzd};
 
 use crate::{
     convert::{Space, raster_of, reserve},
@@ -73,34 +78,10 @@ impl Settings<'_> {
             }
         })
     }
-
-    /// `transfer` is the curve of the source, which decides what its linear 1.0
-    /// stands for.
-    ///
-    /// Always linear RGB: `gainforge`'s Yrg tints neutral gray, and its JzAzBz
-    /// puts curves made for light onto a perceptual lightness. The other two
-    /// spaces are [`by_lightness`]'s.
-    fn space(&self, transfer: TransferCharacteristics) -> MappingColorSpace {
-        let mut exposure = self.exposure;
-        // BT.2408 reads 1.0 as the content peak, but `gainforge` hands it PQ
-        // with 1.0 at 10000 cd/m² and HLG with 1.0 at SDR white.
-        if self.method == "bt2408" {
-            let unit = if transfer == TransferCharacteristics::Hlg {
-                SDR_WHITE
-            } else {
-                10000.0
-            };
-            exposure *= unit / self.content_peak;
-        }
-        MappingColorSpace::Rgb(RgbToneMapperParameters {
-            exposure,
-            gamut_clipping: GamutClipping::Clip,
-        })
-    }
 }
 
-fn not_hdr() -> ImgSeqError {
-    ImgSeqError::new("the source is not PQ or HLG, so there is nothing to map")
+fn failed(error: impl std::fmt::Display) -> ImgSeqError {
+    ImgSeqError::new(format!("tone mapping failed: {error}"))
 }
 
 /// The curve of `source`, when it is one with highlights above SDR white.
@@ -115,124 +96,6 @@ pub fn transfer_of(source: &ColorProfile) -> Option<TransferCharacteristics> {
                 TransferCharacteristics::Smpte2084 | TransferCharacteristics::Hlg
             )
         })
-}
-
-/// Linear light with 1.0 at SDR white, as 16-bit PQ in the same primaries, which
-/// is what the tone mappers read. Alpha stays linear.
-pub fn pq_from_light(raster: &Raster, source: &mut ColorProfile) -> Result<Raster> {
-    let primaries = source
-        .cicp
-        .map_or(moxcms::CicpColorPrimaries::Bt709, |c| c.color_primaries);
-    source.cicp = Some(CicpProfile {
-        color_primaries: primaries,
-        transfer_characteristics: TransferCharacteristics::Smpte2084,
-        matrix_coefficients: MatrixCoefficients::Identity,
-        full_range: true,
-    });
-    let pq = |light: f32| {
-        let power = (light * SDR_WHITE / 10000.0)
-            .clamp(0.0, 1.0)
-            .powf(0.159_301_76);
-        ((0.835_937_5 + 18.851_563 * power) / (1.0 + 18.6875 * power)).powf(78.84375)
-    };
-    let channels = raster.channels;
-    let mut data = reserve(raster.data.len() / 2)?;
-    for (index, sample) in raster.data.as_chunks::<4>().0.iter().enumerate() {
-        let value = f32::from_ne_bytes(*sample);
-        let coded = if channels == 4 && index % 4 == 3 {
-            value.clamp(0.0, 1.0)
-        } else {
-            pq(value.max(0.0))
-        };
-        data.extend_from_slice(&((coded * 65535.0).round() as u16).to_ne_bytes());
-    }
-    Ok(raster_of(raster.width, raster.height, channels, 16, data))
-}
-
-fn rows<T: Copy + Default + Send + Sync + std::fmt::Debug>(
-    mapper: &ToneMapping<T>,
-    samples: &[T],
-    row: usize,
-    threads: usize,
-) -> Result<Vec<T>> {
-    let mut out = vec![T::default(); samples.len()];
-    let height = samples.len() / row;
-    let share = height.div_ceil(threads.clamp(1, height.max(1))).max(1) * row;
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = samples
-            .chunks(share)
-            .zip(out.chunks_mut(share))
-            .map(|(from, to)| {
-                scope.spawn(move || {
-                    from.chunks_exact(row)
-                        .zip(to.chunks_exact_mut(row))
-                        .try_for_each(|(from, to)| mapper.tonemap_lane(from, to))
-                })
-            })
-            .collect();
-        workers.into_iter().try_for_each(|worker| {
-            worker
-                .join()
-                .map_err(|_| ImgSeqError::new("tone mapping panicked"))?
-                .map_err(|error| ImgSeqError::new(format!("tone mapping failed: {error}")))
-        })
-    })?;
-    Ok(out)
-}
-
-/// An RGB or RGBA raster of 10, 12, 14 or 16 bits, from `source` (PQ or HLG)
-/// into `target`, at the same depth.
-pub fn tonemap(
-    raster: &Raster,
-    source: &ColorProfile,
-    target: &ColorProfile,
-    settings: Settings<'_>,
-    threads: usize,
-) -> Result<Raster> {
-    let transfer = transfer_of(source).ok_or_else(not_hdr)?;
-    let (method, space) = (settings.method()?, settings.space(transfer));
-    let row = raster.width as usize * raster.channels;
-    let alpha = raster.channels == 4;
-    macro_rules! mapper {
-        ($rgb:ident, $rgba:ident) => {
-            if alpha {
-                gainforge::$rgba(source, target, method, space)
-            } else {
-                gainforge::$rgb(source, target, method, space)
-            }
-            .map_err(|error| ImgSeqError::new(format!("tone mapping failed: {error}")))?
-        };
-    }
-    // Not the 8-bit one, which comes out far darker than the others.
-    let mapper = match raster.bit_depth {
-        10 => mapper!(create_tone_mapper_rgb10, create_tone_mapper_rgba10),
-        12 => mapper!(create_tone_mapper_rgb12, create_tone_mapper_rgba12),
-        14 => mapper!(create_tone_mapper_rgb14, create_tone_mapper_rgba14),
-        16 => mapper!(create_tone_mapper_rgb16, create_tone_mapper_rgba16),
-        other => {
-            return Err(ImgSeqError::new(format!(
-                "{other}-bit samples cannot be tone mapped"
-            )));
-        }
-    };
-    let samples: Vec<u16> = raster
-        .data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&bytes| u16::from_ne_bytes(bytes))
-        .collect();
-    let data = rows(&mapper, &samples, row, threads)?
-        .into_iter()
-        .flat_map(u16::to_ne_bytes)
-        .collect();
-    Ok(raster_of(
-        raster.width,
-        raster.height,
-        raster.channels,
-        raster.bit_depth,
-        data,
-    ))
 }
 
 const PQ_M1: f32 = 0.159_301_76;
@@ -332,20 +195,78 @@ fn inverse(m: Matrix) -> Matrix {
     std::array::from_fn(|r| std::array::from_fn(|c| cofactor(c, r) / determinant))
 }
 
-/// Maps only how light a pixel is, in Yrg (its chromaticity stays) or `JzAzBz`
-/// (its perceived colour does), and gives linear light in the source primaries
-/// with 1.0 at display white. `raster` is 16 bits or fewer, PQ or HLG.
-pub fn by_lightness(
+/// How the stored samples become light, 1.0 being SDR white.
+enum Decode {
+    /// PQ, or HLG's scene light, by code value.
+    Table(Vec<f32>),
+    /// Float samples, which are light already.
+    Light,
+}
+
+/// The tone mapped picture as linear floats in `target`'s primaries, 1.0 being
+/// display white. `raster` is RGB or RGBA: PQ or HLG integers as `source`
+/// describes, or linear floats with 1.0 at SDR white.
+pub fn map(
     raster: &Raster,
     source: &ColorProfile,
     target: &ColorProfile,
     settings: Settings<'_>,
     threads: usize,
 ) -> Result<Raster> {
-    let transfer = transfer_of(source).ok_or_else(not_hdr)?;
-    let perceptual = settings.space == "jzazbz";
+    let float = raster.bit_depth == 32;
+    let transfer = match transfer_of(source) {
+        _ if float => None,
+        Some(transfer) => Some(transfer),
+        None => {
+            return Err(ImgSeqError::new(
+                "the source is not PQ or HLG, so there is nothing to map",
+            ));
+        }
+    };
+    let hlg = transfer == Some(TransferCharacteristics::Hlg);
+    let decode = if float {
+        Decode::Light
+    } else {
+        let top = (1u32 << raster.bit_depth) - 1;
+        Decode::Table(
+            (0..=top)
+                .map(|code| {
+                    let coded = code as f32 / top as f32;
+                    if !hlg {
+                        pq_eotf(coded, PQ_M2) * 10000.0 / SDR_WHITE
+                    } else if coded <= 0.5 {
+                        coded * coded / 3.0
+                    } else {
+                        (((coded - 0.559_910_7) / 0.178_832_77).exp() + 0.284_668_92) / 12.0
+                    }
+                })
+                .collect(),
+        )
+    };
+
+    // Profile colorants are adapted to D50; luminance and JzAzBz want D65.
+    let colorants = source.rgb_to_xyz_matrix().to_f32().v;
+    let to_xyz: Matrix = std::array::from_fn(|r| {
+        std::array::from_fn(|c| (0..3).map(|k| D50_TO_D65[r][k] * colorants[k][c]).sum())
+    });
+    let from_xyz = inverse(to_xyz);
+    let luma = to_xyz[1];
+    let gamut = source.transform_matrix(target).to_f32().v;
+
+    // The curves find their own luminance weights in the profile given.
+    let mut weighed = source.clone();
+    let colorant = |c: usize| {
+        Xyzd::new(
+            f64::from(to_xyz[0][c]),
+            f64::from(to_xyz[1][c]),
+            f64::from(to_xyz[2][c]),
+        )
+    };
+    weighed.red_colorant = colorant(0);
+    weighed.green_colorant = colorant(1);
+    weighed.blue_colorant = colorant(2);
     let mapper = gainforge::create_tone_mapper_rgb16(
-        source,
+        &weighed,
         target,
         settings.method()?,
         MappingColorSpace::Rgb(RgbToneMapperParameters {
@@ -353,94 +274,110 @@ pub fn by_lightness(
             gamut_clipping: GamutClipping::Clip,
         }),
     )
-    .map_err(|error| ImgSeqError::new(format!("tone mapping failed: {error}")))?;
-    // What the curve's input of 1.0 is, in SDR whites.
+    .map_err(failed)?;
+    // What the curve's input of 1.0 is, in SDR whites: BT.2408 reads it as the
+    // content peak.
     let unit = if settings.method == "bt2408" {
         settings.content_peak / SDR_WHITE
     } else {
         1.0
     };
-    let top = (1u32 << raster.bit_depth) - 1;
-    let linear: Vec<f32> = (0..=top)
-        .map(|code| {
-            let coded = code as f32 / top as f32;
-            settings.exposure
-                * if transfer == TransferCharacteristics::Hlg {
-                    let scene = if coded <= 0.5 {
-                        coded * coded / 3.0
-                    } else {
-                        (((coded - 0.559_910_7) / 0.178_832_77).exp() + 0.284_668_92) / 12.0
-                    };
-                    scene.powf(1.2) * 1000.0 / SDR_WHITE
-                } else {
-                    pq_eotf(coded, PQ_M2) * 10000.0 / SDR_WHITE
-                }
-        })
-        .collect();
-    let colorants = source.rgb_to_xyz_matrix().to_f32().v;
-    let to_xyz: Matrix = std::array::from_fn(|r| {
-        std::array::from_fn(|c| (0..3).map(|k| D50_TO_D65[r][k] * colorants[k][c]).sum())
-    });
-    let from_xyz = inverse(to_xyz);
-    let luma = colorants[1];
 
     let channels = raster.channels;
     let width = raster.width as usize;
-    let mut out = vec![0.0f32; raster.data.len() / 2];
-    let share = (raster.height as usize).div_ceil(threads.clamp(1, raster.height as usize))
-        * width
-        * channels;
+    let size = usize::from(raster.bit_depth.div_ceil(8));
+    let row_bytes = width * channels * size;
     let row = |from: &[u8], to: &mut [f32]| -> Result<()> {
-        let sample = |n: usize| u16::from_ne_bytes([from[2 * n], from[2 * n + 1]]);
-        let light = |n: usize| linear[usize::from(sample(n)).min(top as usize)];
-        // The curve is asked about neutrals as light as each pixel.
-        let mut neutral = Vec::with_capacity(width * 3);
-        let mut lightness = Vec::with_capacity(width);
+        let light = |n: usize| match &decode {
+            Decode::Light => f32::from_ne_bytes(std::array::from_fn(|b| from[4 * n + b])).max(0.0),
+            Decode::Table(table) => {
+                let code = if size == 1 {
+                    usize::from(from[n])
+                } else {
+                    usize::from(u16::from_ne_bytes([from[2 * n], from[2 * n + 1]]))
+                };
+                table[code.min(table.len() - 1)]
+            }
+        };
+        // What the curve is asked about: the channels, or a neutral as light as
+        // the pixel.
+        let mut asked = Vec::with_capacity(width * 3);
+        let mut pixels = Vec::with_capacity(width);
         for x in 0..width {
-            let rgb = [0, 1, 2].map(|c| light(x * channels + c));
-            let (gray, colour) = if perceptual {
-                let jab = jz::of(times(&to_xyz, rgb).map(|v| v * SDR_WHITE));
-                (jz::gray_luminance(jab[0], D65) / SDR_WHITE, jab)
-            } else {
-                (times(&[luma, [0.0; 3], [0.0; 3]], rgb)[0], rgb)
+            let mut rgb = [0, 1, 2].map(|c| light(x * channels + c));
+            if hlg {
+                // BT.2100's system gamma, on luminance, for a 1000 cd/m² screen.
+                let scene = times(&[luma, [0.0; 3], [0.0; 3]], rgb)[0];
+                let gain = scene.max(0.0).powf(0.2) * 1000.0 / SDR_WHITE;
+                rgb = rgb.map(|v| v * gain);
+            }
+            let rgb = rgb.map(|v| v * settings.exposure);
+            let (gray, colour) = match settings.space {
+                "jzazbz" => {
+                    let jab = jz::of(times(&to_xyz, rgb).map(|v| v * SDR_WHITE));
+                    (jz::gray_luminance(jab[0], D65) / SDR_WHITE, jab)
+                }
+                "yrg" => (times(&[luma, [0.0; 3], [0.0; 3]], rgb)[0], rgb),
+                _ => (0.0, rgb),
             };
-            neutral.extend_from_slice(&[gray / unit; 3]);
-            lightness.push((gray, colour));
+            let ask = if settings.space == "rgb" {
+                rgb
+            } else {
+                [gray; 3]
+            };
+            asked.extend_from_slice(&ask.map(|v| v / unit));
+            pixels.push((gray, colour));
         }
-        mapper
-            .tonemap_linearized_lane(&mut neutral)
-            .map_err(|error| ImgSeqError::new(format!("tone mapping failed: {error}")))?;
-        for (x, (gray, colour)) in lightness.into_iter().enumerate() {
-            let mapped = neutral[x * 3 + 1].max(0.0);
-            let rgb = if perceptual {
-                let light = jz::of(D65.map(|v| v * mapped * SDR_WHITE))[0];
-                // Colourfulness falls with lightness, and never grows.
-                let keep = (light / colour[0].max(1e-9)).min(1.0);
-                let xyz = jz::to_xyz([light, colour[1] * keep, colour[2] * keep]);
-                times(&from_xyz, xyz).map(|v| v / SDR_WHITE)
-            } else if gray > 0.0 {
-                colour.map(|v| v * mapped / gray)
-            } else {
-                [0.0; 3]
+        mapper.tonemap_linearized_lane(&mut asked).map_err(failed)?;
+        for (x, (gray, colour)) in pixels.into_iter().enumerate() {
+            let answer = [asked[x * 3], asked[x * 3 + 1], asked[x * 3 + 2]];
+            let rgb = match settings.space {
+                "jzazbz" => {
+                    let light = jz::of(D65.map(|v| v * answer[1].max(0.0) * SDR_WHITE))[0];
+                    // Colourfulness falls with lightness, and never grows.
+                    let keep = (light / colour[0].max(1e-9)).min(1.0);
+                    let xyz = jz::to_xyz([light, colour[1] * keep, colour[2] * keep]);
+                    times(&from_xyz, xyz).map(|v| v / SDR_WHITE)
+                }
+                "yrg" if gray > 0.0 => colour.map(|v| v * answer[1].max(0.0) / gray),
+                "yrg" => [0.0; 3],
+                _ => answer,
             };
+            // Into the target's colours; what is too bright keeps its hue.
+            let moved = times(&gamut, rgb).map(|v| v.max(0.0));
+            let over = moved.into_iter().fold(1.0, f32::max);
             for c in 0..3 {
-                to[x * channels + c] = rgb[c].clamp(0.0, 1.0);
+                to[x * channels + c] = moved[c] / over;
             }
             if channels == 4 {
-                to[x * 4 + 3] = f32::from(sample(x * 4 + 3)) / top as f32;
+                let n = x * 4 + 3;
+                to[n] = match &decode {
+                    Decode::Light => light(n).min(1.0),
+                    Decode::Table(table) => {
+                        let code = if size == 1 {
+                            f32::from(from[n])
+                        } else {
+                            f32::from(u16::from_ne_bytes([from[2 * n], from[2 * n + 1]]))
+                        };
+                        code / (table.len() - 1) as f32
+                    }
+                };
             }
         }
         Ok(())
     };
+
+    let mut out = vec![0.0f32; raster.data.len() / size];
+    let share = (raster.height as usize).div_ceil(threads.clamp(1, raster.height as usize));
     std::thread::scope(|scope| {
         let workers: Vec<_> = raster
             .data
-            .chunks(share * 2)
-            .zip(out.chunks_mut(share))
+            .chunks(share * row_bytes)
+            .zip(out.chunks_mut(share * width * channels))
             .map(|(from, to)| {
                 let row = &row;
                 scope.spawn(move || {
-                    from.chunks_exact(width * channels * 2)
+                    from.chunks_exact(row_bytes)
                         .zip(to.chunks_exact_mut(width * channels))
                         .try_for_each(|(from, to)| row(from, to))
                 })
@@ -457,16 +394,15 @@ pub fn by_lightness(
     Ok(raster_of(raster.width, raster.height, channels, 32, data))
 }
 
-/// Linear light in `source`'s primaries into `target`, still as floats.
-pub fn encode_light(
+/// Linear light in `target`'s primaries through its curve, still as floats.
+pub fn encode(
     raster: &Raster,
-    source: &ColorProfile,
     target: &ColorProfile,
     options: icc::Options,
     alpha: bool,
     threads: usize,
 ) -> Result<Raster> {
-    let light = icc::linear(source.clone());
+    let light = icc::linear(target.clone());
     icc::Pipeline::new(light, target.clone(), options)?.apply(raster, Space::Rgb, alpha, threads)
 }
 

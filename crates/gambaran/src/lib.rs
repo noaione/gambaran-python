@@ -1075,7 +1075,7 @@ impl Image {
             .detach(|| {
                 let (mut layout, raster) = interleaved(layout, &planes, palette)?;
                 let mut raster = raster.into_owned();
-                let mut source = match given {
+                let source = match given {
                     Some(source) => source.inner,
                     // The file's codes come before a profile that, for HDR, is
                     // only a fallback for readers that do not know them.
@@ -1088,63 +1088,28 @@ impl Image {
                         (None, coded) => coded?,
                     },
                 };
-                // Gray, and depths with no tone mapper, are widened first.
-                let (float, stored) = (layout.depth == 32, layout.depth);
-                let depth = match layout.depth {
-                    10 | 12 | 14 | 16 | 32 => layout.depth,
-                    _ => 16,
-                };
-                if layout.space != Space::Rgb || depth != layout.depth {
+                if layout.space != Space::Rgb {
                     let wanted = Target {
                         space: Some(Space::Rgb),
-                        depth: Some(depth),
                         ..Target::default()
                     };
                     let (made, mut planes) = convert::convert(layout, &[&raster], None, wanted)?;
                     (layout, raster) = (made, planes.remove(0));
                 }
-                if float {
-                    raster = tone::pq_from_light(&raster, &mut source)?;
-                    layout.depth = 16;
-                }
-                let mut mapped = if settings.space == "rgb" {
-                    tone::tonemap(&raster, &source, &target.inner, settings, threads)?
-                } else {
-                    let light =
-                        tone::by_lightness(&raster, &source, &target.inner, settings, threads)?;
-                    let coded = tone::encode_light(
-                        &light,
-                        &source,
-                        &target.inner,
-                        options,
-                        layout.alpha,
-                        threads,
-                    )?;
-                    let wanted = Target {
-                        depth: Some(layout.depth),
-                        ..Target::default()
-                    };
-                    let floats = Layout {
-                        depth: 32,
-                        cicp: None,
-                        ..layout
-                    };
-                    convert::convert(floats, &[&coded], None, wanted)?
-                        .1
-                        .remove(0)
+                let light = tone::map(&raster, &source, &target.inner, settings, threads)?;
+                let coded = tone::encode(&light, &target.inner, options, layout.alpha, threads)?;
+                // Float comes out as 16 bits, the rest at the depth it had.
+                let wanted = Target {
+                    depth: Some(if layout.depth == 32 { 16 } else { layout.depth }),
+                    ..Target::default()
                 };
-                let mut layout = Layout {
+                let floats = Layout {
+                    depth: 32,
                     cicp: None,
                     ..layout
                 };
-                if !float && stored != layout.depth {
-                    let wanted = Target {
-                        depth: Some(stored),
-                        ..Target::default()
-                    };
-                    let (made, mut planes) = convert::convert(layout, &[&mapped], None, wanted)?;
-                    (layout, mapped) = (made, planes.remove(0));
-                }
+                let (layout, mut planes) = convert::convert(floats, &[&coded], None, wanted)?;
+                let mapped = planes.remove(0);
                 Ok::<_, ImgSeqError>((layout, mapped))
             })
             .map_err(error)?;

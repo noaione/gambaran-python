@@ -59,7 +59,7 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
   pic-scale's `box` nor its `area` is an exact area average.
 - metadata belongs to `prasasti-gambar` and levels and posterize to
   `genga-python`: don't add them here.
-- `gainforge` is only right in linear RGB above 8 bits; see
+- only `gainforge`'s curves are used, on linear light; see
   `docs/implementation.md` before changing `tone.rs`.
 - do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
   unwind into a Python exception.

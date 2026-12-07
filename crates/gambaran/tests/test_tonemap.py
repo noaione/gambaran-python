@@ -229,3 +229,18 @@ def test_space_and_look_refusals():
     refused("look is for", look={"slope": 2})
     refused("needs a look", method="agx-custom")
     refused("unknown look key", method="agx-custom", look={"hue": 1})
+
+
+@pytest.mark.parametrize(
+    ("space", "expected"),
+    [
+        ("yrg", [[255, 0, 65], [0, 246, 22], [49, 82, 255], [255, 166, 55]]),
+        ("jzazbz", [[255, 55, 79], [0, 255, 67], [54, 95, 255], [255, 188, 106]]),
+    ],
+)
+def test_colours_match_an_independent_implementation(space: Any, expected: Any):
+    # Worked out with colour-science: reinhard on BT.2020 PQ, shown as sRGB.
+    nits = [[(400.0, 40.0, 40.0), (40.0, 400.0, 40.0), (40.0, 40.0, 400.0), (900.0, 500.0, 100.0)]]
+    image = gambaran.from_array(np.round(pq(nits) * 65535).astype(np.uint16))
+    out = image.tonemap(input_profile="bt2020-pq", method="reinhard", space=space)
+    assert np.abs(eight_bit(out)[0] - np.array(expected)).max() <= 1
