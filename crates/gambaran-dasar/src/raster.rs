@@ -228,7 +228,12 @@ impl Raster {
         raster.transformed(transform)
     }
 
-    fn transformed(self, transform: Transform) -> Result<Self> {
+    /// The picture rearranged by `transform`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImgSeqError`] when the copy does not fit in memory.
+    pub fn transformed(self, transform: Transform) -> Result<Self> {
         if transform == Transform::IDENTITY {
             return Ok(self);
         }

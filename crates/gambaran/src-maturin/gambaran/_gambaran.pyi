@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Buffer, Sequence
-from typing import Literal, final
+from typing import Any, Literal, final
 
 Kernel = Literal[
     "bilinear",
@@ -199,6 +199,9 @@ class Transform:
     @property
     def target(self) -> Profile: ...
 
+Mode = Literal["L", "LA", "F", "RGB", "RGBA", "P", "CMYK", "CMYKA", "LAB", "LABA", "XYZ", "XYZA"]
+Color = float | Sequence[float]
+
 class DecodeError(Exception):
     """Raised when an image cannot be read or decoded."""
 
@@ -287,6 +290,25 @@ class Image(Buffer):
         extended_range: bool = False,
     ) -> Image: ...
     def hasalpha(self) -> bool: ...
+    def crop(self, box: tuple[int, int, int, int]) -> Image: ...
+    def rot(self, angle: int) -> Image: ...
+    def flip(self, direction: Literal["horizontal", "vertical"]) -> Image: ...
+    def lut(self, table: Buffer | Sequence[float]) -> Image: ...
+    def histogram(self) -> list[int]: ...
+    def extrema(self) -> tuple[Any, ...]: ...
+    def channel(self, channel: int | str) -> Image: ...
+    def flatten(self, background: Color | None = None) -> Image: ...
+    def paste(self, other: Image, position: tuple[int, int] = (0, 0), *, mask: Image | None = None) -> Image: ...
+    def embed(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        *,
+        extend: Literal["black", "white", "background", "copy", "repeat", "mirror"] | None = None,
+        background: Color | None = None,
+    ) -> Image: ...
     def convert(
         self,
         mode: Literal["L", "LA", "F", "RGB", "RGBA", "CMYK", "CMYKA", "YUV", "YUVA"] | None = None,
@@ -305,4 +327,29 @@ def open(
     *,
     apply_orientation: bool = True,
     threads: int = -1,
+) -> Image: ...
+def from_array(
+    array: Buffer,
+    mode: Mode | None = None,
+    *,
+    bit_depth: Literal[8, 10, 12, 16, 32] | None = None,
+    palette: Buffer | None = None,
+    profile: ProfileName | Buffer | Profile | None = None,
+    threads: int = -1,
+) -> Image: ...
+def new(
+    mode: Mode,
+    size: tuple[int, int],
+    color: Color | None = None,
+    *,
+    bit_depth: Literal[8, 10, 12, 16, 32] = 8,
+    profile: ProfileName | Buffer | Profile | None = None,
+    threads: int = -1,
+) -> Image: ...
+def merge(images: Sequence[Image], mode: Mode) -> Image: ...
+def join(
+    images: Sequence[Image],
+    direction: Literal["horizontal", "vertical"] = "horizontal",
+    *,
+    background: Color | None = None,
 ) -> Image: ...

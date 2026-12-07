@@ -7,6 +7,30 @@ Fast image loading for Python
 :license: MPL 2.0, see LICENSE for more details.
 """
 
-from gambaran._gambaran import DecodeError, Image, Plane, Profile, Transform, __version__, open
+from gambaran._gambaran import (
+    DecodeError,
+    Image,
+    Plane,
+    Profile,
+    Transform,
+    __version__,
+    from_array,
+    join,
+    merge,
+    new,
+    open,
+)
 
-__all__ = ["DecodeError", "Image", "Plane", "Profile", "Transform", "__version__", "open"]
+__all__ = [
+    "DecodeError",
+    "Image",
+    "Plane",
+    "Profile",
+    "Transform",
+    "__version__",
+    "from_array",
+    "join",
+    "merge",
+    "new",
+    "open",
+]

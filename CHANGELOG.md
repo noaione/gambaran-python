@@ -13,6 +13,9 @@
   black point compensation and moxcms's options.
 - `LAB` and `XYZ` modes from `icc_transform`.
 - `Image.hasalpha`.
+- `from_array`, `new`, `merge` and `join`; `Image.crop`, `rot`, `flip`, `lut`,
+  `histogram`, `extrema`, `channel`, `flatten`, `paste` and `embed`.
+- the `area` kernel is now the exact area average.
 - decodes use every core; `open(..., threads=)` limits them.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.

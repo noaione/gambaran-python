@@ -1,7 +1,9 @@
 //! gambaran native module: open an image, read its header, decode on demand.
 
 mod convert;
+mod edit;
 mod icc;
+mod ops;
 mod profile;
 mod resize;
 
@@ -158,14 +160,22 @@ impl Loaded {
 /// What an image holds: its layout, planes and any palette.
 type Pixels<'a> = (Layout, Vec<&'a Raster>, Option<&'a Raster>);
 
-/// An opened image, one frame of an animation, or the result of a conversion.
+/// Where an image came from, when it came from a file.
+#[derive(Clone)]
+struct Origin {
+    segment: Segment,
+    /// The frame.
+    index: usize,
+    /// Whether the pixels no longer need the file's orientation applied.
+    upright: bool,
+}
+
+/// An opened image, one frame of an animation, or one made from other pixels.
 /// Pixels are decoded on first use and never change afterwards.
 #[pyclass(frozen, module = "gambaran")]
 struct Image {
-    segment: Segment,
-    index: usize,
-    /// Whether the file's orientation was asked for.
-    upright: bool,
+    /// None for an image made in memory, which then has `converted` and `size`.
+    origin: Option<Origin>,
     /// Threads a decode of this image, or an operation on it, may use.
     threads: NonZeroUsize,
     /// The profile that describes these pixels.
@@ -181,9 +191,11 @@ impl Image {
     fn new(segment: Segment, index: usize, upright: bool, threads: NonZeroUsize) -> Self {
         let icc = segment.info.icc_profile.clone();
         Self {
-            segment,
-            index,
-            upright,
+            origin: Some(Origin {
+                segment,
+                index,
+                upright,
+            }),
             threads,
             icc,
             converted: None,
@@ -193,11 +205,11 @@ impl Image {
     }
 
     /// What the file holds, as its header states it.
-    fn file_layout(&self) -> Layout {
-        let info = &self.segment.info;
+    fn file_layout(origin: &Origin) -> Layout {
+        let info = &origin.segment.info;
         let space = if is_cmyk(info.original_color_type) {
             Space::Cmyk
-        } else if info.original_color_type == SourceColorType::Palette && !self.segment.animated {
+        } else if info.original_color_type == SourceColorType::Palette && !origin.segment.animated {
             // Animation frames are composed, and the canvas has no palette.
             Space::Palette
         } else {
@@ -230,12 +242,19 @@ impl Image {
         }
     }
 
+    /// Whether the values are light, as a float file's are.
     fn float_file(&self) -> bool {
-        self.segment.info.format.sample_type() == SampleType::Float
+        self.origin
+            .as_ref()
+            .is_some_and(|o| o.segment.info.format.sample_type() == SampleType::Float)
     }
 
     fn layout(&self) -> Layout {
-        self.converted.unwrap_or_else(|| self.file_layout())
+        match (self.converted, &self.origin) {
+            (Some(layout), _) => layout,
+            (None, Some(origin)) => Self::file_layout(origin),
+            (None, None) => unreachable!("an image made in memory states its layout"),
+        }
     }
 
     fn count(&self) -> usize {
@@ -250,15 +269,19 @@ impl Image {
     }
 
     fn decode(&self) -> Result<Picture, ImgSeqError> {
-        let info = &self.segment.info;
-        let space = self.file_layout().space;
+        // Only a file is ever decoded: what is made in memory starts loaded.
+        let Some(origin) = &self.origin else {
+            return Err(ImgSeqError::new("there is no file to decode"));
+        };
+        let info = &origin.segment.info;
+        let space = Self::file_layout(origin).space;
         let demand = if matches!(space, Space::Palette | Space::Cmyk) {
             Demand::RAW
         } else {
             Demand::ALL
         };
-        let decoded = match self.segment.decoder() {
-            Some(decoder) => decoder.presentation(self.index)?,
+        let decoded = match origin.segment.decoder() {
+            Some(decoder) => decoder.presentation(origin.index)?,
             None => {
                 let demand = Demand {
                     packed: true,
@@ -273,7 +296,7 @@ impl Image {
         let matches = picture.planes.len() == planes
             && picture.palette.is_some() == (space == Space::Palette)
             && picture.planes.first().is_some_and(|first| {
-                (first.width, first.height) == self.segment.output_size()
+                (first.width, first.height) == origin.segment.output_size()
                     && (space == Space::Yuv || first.channels == self.count())
             });
         if !matches {
@@ -306,13 +329,37 @@ impl Image {
         planes: Vec<Raster>,
         icc: Option<Arc<[u8]>>,
     ) -> PyResult<Self> {
+        self.derived_with(py, layout, planes, None, icc)
+    }
+
+    /// [`Image::derived`], with the colour table of a palette image.
+    fn derived_with(
+        &self,
+        py: Python<'_>,
+        layout: Layout,
+        planes: Vec<Raster>,
+        palette: Option<Raster>,
+        icc: Option<Arc<[u8]>>,
+    ) -> PyResult<Self> {
+        let mut made = Self::made(py, layout, planes, palette, icc, self.threads)?;
+        made.origin.clone_from(&self.origin);
+        Ok(made)
+    }
+
+    /// An image of pixels that have no file behind them.
+    fn made(
+        py: Python<'_>,
+        layout: Layout,
+        planes: Vec<Raster>,
+        palette: Option<Raster>,
+        icc: Option<Arc<[u8]>>,
+        threads: NonZeroUsize,
+    ) -> PyResult<Self> {
         let size = planes.first().map(|first| (first.width, first.height));
-        let loaded = Loaded::new(py, planes, None, layout.cicp, layout.site)?;
+        let loaded = Loaded::new(py, planes, palette, layout.cicp, layout.site)?;
         Ok(Self {
-            segment: self.segment.clone(),
-            index: self.index,
-            upright: self.upright,
-            threads: self.threads,
+            origin: None,
+            threads,
             icc,
             converted: Some(layout),
             size,
@@ -563,7 +610,8 @@ impl Image {
 
     #[getter]
     fn size(&self) -> (u32, u32) {
-        self.size.unwrap_or_else(|| self.segment.output_size())
+        let file = || self.origin.as_ref().map(|o| o.segment.output_size());
+        self.size.or_else(file).unwrap_or_default()
     }
 
     /// "L", "LA", "F", "RGB", "RGBA", "P", "CMYK", "CMYKA", "YUV" or "YUVA".
@@ -663,18 +711,21 @@ impl Image {
             })
         });
         Ok(Self {
-            segment: self.segment.clone(),
+            origin: self.origin.clone(),
+            threads: self.threads,
             icc: profile.map(|profile| profile.bytes),
+            converted: self.converted,
+            size: self.size,
             loaded,
-            ..*self
         })
     }
 
     /// EXIF, with the orientation tag reset when the pixels are already upright.
     #[getter]
     fn exif<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
-        let mut exif = self.segment.info.exif.as_ref()?.to_vec();
-        if self.upright {
+        let origin = self.origin.as_ref()?;
+        let mut exif = origin.segment.info.exif.as_ref()?.to_vec();
+        if origin.upright {
             reset_orientation(&mut exif);
         }
         Some(PyBytes::new(py, &exif))
@@ -682,40 +733,43 @@ impl Image {
 
     #[getter]
     fn dpi(&self) -> Option<(f64, f64)> {
-        self.segment.info.dpi
+        self.origin.as_ref()?.segment.info.dpi
     }
 
     /// The EXIF orientation code the file states (1 is upright).
     #[getter]
     fn orientation(&self) -> u8 {
-        self.segment.info.orientation.to_exif()
+        self.origin
+            .as_ref()
+            .map_or(1, |o| o.segment.info.orientation.to_exif())
     }
 
-    /// A converted image is the one frame it was made from.
+    /// An image made from another is the one frame it was made from.
     #[getter]
     fn n_frames(&self) -> usize {
-        match self.converted {
-            Some(_) => 1,
-            None => self.segment.presentations.len(),
+        match (&self.converted, &self.origin) {
+            (None, Some(origin)) => origin.segment.presentations.len(),
+            _ => 1,
         }
     }
 
     #[getter]
     fn is_animated(&self) -> bool {
-        self.converted.is_none() && self.segment.animated
+        self.converted.is_none() && self.origin.as_ref().is_some_and(|o| o.segment.animated)
     }
 
     /// Times an animation repeats (0 is forever), if the file says.
     #[getter]
     fn loop_count(&self) -> Option<u32> {
-        self.segment.loop_count
+        self.origin.as_ref()?.segment.loop_count
     }
 
     /// Seconds this frame is shown, or None for a still image.
     #[getter]
     fn duration(&self) -> Option<f64> {
-        let ticks = self.segment.presentations.get(self.index)?.duration?;
-        let rate = self.segment.rate;
+        let origin = self.origin.as_ref()?;
+        let ticks = origin.segment.presentations.get(origin.index)?.duration?;
+        let rate = origin.segment.rate;
         Some(ticks as f64 * rate.den as f64 / rate.num as f64)
     }
 
@@ -725,13 +779,13 @@ impl Image {
         if index >= image.n_frames() {
             return Err(PyIndexError::new_err("frame index out of range"));
         }
-        if image.converted.is_some() {
-            return Ok(slf);
+        match &image.origin {
+            Some(origin) if image.converted.is_none() => Bound::new(
+                slf.py(),
+                Self::new(origin.segment.clone(), index, origin.upright, image.threads),
+            ),
+            _ => Ok(slf),
         }
-        Bound::new(
-            slf.py(),
-            Self::new(image.segment.clone(), index, image.upright, image.threads),
-        )
     }
 
     /// A new image holding these pixels as `mode`, or as gray or RGB(A).
@@ -1067,5 +1121,6 @@ fn _gambaran(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Profile>()?;
     module.add_class::<Transform>()?;
     module.add_function(wrap_pyfunction!(open, module)?)?;
+    edit::register(module)?;
     Ok(())
 }

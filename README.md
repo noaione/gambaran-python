@@ -106,6 +106,38 @@ image.thumbnail((256, 256), crop=True)  # fills the box
 - `thumbnail` returns gray or RGB(A), converted to sRGB if the file is in
   something else. it decodes the whole picture first.
 
+## making and editing images
+
+every operation returns a new image; none changes one.
+
+```python
+page = gambaran.open("page.png")
+canvas = gambaran.new("L", (page.width * 2, page.height), 255)
+canvas = canvas.paste(page, (page.width, 0))
+
+array = gambaran.from_array(model_output)  # uint8, uint16 or float32
+trimmed = page.crop((10, 10, page.width - 10, page.height - 10))
+levels = page.convert("L").lut([min(255, v * 5 // 4) for v in range(256)])
+```
+
+| call | what it does |
+| --- | --- |
+| `gambaran.from_array(array, mode=None)` | an image of an array's samples, copied. `"P"` takes a `palette`. |
+| `gambaran.new(mode, size, color=None)` | one colour, black when not given. |
+| `gambaran.merge(images, mode)` | single channel images as the channels of one. |
+| `gambaran.join(images, direction="horizontal")` | side by side or stacked, gray widening to colour. |
+| `crop(box)`, `rot(angle)`, `flip(direction)` | `box` is `(left, top, right, bottom)`, angles are clockwise. |
+| `lut(table)` | levels, curves, posterize. one table skips alpha. |
+| `histogram()`, `extrema()` | as Pillow's `histogram` and `getextrema`. |
+| `channel(which)` | an index or a letter such as `"A"` or `"K"`. |
+| `flatten(background=None)` | alpha laid over a colour, white by default. |
+| `paste(other, position, mask=None)` | `other` over this image, in this image's mode. |
+| `embed(x, y, width, height, extend=...)` | a larger canvas, as in vips: `"mirror"`, `"copy"`, `"repeat"` and more. |
+
+`crop`, `rot`, `flip`, `histogram` and `extrema` work on pixels as they are, so
+YUV stays YUV and a palette stays indices. the rest expand those to RGB first. a
+crop between chroma samples makes the picture 4:4:4.
+
 ## colour management
 
 ```python
