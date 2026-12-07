@@ -149,5 +149,4 @@ project-excludes = [
     "**/.*",
 ]
 infer-with-first-use = false
-python-interpreter-path = "../../.venv/bin/python"
 search-path = ["src-maturin", "tests"]
