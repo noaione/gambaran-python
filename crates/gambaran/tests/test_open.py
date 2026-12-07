@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 
 import gambaran
 
@@ -48,13 +50,83 @@ def test_every_fixture_decodes_as_its_header_says(path: Path):
         with pytest.raises(gambaran.DecodeError):
             gambaran.open(path).load()
         return
-    # load() first: NumPy swallows an exception raised from the buffer export.
-    image = gambaran.open(path).load()
-    pixels = np.asarray(image)
-    shape = (image.height, image.width) + ((image.channels,) if image.channels > 1 else ())
-    assert pixels.shape == shape
-    assert not pixels.flags.writeable
-    assert pixels.tobytes() == image.tobytes()
+    image = gambaran.open(path)
+    full = (image.height, image.width)
+    if image.mode in ("YUV", "YUVA"):
+        planes = [np.asarray(plane) for plane in image.planes]
+        assert image.subsampling
+        across, down = {"4:2:0": (2, 2), "4:2:2": (2, 1), "4:4:0": (1, 2), "4:4:4": (1, 1)}[image.subsampling]
+        chroma = (image.height // down, image.width // across)
+        assert [plane.shape for plane in planes] == [full, chroma, chroma, full][: image.channels]
+        assert b"".join(plane.tobytes() for plane in planes) == image.tobytes()
+        with pytest.raises(TypeError, match="planar"):
+            np.asarray(image)
+    else:
+        pixels = np.asarray(image)
+        assert pixels.shape == full + ((image.channels,) if image.channels > 1 else ())
+        assert not pixels.flags.writeable
+        assert pixels.tobytes() == image.tobytes()
+
+    converted = image.convert()
+    assert converted.mode in ("L", "LA", "RGB", "RGBA")
+    pixels = np.asarray(converted)
+    assert pixels.shape == full + ((converted.channels,) if converted.channels > 1 else ())
+    if image.mode == "P":
+        palette = np.asarray(image.palette)
+        looked_up = palette[np.asarray(image)]
+        channels = min(palette.shape[1], converted.channels)
+        visible = looked_up[..., 3] > 0 if palette.shape[1] == 4 else np.ones(full, bool)
+        assert np.array_equal(looked_up[..., :channels][visible], pixels[..., :channels][visible])
+
+
+@pytest.mark.parametrize("name", ["png", "gif", "bmp", "tiff"])
+def test_palette_matches_pillow(name: str):
+    source = Image.fromarray(np.arange(48, dtype=np.uint8).reshape(6, 8), "L").convert("P")
+    data = BytesIO()
+    source.save(data, name)
+    image = gambaran.open(data.getvalue())
+    assert image.mode == "P"
+    expected = np.asarray(Image.open(data).convert("RGB"))
+    assert np.array_equal(np.asarray(image.palette)[np.asarray(image)][..., :3], expected)
+
+
+@pytest.mark.parametrize("name", ["jpeg", "tiff"])
+def test_cmyk_stays_cmyk(name: str):
+    inks = np.full((8, 8, 4), (10, 80, 160, 30), np.uint8)
+    data = BytesIO()
+    Image.fromarray(inks, "CMYK").save(data, name, quality=100)
+    image = gambaran.open(data.getvalue())
+    assert (image.mode, image.channels) == ("CMYK", 4)
+    expected = np.asarray(Image.open(data), np.int16)
+    assert np.abs(np.asarray(image, np.int16) - expected).max() <= 1
+    assert image.convert().mode == "RGB"
+
+
+@pytest.mark.parametrize(("size", "subsampling"), [((16, 8), "4:2:0"), ((15, 8), "4:4:4"), ((16, 7), "4:4:4")])
+def test_odd_sized_yuv_is_upsampled(size: tuple[int, int], subsampling: str):
+    data = BytesIO()
+    Image.new("RGB", size, (200, 30, 90)).save(data, "webp", quality=100)
+    image = gambaran.open(data.getvalue())
+    assert (image.mode, image.subsampling) == ("YUV", subsampling)
+    chroma = (size[1], size[0]) if subsampling == "4:4:4" else (size[1] // 2, size[0] // 2)
+    assert np.asarray(image.planes[1]).shape == chroma
+
+
+def test_exif_does_not_ask_for_a_second_rotation():
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    data = BytesIO()
+    Image.new("RGB", (4, 2)).save(data, "jpeg", exif=exif)
+
+    def tag(image: gambaran.Image) -> int:
+        loaded = Image.Exif()
+        loaded.load(image.exif or b"")
+        return loaded[0x0112]
+
+    upright = gambaran.open(data.getvalue())
+    assert (upright.size, upright.orientation, tag(upright)) == ((2, 4), 6, 1)
+    stored = gambaran.open(data.getvalue(), apply_orientation=False)
+    assert (stored.size, tag(stored)) == ((4, 2), 6)
 
 
 def test_bytes_and_paths_give_the_same_pixels():
@@ -64,15 +136,15 @@ def test_bytes_and_paths_give_the_same_pixels():
 
 def test_high_bit_depth_is_16_bit_with_the_value_low():
     image = gambaran.open(FIXTURES / "heic-yuv420p12.heic")
-    pixels = np.asarray(image)
-    assert (image.mode, image.bit_depth, pixels.dtype) == ("RGB", 12, np.uint16)
+    pixels = np.asarray(image.planes[0])
+    assert (image.mode, image.bit_depth, pixels.dtype) == ("YUV", 12, np.uint16)
     assert 255 < pixels.max() < 4096
 
 
 def test_animation_frames():
     image = gambaran.open(FIXTURES / "animation.avif")
     assert image.is_animated
-    assert image.mode == "RGBA"
+    assert image.convert().mode == "RGBA"
     durations = [image.frame(index).duration for index in range(image.n_frames)]
     assert durations == pytest.approx([0.08, 0.17, 0.11, 0.24])
     last = image.frame(image.n_frames - 1).tobytes()
