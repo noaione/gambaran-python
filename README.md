@@ -11,24 +11,65 @@ import numpy as np
 
 import gambaran
 
-image = gambaran.open("page.avif")  # a path or bytes; only the header is read
+image = gambaran.open("page.png")  # a path or bytes; only the header is read
 print(image.size, image.mode, image.bit_depth)
 
-pixels = np.asarray(image.load())  # decodes now; (height, width, channels), read-only
+if image.mode in ("YUV", "YUVA"):
+    planes = [np.asarray(plane) for plane in image.planes]  # Y, U, V and any alpha
+else:
+    pixels = np.asarray(image)  # decodes now; read-only
+
+rgb = np.asarray(image.convert())  # gray or RGB(A), whatever the file holds
 
 for index in range(image.n_frames):
     frame = image.frame(index)
     print(frame.duration, len(frame.tobytes()))
 ```
 
-- modes are `L`, `LA`, `RGB` and `RGBA`. YUV, CMYK and palette files are converted.
+## modes
+
+pixels come out the way the file holds them. `image.convert()` is the only thing
+that changes that, giving `L`, `LA`, `RGB` or `RGBA`.
+
+| mode | what you get |
+| --- | --- |
+| `L`, `LA`, `RGB`, `RGBA` | one `(height, width, channels)` buffer |
+| `CMYK`, `CMYKA` | the inks, 0 meaning none (JPEG, TIFF) |
+| `P` | `(height, width)` indices and `image.palette` (PNG, GIF, BMP, TIFF, JPEG 2000) |
+| `YUV`, `YUVA` | `image.planes`, plus `image.subsampling` and `image.cicp` (AVIF, HEIC, lossy WebP, JPEG 2000) |
+
+- a subsampled picture with an odd size is upsampled to 4:4:4.
+- JPEG, lossy WebP with alpha, TIFF YCbCr and colour-mapped TGA are still handed
+  out as RGB(A). animation frames of palette files are composed into RGB(A).
 - above 8 bits the samples are `uint16` with the value in the low bits
   (a 10-bit white is 1023). float images are `float32`.
 - the file's orientation is applied unless you pass `apply_orientation=False`.
-- `icc_profile` and `exif` are returned as bytes. the profile is **not** applied.
+  `exif` is adjusted to match, so saving it does not rotate twice.
+- `icc_profile`, `exif` and `dpi` are passed through. the profile is **not**
+  applied, and `convert()` of CMYK ignores it and drops it.
 - failures raise `gambaran.DecodeError`; file system errors raise `OSError`.
-- call `image.load()` before `np.asarray(image)` on untrusted files: if decoding
-  fails inside the buffer export, NumPy hides the error and returns an object array.
+
+## saving with lukisan
+
+an interleaved image is a buffer `lukisan` can borrow without a copy:
+
+```python
+from lukisan import png
+
+picture = gambaran.open("page.avif").convert()
+data = png.encode(
+    picture,
+    picture.width,
+    picture.height,
+    format={"L": "gray", "LA": "graya", "RGB": "rgb", "RGBA": "rgba"}[picture.mode],
+    bit_depth=8 if picture.bit_depth == 8 else 16,
+    icc_profile=picture.icc_profile,
+    exif=picture.exif,
+)
+```
+
+samples of 10 and 12 bits keep their value, so pick an encoder format that says
+so (`lukisan.jxl` has `rgb10` and `rgb12`); a 16-bit PNG would look dark.
 
 ## formats
 
@@ -58,7 +99,8 @@ cd crates/gambaran
 ## using gambaran images from another extension
 
 enable the `python` feature of `gambaran-dasar` and extract the layout, then
-borrow the pixels from the same object:
+borrow the pixels from the same object. palette and YUV images are refused with a
+message asking for `convert()`:
 
 ```rust
 use gambaran_dasar::python::ImageLayout;
