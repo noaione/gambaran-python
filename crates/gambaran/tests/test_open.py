@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageCms
 
 import gambaran
 
@@ -307,6 +307,219 @@ def test_the_thread_count_does_not_change_the_pixels():
 def test_a_thread_count_out_of_range_is_refused(threads: int):
     with pytest.raises(ValueError, match="threads"):
         gambaran.open(FIXTURES / "alpha-rgba8.png", threads=threads)
+
+
+KERNELS = [
+    "bilinear",
+    "nearest",
+    "cubic",
+    "mitchell-netravalli",
+    "catmull-rom",
+    "hermite",
+    "bspline",
+    "hann",
+    "bicubic",
+    "hamming",
+    "hanning",
+    "ewa-hanning",
+    "blackman",
+    "ewa-blackman",
+    "welch",
+    "quadric",
+    "ewa-quadric",
+    "gaussian",
+    "sphinx",
+    "bartlett",
+    "robidoux",
+    "ewa-robidoux",
+    "robidoux-sharp",
+    "ewa-robidoux-sharp",
+    "spline16",
+    "spline36",
+    "spline64",
+    "kaiser",
+    "bartlett-hann",
+    "box",
+    "bohman",
+    "lanczos2",
+    "lanczos3",
+    "lanczos4",
+    "lanczos5",
+    "lanczos6",
+    "lanczos2-jinc",
+    "lanczos3-jinc",
+    "lanczos4-jinc",
+    "lanczos5-jinc",
+    "lanczos6-jinc",
+    "ewa-lanczos3",
+    "ginseng",
+    "ewa-ginseng",
+    "ewa-lanczos-sharp",
+    "ewa-lanczos4-sharpest",
+    "ewa-lanczos-soft",
+    "haasn-soft",
+    "lagrange2",
+    "lagrange3",
+    "ewa-mitchell-netravalli",
+    "ewa-catmull-rom",
+    "area",
+    "linear",
+    "mitchell",
+]
+
+
+def image_of(array: np.ndarray) -> gambaran.Image:
+    data = BytesIO()
+    Image.fromarray(array).save(data, "png")
+    return gambaran.open(data.getvalue())
+
+
+@pytest.mark.parametrize("linear", [False, True])
+@pytest.mark.parametrize("name", [*SOURCES, "cicp-rgb8.avif", "webp-icc.webp"])
+def test_every_kind_of_source_resizes(name: str, linear: bool):
+    source = gambaran.open(FIXTURES / name)
+    image = source.resize((12, 10), linear=linear)
+    assert image.size == (12, 10)
+    assert image.mode == (
+        "RGBA" if source.mode == "P" and source.channels == 4 else "RGB" if source.mode == "P" else source.mode
+    )
+    assert (image.bit_depth, image.icc_profile) == (source.bit_depth, source.icc_profile)
+    assert np.asarray(image.planes[0]).shape[:2] == (10, 12)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("bit_depth", [8, 10, 12, 16, 32])
+@pytest.mark.parametrize("linear", [False, True])
+def test_a_flat_colour_stays_flat_in_every_layout(mode: Any, bit_depth: Any, linear: bool):
+    if (mode == "F" and bit_depth != 32) or (mode.startswith("YUV") and bit_depth > 12):
+        pytest.skip("no such layout")
+    colour = (200, 90, 40)
+    source = image_of(np.full((8, 8, 3), colour, np.uint8))
+    options: Any = {"subsampling": "4:2:0"} if mode.startswith("YUV") else {}
+    converted = source.convert(mode, bit_depth=bit_depth, **options)
+    resized = converted.resize((4, 4), linear=linear)
+    assert (resized.mode, resized.bit_depth, resized.subsampling) == (converted.mode, bit_depth, converted.subsampling)
+    expected = np.asarray(converted.convert("RGB", bit_depth=8)).astype(int)[0, 0]
+    assert np.abs(np.asarray(resized.convert("RGB", bit_depth=8)).astype(int) - expected).max() <= 2
+
+
+@pytest.mark.parametrize(
+    ("kernel", "pillow"),
+    [("nearest", "NEAREST"), ("linear", "BILINEAR"), ("catmull-rom", "BICUBIC"), ("lanczos3", "LANCZOS")],
+)
+def test_resizing_follows_pillow(kernel: Any, pillow: str):
+    coarse = np.random.default_rng(0).integers(0, 256, (10, 15, 3), np.uint8)
+    smooth = Image.fromarray(coarse).resize((150, 100), Image.Resampling.BICUBIC)
+    ours = np.asarray(image_of(np.asarray(smooth)).resize((50, 33), kernel)).astype(int)
+    theirs = np.asarray(smooth.resize((50, 33), getattr(Image.Resampling, pillow))).astype(int)
+    assert np.abs(ours - theirs).mean() < 0.5
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
+def test_every_kernel_works_on_every_sample_type_and_channel_count(kernel: Any):
+    source = image_of(np.random.default_rng(0).integers(0, 256, (24, 32, 4), np.uint8))
+    for mode in ("L", "LA", "RGB", "RGBA"):
+        for bit_depth in (8, 12, 32):
+            converted = source.convert(mode, bit_depth=bit_depth)
+            for size in ((11, 7), (47, 39)):
+                out = converted.resize(size, kernel)
+                assert (out.size, out.mode, out.bit_depth) == (size, converted.mode, bit_depth)
+                values = np.asarray(out)
+                assert np.isfinite(values).all() and values.max() > 0, (mode, bit_depth, size)
+
+
+def test_transparent_colour_does_not_bleed():
+    array = np.zeros((16, 16, 4), np.uint8)
+    array[:, :8] = (255, 0, 0, 255)
+    array[:, 8:] = (0, 255, 0, 0)
+    out = np.asarray(image_of(array).resize((5, 5)))
+    assert out[out[..., 3] > 8][:, 1].max() == 0
+
+
+def test_scale_and_odd_yuv_sizes():
+    source = rgb_image(16, 8)
+    assert source.resize(scale=0.5).size == (8, 4)
+    assert source.resize(scale=(2, 0.5)).size == (32, 4)
+    yuv = source.convert("YUV", subsampling="4:2:0")
+    assert yuv.resize((8, 4)).subsampling == "4:2:0"
+    assert yuv.resize((7, 4)).subsampling == "4:4:4"
+
+
+def test_thumbnail_fits_crops_and_never_enlarges():
+    source = rgb_image(40, 20)
+    assert source.thumbnail((10, 10)).size == (10, 5)
+    assert source.thumbnail((10, 10), crop=True).size == (10, 10)
+    assert source.thumbnail((100, 100)).size == (40, 20)
+    yuv = source.convert("YUV").thumbnail((10, 10))
+    assert (yuv.mode, yuv.icc_profile) == ("RGB", None)
+
+
+def test_thumbnail_moves_other_colour_spaces_to_srgb():
+    # flat, so that filtering in one space or the other cannot differ
+    source = image_of(np.full((32, 32, 3), (200, 90, 40), np.uint8))
+    wide = source.icc_transform("display-p3")
+    small = wide.thumbnail((8, 8))
+    assert small.icc_profile is not None and small.icc_profile != wide.icc_profile
+    assert np.abs(np.asarray(small).astype(int) - (200, 90, 40)).max() <= 2
+
+
+def lcms(data: bytes) -> ImageCms.ImageCmsProfile:
+    return ImageCms.ImageCmsProfile(BytesIO(data))
+
+
+@pytest.mark.parametrize("name", ["display-p3", "adobe-rgb", "bt2020", "prophoto", "gray", "srgb"])
+def test_icc_transform_follows_lcms(name: Any):
+    source = rgb_image(64, 64)
+    out = source.icc_transform(name)
+    assert out.icc_profile is not None
+    transform = ImageCms.buildTransform(
+        ImageCms.createProfile("sRGB"),
+        lcms(out.icc_profile),
+        "RGB",
+        out.mode,
+        renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
+    )
+    theirs = ImageCms.applyTransform(Image.fromarray(np.asarray(source)), transform)
+    assert np.abs(np.asarray(out).astype(int) - np.asarray(theirs)).max() <= 4
+
+
+def test_icc_transform_reads_the_embedded_profile_and_keeps_alpha():
+    source = gambaran.open(FIXTURES / "alpha-rgba8.png")
+    wide = source.icc_transform("prophoto")
+    back = wide.icc_transform("srgb")
+    assert np.array_equal(np.asarray(wide)[..., 3], np.asarray(source)[..., 3])
+    assert np.abs(np.asarray(back).astype(int) - np.asarray(source)).mean() < 2
+
+
+def test_colour_codes_are_used_when_there_is_no_profile():
+    source = rgb_image().convert("RGB", bit_depth=32)
+    # float pixels are taken to be linear, so sRGB encoding brightens them
+    assert np.asarray(source.icc_transform("srgb")).mean() > np.asarray(source).mean() + 0.1
+    gray = source.convert("F").icc_transform("srgb")
+    assert (gray.mode, gray.bit_depth) == ("RGB", 32)
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        (lambda image: image.resize(), "size or scale"),
+        (lambda image: image.resize((4, 4), scale=2), "size or scale"),
+        (lambda image: image.resize((0, 4)), "side"),
+        (lambda image: image.resize(scale=-1), "above zero"),
+        (lambda image: image.resize((4, 4), "sinc"), "kernel"),
+        (lambda image: image.icc_transform("rec601"), "unknown profile"),
+        (lambda image: image.icc_transform(b"not a profile"), "colour transform"),
+        (lambda image: image.icc_transform("srgb", intent="vivid"), "intent"),
+    ],
+)
+def test_operations_that_are_refused(call: Any, message: str):
+    with pytest.raises(ValueError, match=message):
+        call(rgb_image())
+
+
+def test_cmyk_without_a_profile_needs_one_named():
+    with pytest.raises(gambaran.DecodeError, match="input_profile"):
+        gambaran.open(FIXTURES / "tiff-cmyk8.tiff").icc_transform("srgb")
 
 
 def test_bytes_and_paths_give_the_same_pixels():

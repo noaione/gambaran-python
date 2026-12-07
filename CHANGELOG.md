@@ -6,6 +6,7 @@
 - pixels keep the file's layout (YUV planes, CMYK, palette).
 - `Image.convert(mode, bit_depth=, subsampling=, matrix=, full_range=)` converts
   between gray, RGB, CMYK and YUV; float gray is mode `F`.
+- `Image.resize`, `Image.thumbnail` and `Image.icc_transform`.
 - decodes use every core; `open(..., threads=)` limits them.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.

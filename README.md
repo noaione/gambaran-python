@@ -47,8 +47,9 @@ pixels come out the way the file holds them until you ask for something else.
   (a 10-bit white is 1023). float images are `float32`.
 - the file's orientation is applied unless you pass `apply_orientation=False`.
   `exif` is adjusted to match, so saving it does not rotate twice.
-- `icc_profile`, `exif` and `dpi` are passed through. the profile is **not**
-  applied, and converting between gray, RGB and CMYK drops it.
+- `icc_profile`, `exif` and `dpi` are passed through. the profile is applied
+  only when you ask (`icc_transform`, `thumbnail`); `convert()` between gray,
+  RGB and CMYK drops it.
 - failures raise `gambaran.DecodeError`; file system errors raise `OSError`.
 
 ## converting
@@ -71,6 +72,57 @@ image.convert("YUV", subsampling="4:2:0", bit_depth=10, matrix="bt709", full_ran
 - an odd width or height cannot be subsampled and stays 4:4:4.
 - CMYK is converted with a plain formula, without a profile.
 - chroma is upsampled with spline36 and downsampled by averaging.
+
+## resizing
+
+```python
+image.resize((800, 600))
+image.resize(scale=0.5, kernel="spline36")
+image.resize((800, 600), linear=True)  # filter light, not encoded values
+image.thumbnail((256, 256))  # fits inside, never enlarges
+image.thumbnail((256, 256), crop=True)  # fills the box
+```
+
+- every mode and depth resizes, and keeps its layout: YUV planes stay planes and
+  CMYK stays CMYK. a palette is expanded to RGB(A) first.
+- kernels: every one `pic-scale` has, under its own name, `lanczos3` by default:
+  `bilinear`, `nearest`, `cubic`, `mitchell-netravalli`, `catmull-rom`,
+  `hermite`, `bspline`, `hann`, `bicubic`, `hamming`, `hanning`, `ewa-
+  hanning`, `blackman`, `ewa-blackman`, `welch`, `quadric`, `ewa-quadric`,
+  `gaussian`, `sphinx`, `bartlett`, `robidoux`, `ewa-robidoux`, `robidoux-
+  sharp`, `ewa-robidoux-sharp`, `spline16`, `spline36`, `spline64`, `kaiser`,
+  `bartlett-hann`, `box`, `bohman`, `lanczos2`, `lanczos3`, `lanczos4`,
+  `lanczos5`, `lanczos6`, `lanczos2-jinc`, `lanczos3-jinc`, `lanczos4-jinc`,
+  `lanczos5-jinc`, `lanczos6-jinc`, `ewa-lanczos3`, `ginseng`, `ewa-ginseng`,
+  `ewa-lanczos-sharp`, `ewa-lanczos4-sharpest`, `ewa-lanczos-soft`, `haasn-
+  soft`, `lagrange2`, `lagrange3`, `ewa-mitchell-netravalli`, `ewa-catmull-
+  rom`, `area`.
+  `linear` and `mitchell` also work.
+- `box` is `pic-scale`'s own and is wider than Pillow's. for an area average,
+  use `area`.
+- alpha is premultiplied while filtering, except in YUV planes and CMYK.
+- `linear=True` uses the file's sRGB, PQ or HLG curve. it does nothing for CMYK.
+- `thumbnail` returns gray or RGB(A), converted to sRGB if the file is in
+  something else. it decodes the whole picture first.
+
+## colour management
+
+```python
+image.icc_transform("srgb")
+image.icc_transform("display-p3", intent="perceptual")
+image.icc_transform(Path("printer.icc").read_bytes())
+cmyk.icc_transform("srgb", input_profile=Path("coated.icc").read_bytes())
+```
+
+- built in: `srgb`, `display-p3`, `adobe-rgb`, `prophoto`, `bt2020` and `gray`.
+- pixels are read as `input_profile`, else the embedded profile, else what the
+  file's CICP codes say, else sRGB (linear for float). CMYK needs a profile.
+- the mode follows the target profile, depth and alpha stay, and the new profile
+  is what `icc_profile` returns.
+- intents: `perceptual`, `relative` (default), `saturation`, `absolute`. there is
+  no black point compensation and no HDR tone mapping.
+- [moxcms](https://github.com/awxkee/moxcms) does the maths, resizing is
+  [pic-scale](https://github.com/awxkee/pic-scale).
 
 ## saving with lukisan
 
@@ -113,7 +165,6 @@ limits:
 
 - HEIC is decoded by [hpvcd](https://github.com/awxkee/hpvcd), which is young.
   animated HEIC, AV1 inside HEIC and depths above 12 bits are not supported.
-- image resizing and ICC colour management are not implemented yet.
 
 ## building from source
 

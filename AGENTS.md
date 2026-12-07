@@ -3,8 +3,7 @@
 ## project
 
 `gambaran` is a Pillow-like (or vips-like) image library for Python, built to be
-fast. today it opens and decodes. resizing and ICC/CMS application are planned
-and not started.
+fast. it opens, decodes, converts, resizes and applies ICC profiles.
 
 - `crates/gambaran-dasar`: core types, pixel layouts, plane writers, colour
   conversion (`convert.rs`), the interleaved `Raster` (`raster.rs`) and, behind
@@ -12,7 +11,8 @@ and not started.
 - `crates/gambaran-kerangka`: one module per format in `src/formats/`, animations
   in `src/animation/`.
 - `crates/gambaran`: the pyo3 module. python sources in `src-maturin/gambaran`,
-  tests in `tests/`.
+  tests in `tests/`. conversions, resizing and colour management are in
+  `src/convert.rs`, `resize.rs` and `icc.rs`.
 - `tools`: the pinned `dav1d` for wheels and Windows (`vcpkg.json`).
 - `tests/fixtures`: sample files shared by the Rust and Python suites. the crates
   came from `vs-imageseqs`, whose `tests/make-*-fixtures.py` generated them.
@@ -46,6 +46,8 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
 - native planes are upsampled to 4:4:4 only for odd sizes (`Picture::native`).
   `yuv_to_rgb` always upsamples. both use spline36 (`upsample.rs`); readers don't.
 - what the probe states (size, format, alpha) must be what the decode produces.
+- moxcms's `update_rgb_colorimetry_from_cicp` returns false when it worked.
+- every pic-scale kernel is exposed. its `box` is not an area average (`area` is).
 - do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
   unwind into a Python exception.
 - `hpvcd` does not apply the clean aperture or orientation on its planar path;

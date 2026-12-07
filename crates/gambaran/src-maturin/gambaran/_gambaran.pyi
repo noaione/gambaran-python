@@ -4,6 +4,65 @@ import os
 from collections.abc import Buffer
 from typing import Literal, final
 
+Kernel = Literal[
+    "bilinear",
+    "nearest",
+    "cubic",
+    "mitchell-netravalli",
+    "catmull-rom",
+    "hermite",
+    "bspline",
+    "hann",
+    "bicubic",
+    "hamming",
+    "hanning",
+    "ewa-hanning",
+    "blackman",
+    "ewa-blackman",
+    "welch",
+    "quadric",
+    "ewa-quadric",
+    "gaussian",
+    "sphinx",
+    "bartlett",
+    "robidoux",
+    "ewa-robidoux",
+    "robidoux-sharp",
+    "ewa-robidoux-sharp",
+    "spline16",
+    "spline36",
+    "spline64",
+    "kaiser",
+    "bartlett-hann",
+    "box",
+    "bohman",
+    "lanczos2",
+    "lanczos3",
+    "lanczos4",
+    "lanczos5",
+    "lanczos6",
+    "lanczos2-jinc",
+    "lanczos3-jinc",
+    "lanczos4-jinc",
+    "lanczos5-jinc",
+    "lanczos6-jinc",
+    "ewa-lanczos3",
+    "ginseng",
+    "ewa-ginseng",
+    "ewa-lanczos-sharp",
+    "ewa-lanczos4-sharpest",
+    "ewa-lanczos-soft",
+    "haasn-soft",
+    "lagrange2",
+    "lagrange3",
+    "ewa-mitchell-netravalli",
+    "ewa-catmull-rom",
+    "area",
+    "linear",
+    "mitchell",
+]
+ProfileName = Literal["srgb", "display-p3", "adobe-rgb", "prophoto", "bt2020", "gray"]
+
 __version__: str
 
 class DecodeError(Exception):
@@ -61,6 +120,29 @@ class Image(Buffer):
     @property
     def palette(self) -> Plane | None: ...
     def frame(self, index: int) -> Image: ...
+    def resize(
+        self,
+        size: tuple[int, int] | None = None,
+        kernel: Kernel = "lanczos3",
+        *,
+        scale: float | tuple[float, float] | None = None,
+        linear: bool = False,
+    ) -> Image: ...
+    def thumbnail(
+        self,
+        size: tuple[int, int],
+        *,
+        kernel: Kernel = "lanczos3",
+        crop: bool = False,
+        linear: bool = False,
+    ) -> Image: ...
+    def icc_transform(
+        self,
+        profile: ProfileName | Buffer,
+        *,
+        intent: Literal["perceptual", "relative", "saturation", "absolute"] = "relative",
+        input_profile: ProfileName | Buffer | None = None,
+    ) -> Image: ...
     def convert(
         self,
         mode: Literal["L", "LA", "F", "RGB", "RGBA", "CMYK", "CMYKA", "YUV", "YUVA"] | None = None,

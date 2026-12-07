@@ -57,16 +57,16 @@ pub struct Target {
     pub full_range: Option<bool>,
 }
 
-fn white(depth: u8) -> f32 {
+pub(crate) fn white(depth: u8) -> f32 {
     ((1u32 << depth) - 1) as f32
 }
 
-fn sample_bytes(depth: u8) -> usize {
+pub(crate) fn sample_bytes(depth: u8) -> usize {
     usize::from(depth).div_ceil(8)
 }
 
 /// Appends every sample of `bytes` as stored, integers not yet scaled.
-fn load_into(bytes: &[u8], depth: u8, out: &mut Vec<f32>) {
+pub(crate) fn load_into(bytes: &[u8], depth: u8, out: &mut Vec<f32>) {
     match depth {
         32 => out.extend(
             bytes
@@ -93,7 +93,7 @@ fn load(raster: &Raster) -> Vec<f32> {
 }
 
 /// Appends samples already in the units of `depth`, rounding and clipping integers.
-fn store_into(depth: u8, samples: impl Iterator<Item = f32>, data: &mut Vec<u8>) {
+pub(crate) fn store_into(depth: u8, samples: impl Iterator<Item = f32>, data: &mut Vec<u8>) {
     match depth {
         32 => data.extend(samples.flat_map(f32::to_ne_bytes)),
         9.. => {
@@ -104,14 +104,20 @@ fn store_into(depth: u8, samples: impl Iterator<Item = f32>, data: &mut Vec<u8>)
     }
 }
 
-fn reserve(size: usize) -> Result<Vec<u8>> {
+pub(crate) fn reserve(size: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     data.try_reserve_exact(size)
         .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
     Ok(data)
 }
 
-fn raster_of(width: u32, height: u32, channels: usize, depth: u8, data: Vec<u8>) -> Raster {
+pub(crate) fn raster_of(
+    width: u32,
+    height: u32,
+    channels: usize,
+    depth: u8,
+    data: Vec<u8>,
+) -> Raster {
     Raster {
         width,
         height,
@@ -198,7 +204,7 @@ fn pick_channels<const B: usize, const IN: usize, const OUT: usize>(
 }
 
 /// [`pick_channels`] for a raster: no arithmetic, so the depth stays.
-fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
+pub(crate) fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
     let depth = raster.bit_depth;
     let pixels = raster.width as usize * raster.height as usize;
     let mut data = reserve(pixels.saturating_mul(pick.len() * sample_bytes(depth)))?;

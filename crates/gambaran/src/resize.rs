@@ -1,0 +1,533 @@
+//! Resampling, in whatever layout the pixels are already in.
+
+use std::sync::Arc;
+
+use gambaran_dasar::{
+    error::{ImgSeqError, Result},
+    raster::Raster,
+};
+use pic_scale::{
+    ImageSize, ImageStore, ImageStoreMut, Resampling, ResamplingFunction, Scaler, ThreadingPolicy,
+};
+
+use crate::convert::{
+    Layout, Space, Target, convert, load_into, raster_of, reserve, sample_bytes, store_into, white,
+};
+
+/// The largest side a resize will make.
+pub const MAX_SIDE: u32 = 1 << 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub kernel: ResamplingFunction,
+    /// Filter light rather than encoded values.
+    pub linear: bool,
+    pub threads: usize,
+}
+
+/// The kernel a name means: every one pic-scale has, under its own name.
+#[must_use]
+pub fn kernel(name: &str) -> Option<ResamplingFunction> {
+    use ResamplingFunction as F;
+    Some(match name {
+        "bilinear" => F::Bilinear,
+        "nearest" => F::Nearest,
+        "cubic" => F::Cubic,
+        "mitchell-netravalli" => F::MitchellNetravalli,
+        "catmull-rom" => F::CatmullRom,
+        "hermite" => F::Hermite,
+        "bspline" => F::BSpline,
+        "hann" => F::Hann,
+        "bicubic" => F::Bicubic,
+        "hamming" => F::Hamming,
+        "hanning" => F::Hanning,
+        "ewa-hanning" => F::EwaHanning,
+        "blackman" => F::Blackman,
+        "ewa-blackman" => F::EwaBlackman,
+        "welch" => F::Welch,
+        "quadric" => F::Quadric,
+        "ewa-quadric" => F::EwaQuadric,
+        "gaussian" => F::Gaussian,
+        "sphinx" => F::Sphinx,
+        "bartlett" => F::Bartlett,
+        "robidoux" => F::Robidoux,
+        "ewa-robidoux" => F::EwaRobidoux,
+        "robidoux-sharp" => F::RobidouxSharp,
+        "ewa-robidoux-sharp" => F::EwaRobidouxSharp,
+        "spline16" => F::Spline16,
+        "spline36" => F::Spline36,
+        "spline64" => F::Spline64,
+        "kaiser" => F::Kaiser,
+        "bartlett-hann" => F::BartlettHann,
+        "box" => F::Box,
+        "bohman" => F::Bohman,
+        "lanczos2" => F::Lanczos2,
+        "lanczos3" => F::Lanczos3,
+        "lanczos4" => F::Lanczos4,
+        "lanczos5" => F::Lanczos5,
+        "lanczos6" => F::Lanczos6,
+        "lanczos2-jinc" => F::Lanczos2Jinc,
+        "lanczos3-jinc" => F::Lanczos3Jinc,
+        "lanczos4-jinc" => F::Lanczos4Jinc,
+        "lanczos5-jinc" => F::Lanczos5Jinc,
+        "lanczos6-jinc" => F::Lanczos6Jinc,
+        "ewa-lanczos3" => F::EwaLanczos3,
+        "ginseng" => F::Ginseng,
+        "ewa-ginseng" => F::EwaGinseng,
+        "ewa-lanczos-sharp" => F::EwaLanczosSharp,
+        "ewa-lanczos4-sharpest" => F::EwaLanczos4Sharpest,
+        "ewa-lanczos-soft" => F::EwaLanczosSoft,
+        "haasn-soft" => F::HaasnSoft,
+        "lagrange2" => F::Lagrange2,
+        "lagrange3" => F::Lagrange3,
+        "ewa-mitchell-netravalli" => F::EwaMitchellNetravalli,
+        "ewa-catmull-rom" => F::EwaCatmullRom,
+        "area" => F::Area,
+        // The names vips and Pillow use.
+        "linear" => F::Bilinear,
+        "mitchell" => F::MitchellNetravalli,
+        _ => return None,
+    })
+}
+
+fn failed(error: impl std::fmt::Display) -> ImgSeqError {
+    ImgSeqError::new(format!("resize failed: {error}"))
+}
+
+fn run<T, const N: usize>(
+    plan: std::result::Result<Arc<Resampling<T, N>>, pic_scale::PicScaleError>,
+    source: &[T],
+    from: (usize, usize),
+    to: (usize, usize),
+    depth: u8,
+) -> Result<Vec<T>>
+where
+    T: Copy + Default + std::fmt::Debug,
+{
+    let plan = plan.map_err(failed)?;
+    let length = to.0 * to.1 * N;
+    let mut out = Vec::new();
+    out.try_reserve_exact(length)
+        .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
+    out.resize(length, T::default());
+    let mut store = ImageStore::<T, N>::borrow(source, from.0, from.1).map_err(failed)?;
+    store.bit_depth = usize::from(depth);
+    let mut target = ImageStoreMut::<T, N>::borrow(&mut out, to.0, to.1).map_err(failed)?;
+    target.bit_depth = usize::from(depth);
+    plan.resample(&store, &mut target).map_err(failed)?;
+    Ok(out)
+}
+
+/// One to four interleaved channels; `alpha` says the last one is coverage.
+fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Result<Raster> {
+    let from = (raster.width as usize, raster.height as usize);
+    let size = (to.0 as usize, to.1 as usize);
+    let (source, target) = (
+        ImageSize::new(from.0, from.1),
+        ImageSize::new(size.0, size.1),
+    );
+    let mut scaler = Scaler::new(options.kernel);
+    scaler.set_threading_policy(if options.threads > 1 {
+        ThreadingPolicy::Fixed(options.threads)
+    } else {
+        ThreadingPolicy::Single
+    });
+    let depth = raster.bit_depth;
+    let data = match sample_bytes(depth) {
+        1 => {
+            let input = raster.data.as_slice();
+            match raster.channels {
+                1 => run(
+                    scaler.plan_planar_resampling(source, target),
+                    input,
+                    from,
+                    size,
+                    depth,
+                ),
+                2 => run(
+                    scaler.plan_gray_alpha_resampling(source, target, alpha),
+                    input,
+                    from,
+                    size,
+                    depth,
+                ),
+                3 => run(
+                    scaler.plan_rgb_resampling(source, target),
+                    input,
+                    from,
+                    size,
+                    depth,
+                ),
+                _ => run(
+                    scaler.plan_rgba_resampling(source, target, alpha),
+                    input,
+                    from,
+                    size,
+                    depth,
+                ),
+            }?
+        }
+        2 => {
+            let input: Vec<u16> = raster
+                .data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_ne_bytes(*b))
+                .collect();
+            let bits = usize::from(depth);
+            let out = match raster.channels {
+                1 => run(
+                    scaler.plan_planar_resampling16(source, target, bits),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+                2 => run(
+                    scaler.plan_gray_alpha_resampling16(source, target, alpha, bits),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+                3 => run(
+                    scaler.plan_rgb_resampling16(source, target, bits),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+                _ => run(
+                    scaler.plan_rgba_resampling16(source, target, alpha, bits),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+            }?;
+            out.iter().flat_map(|v| v.to_ne_bytes()).collect()
+        }
+        _ => {
+            let mut input = Vec::new();
+            load_into(&raster.data, 32, &mut input);
+            let out = match raster.channels {
+                1 => run(
+                    scaler.plan_planar_resampling_f32(source, target),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+                2 => run(
+                    scaler.plan_gray_alpha_resampling_f32(source, target, alpha),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+                3 => run(
+                    scaler.plan_rgb_resampling_f32(source, target),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+                _ => run(
+                    scaler.plan_rgba_resampling_f32(source, target, alpha),
+                    &input,
+                    from,
+                    size,
+                    depth,
+                ),
+            }?;
+            out.iter().flat_map(|v| v.to_ne_bytes()).collect()
+        }
+    };
+    Ok(raster_of(to.0, to.1, raster.channels, depth, data))
+}
+
+/// The transfer curve linear filtering goes through, by H.273 code.
+#[derive(Clone, Copy)]
+enum Curve {
+    Linear,
+    Srgb,
+    Pq,
+    Hlg,
+}
+
+/// SMPTE ST 2084.
+const PQ: (f32, f32, f32, f32, f32) = (
+    2610.0 / 16384.0,
+    2523.0 / 4096.0 * 128.0,
+    3424.0 / 4096.0,
+    2413.0 / 4096.0 * 32.0,
+    2392.0 / 4096.0 * 32.0,
+);
+
+/// ARIB STD-B67.
+const HLG: (f32, f32, f32) = (0.178_832_77, 0.284_668_92, 0.559_910_7);
+
+impl Curve {
+    // shortcut: everything not named is taken to be sRGB, which the gamma 2.2
+    // spaces are close to; read the curve from the profile if one ever shows it.
+    fn of(transfer: Option<u8>) -> Self {
+        match transfer {
+            Some(8) => Self::Linear,
+            Some(16) => Self::Pq,
+            Some(18) => Self::Hlg,
+            _ => Self::Srgb,
+        }
+    }
+
+    /// Encoded value to light, both with white or peak at 1.
+    fn decode(self, v: f32) -> f32 {
+        match self {
+            Self::Linear => v,
+            Self::Srgb if v <= 0.040_45 => v / 12.92,
+            Self::Srgb => ((v + 0.055) / 1.055).powf(2.4),
+            Self::Pq => {
+                let (m1, m2, c1, c2, c3) = PQ;
+                let p = v.powf(1.0 / m2);
+                ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
+            }
+            Self::Hlg if v <= 0.5 => v * v / 3.0,
+            Self::Hlg => {
+                let (a, b, c) = HLG;
+                (((v - c) / a).exp() + b) / 12.0
+            }
+        }
+    }
+
+    fn encode(self, v: f32) -> f32 {
+        match self {
+            Self::Linear => v,
+            Self::Srgb if v <= 0.003_130_8 => v * 12.92,
+            Self::Srgb => 1.055 * v.powf(1.0 / 2.4) - 0.055,
+            Self::Pq => {
+                let (m1, m2, c1, c2, c3) = PQ;
+                let p = v.powf(m1);
+                ((c1 + c2 * p) / (1.0 + c3 * p)).powf(m2)
+            }
+            Self::Hlg if v <= 1.0 / 12.0 => (3.0 * v).sqrt(),
+            Self::Hlg => {
+                let (a, b, c) = HLG;
+                a * (12.0 * v - b).ln() + c
+            }
+        }
+    }
+}
+
+/// Resamples light: through the transfer curve into float, and back.
+fn linear(
+    raster: &Raster,
+    to: (u32, u32),
+    alpha: bool,
+    curve: Curve,
+    options: Options,
+) -> Result<Raster> {
+    // Float files already hold light.
+    if raster.float {
+        return packed(raster, to, alpha, options);
+    }
+    let channels = raster.channels;
+    let colour = channels - usize::from(alpha);
+    let top = white(raster.bit_depth);
+    let table: Vec<f32> = (0..=top as u32)
+        .map(|v| curve.decode(v as f32 / top))
+        .collect();
+    let mut values = Vec::new();
+    load_into(&raster.data, raster.bit_depth, &mut values);
+    for pixel in values.chunks_exact_mut(channels) {
+        for (index, value) in pixel.iter_mut().enumerate() {
+            *value = if index < colour {
+                table[(*value as usize).min(table.len() - 1)]
+            } else {
+                *value / top
+            };
+        }
+    }
+    let data = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let light = raster_of(raster.width, raster.height, channels, 32, data);
+    let resized = packed(&light, to, alpha, options)?;
+    let mut values = Vec::new();
+    load_into(&resized.data, 32, &mut values);
+    for pixel in values.chunks_exact_mut(channels) {
+        for (index, value) in pixel.iter_mut().enumerate() {
+            if index < colour {
+                *value = curve.encode(value.clamp(0.0, 1.0));
+            }
+            *value *= top;
+        }
+    }
+    let mut data = reserve(values.len() * sample_bytes(raster.bit_depth))?;
+    store_into(raster.bit_depth, values.into_iter(), &mut data);
+    Ok(raster_of(to.0, to.1, channels, raster.bit_depth, data))
+}
+
+/// Five channels, which no plan takes: one channel at a time.
+// shortcut: CMYK with alpha is filtered without premultiplying.
+fn each_channel(raster: &Raster, to: (u32, u32), options: Options) -> Result<Raster> {
+    let bytes = sample_bytes(raster.bit_depth);
+    let pixel = raster.channels * bytes;
+    let pixels = to.0 as usize * to.1 as usize;
+    let mut data = reserve(pixels.saturating_mul(pixel))?;
+    data.resize(pixels * pixel, 0);
+    for channel in 0..raster.channels {
+        let plane = raster
+            .data
+            .chunks_exact(pixel)
+            .flat_map(|p| &p[channel * bytes..(channel + 1) * bytes])
+            .copied()
+            .collect();
+        let plane = raster_of(raster.width, raster.height, 1, raster.bit_depth, plane);
+        let resized = packed(&plane, to, false, options)?;
+        for (target, sample) in data
+            .chunks_exact_mut(pixel)
+            .zip(resized.data.chunks_exact(bytes))
+        {
+            target[channel * bytes..(channel + 1) * bytes].copy_from_slice(sample);
+        }
+    }
+    Ok(raster_of(
+        to.0,
+        to.1,
+        raster.channels,
+        raster.bit_depth,
+        data,
+    ))
+}
+
+/// Light cannot be filtered in YUV, so go through RGB and come back to the same
+/// subsampling, matrix and range.
+fn linear_yuv(
+    layout: Layout,
+    planes: &[&Raster],
+    to: (u32, u32),
+    options: Options,
+) -> Result<(Layout, Vec<Raster>)> {
+    let (rgb, made) = convert(layout, planes, None, Target::default())?;
+    let made: Vec<&Raster> = made.iter().collect();
+    let (rgb, resized) = resize(rgb, &made, to, options)?;
+    let resized: Vec<&Raster> = resized.iter().collect();
+    let back = Target {
+        space: Some(Space::Yuv),
+        alpha: Some(layout.alpha),
+        depth: Some(layout.depth),
+        sub: Some(layout.sub),
+        // Zero says the planes are already RGB, which has no matrix to restore.
+        matrix: layout.cicp.map(|c| c.matrix).filter(|&matrix| matrix != 0),
+        full_range: layout.cicp.map(|c| c.full_range),
+    };
+    convert(rgb, &resized, None, back)
+}
+
+/// Resizes an image to `to`. Palettes have to be expanded first. `linear` means
+/// nothing for inks, which are not light.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when a YUV layout cannot be converted for linear
+/// filtering, or the result does not fit in memory.
+pub fn resize(
+    layout: Layout,
+    planes: &[&Raster],
+    to: (u32, u32),
+    options: Options,
+) -> Result<(Layout, Vec<Raster>)> {
+    let first = *planes
+        .first()
+        .ok_or_else(|| ImgSeqError::new("an image has no pixels"))?;
+    if (first.width, first.height) == to {
+        return Ok((layout, planes.iter().map(|&plane| plane.clone()).collect()));
+    }
+    if options.linear && layout.space == Space::Yuv {
+        return linear_yuv(layout, planes, to, options);
+    }
+    if layout.space != Space::Yuv {
+        let raster = if first.channels > 4 {
+            each_channel(first, to, options)?
+        } else if options.linear && layout.space != Space::Cmyk {
+            let curve = Curve::of(layout.cicp.map(|c| c.transfer));
+            linear(first, to, layout.alpha, curve, options)?
+        } else {
+            // The fourth channel of CMYK is ink, not coverage.
+            packed(first, to, layout.alpha, options)?
+        };
+        return Ok((layout, vec![raster]));
+    }
+    // An odd size cannot stay subsampled.
+    let sub = if to.0.is_multiple_of(1 << layout.sub.0) && to.1.is_multiple_of(1 << layout.sub.1) {
+        layout.sub
+    } else {
+        (0, 0)
+    };
+    // shortcut: each plane is filtered on its own, which moves left sited chroma
+    // by a fraction of a sample, and alpha is not premultiplied into the planes.
+    let resized = planes
+        .iter()
+        .enumerate()
+        .map(|(index, plane)| {
+            let size = if index == 1 || index == 2 {
+                (to.0 >> sub.0, to.1 >> sub.1)
+            } else {
+                to
+            };
+            if (plane.width, plane.height) == size {
+                Ok((*plane).clone())
+            } else {
+                packed(plane, size, false, options)
+            }
+        })
+        .collect::<Result<_>>()?;
+    Ok((Layout { sub, ..layout }, resized))
+}
+
+/// The `size` pixels at the middle of an interleaved raster.
+#[must_use]
+pub fn centre(raster: &Raster, size: (u32, u32)) -> Raster {
+    let pixel = raster.channels * sample_bytes(raster.bit_depth);
+    let row = raster.width as usize * pixel;
+    let left = (raster.width - size.0) as usize / 2 * pixel;
+    let top = (raster.height - size.1) as usize / 2;
+    let data = raster
+        .data
+        .chunks_exact(row)
+        .skip(top)
+        .take(size.1 as usize)
+        .flat_map(|line| &line[left..left + size.0 as usize * pixel])
+        .copied()
+        .collect();
+    raster_of(size.0, size.1, raster.channels, raster.bit_depth, data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_curve_undoes_itself() {
+        for curve in [Curve::Linear, Curve::Srgb, Curve::Pq, Curve::Hlg] {
+            for step in 0..=20 {
+                let v = step as f32 / 20.0;
+                let back = curve.encode(curve.decode(v));
+                assert!((back - v).abs() < 1e-3, "{v} {back}");
+            }
+        }
+    }
+
+    #[test]
+    fn linear_light_keeps_fine_detail_brighter() {
+        let stripes = raster_of(4, 1, 1, 8, vec![0, 255, 0, 255]);
+        let options = Options {
+            kernel: ResamplingFunction::Bilinear,
+            linear: true,
+            threads: 1,
+        };
+        let light = linear(&stripes, (2, 1), false, Curve::Srgb, options).unwrap();
+        let plain = packed(&stripes, (2, 1), false, options).unwrap();
+        for (light, plain) in light.data.iter().zip(&plain.data) {
+            assert!(*light > plain + 20, "{light} {plain}");
+        }
+    }
+}

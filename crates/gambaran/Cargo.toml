@@ -17,5 +17,7 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3.workspace = true
 yuv.workspace = true
+moxcms.workspace = true
+pic-scale.workspace = true
 gambaran-dasar = { path = "../gambaran-dasar" }
 gambaran-kerangka = { path = "../gambaran-kerangka" }

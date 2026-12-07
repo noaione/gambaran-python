@@ -22,6 +22,17 @@ yuv = { version = "0.8.21", default-features = false, features = ["avx", "sse", 
 # Error handling
 thiserror = "2.0.21"
 
+## Operations
+moxcms = "0.9.2"
+pic-scale = { version = "0.7.15", default-features = false, features = [
+    "avx",
+    "avx512",
+    "neon",
+    "rdm",
+    "sse",
+    "threading"
+] }
+
 ## Decoders
 # zlib-rs is the faster deflate backend; without it flate2 falls back to miniz_oxide.
 png = { git = "https://github.com/image-rs/image-png.git", rev = "b2f10c6a7e3127d4aaf231f3eae731a33e6eb0bc", default-features = false, features = [

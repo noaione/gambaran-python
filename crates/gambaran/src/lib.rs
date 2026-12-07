@@ -1,12 +1,15 @@
 //! gambaran native module: open an image, read its header, decode on demand.
 
 mod convert;
+mod icc;
+mod resize;
 
-use std::num::NonZeroUsize;
 use std::{
+    borrow::Cow,
     ffi::{CStr, c_int, c_void},
+    num::NonZeroUsize,
     path::PathBuf,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use gambaran_dasar::{
@@ -22,6 +25,7 @@ use gambaran_dasar::{
 };
 
 use crate::convert::{Layout, Space, Target};
+use moxcms::{ColorProfile, RenderingIntent};
 use pyo3::{
     buffer::PyBuffer,
     create_exception,
@@ -148,6 +152,9 @@ impl Loaded {
     }
 }
 
+/// What an image holds: its layout, planes and any palette.
+type Pixels<'a> = (Layout, Vec<&'a Raster>, Option<&'a Raster>);
+
 /// An opened image, one frame of an animation, or the result of a conversion.
 /// Pixels are decoded on first use and never change afterwards.
 #[pyclass(frozen, module = "gambaran")]
@@ -156,21 +163,28 @@ struct Image {
     index: usize,
     /// Whether the file's orientation was asked for.
     upright: bool,
-    /// Threads a decode of this image may use.
+    /// Threads a decode of this image, or an operation on it, may use.
     threads: NonZeroUsize,
+    /// The profile that describes these pixels.
+    icc: Option<Arc<[u8]>>,
     /// What a converted image holds; its pixels are loaded from the start.
     converted: Option<Layout>,
+    /// The size of a derived image, which need not be the file's.
+    size: Option<(u32, u32)>,
     loaded: OnceLock<Loaded>,
 }
 
 impl Image {
     fn new(segment: Segment, index: usize, upright: bool, threads: NonZeroUsize) -> Self {
+        let icc = segment.info.icc_profile.clone();
         Self {
             segment,
             index,
             upright,
             threads,
+            icc,
             converted: None,
+            size: None,
             loaded: OnceLock::new(),
         }
     }
@@ -264,6 +278,50 @@ impl Image {
         Ok(picture)
     }
 
+    /// The decoded pixels and what they are.
+    fn pixels(&self, py: Python<'_>) -> PyResult<Pixels<'_>> {
+        let loaded = self.loaded(py)?;
+        let layout = Layout {
+            cicp: loaded.cicp.or(self.layout().cicp),
+            site: loaded.site,
+            ..self.layout()
+        };
+        let planes = loaded.planes.iter().map(|p| &p.get().raster).collect();
+        let palette = loaded.palette.as_ref().map(|p| &p.get().raster);
+        Ok((layout, planes, palette))
+    }
+
+    /// A new image made from this one's pixels.
+    fn derived(
+        &self,
+        py: Python<'_>,
+        layout: Layout,
+        planes: Vec<Raster>,
+        icc: Option<Arc<[u8]>>,
+    ) -> PyResult<Self> {
+        let size = planes.first().map(|first| (first.width, first.height));
+        let loaded = Loaded::new(py, planes, None, layout.cicp, layout.site)?;
+        Ok(Self {
+            segment: self.segment.clone(),
+            index: self.index,
+            upright: self.upright,
+            threads: self.threads,
+            icc,
+            converted: Some(layout),
+            size,
+            loaded: OnceLock::from(loaded),
+        })
+    }
+
+    fn resize_options(&self, kernel: &str, linear: bool) -> PyResult<resize::Options> {
+        Ok(resize::Options {
+            kernel: resize::kernel(kernel)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown kernel {kernel:?}")))?,
+            linear,
+            threads: self.threads.get(),
+        })
+    }
+
     fn loaded(&self, py: Python<'_>) -> PyResult<&Loaded> {
         if let Some(loaded) = self.loaded.get() {
             return Ok(loaded);
@@ -280,6 +338,130 @@ impl Image {
         )?;
         Ok(self.loaded.get_or_init(|| loaded))
     }
+}
+
+/// Which kind of profile describes a layout.
+fn family(space: Space) -> Space {
+    match space {
+        Space::Gray => Space::Gray,
+        Space::Cmyk => Space::Cmyk,
+        _ => Space::Rgb,
+    }
+}
+
+fn check_size((width, height): (u32, u32)) -> PyResult<()> {
+    let side = 1..=resize::MAX_SIDE;
+    if side.contains(&width) && side.contains(&height) {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err(format!(
+            "a side is 1 to {} pixels",
+            resize::MAX_SIDE
+        )))
+    }
+}
+
+/// A built-in name or the bytes of a profile, parsed and ready to embed.
+fn profile_of(value: &Bound<'_, PyAny>) -> PyResult<(ColorProfile, Arc<[u8]>)> {
+    if let Ok(name) = value.extract::<String>() {
+        let profile = icc::builtin(&name)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown profile {name:?}")))?;
+        let bytes = icc::encode(&profile).map_err(error)?;
+        return Ok((profile, bytes.into()));
+    }
+    let bytes = PyBuffer::<u8>::get(value)
+        .map_err(|_| PyTypeError::new_err("a profile is a name or bytes"))?
+        .to_vec(value.py())?;
+    let profile =
+        icc::parse(&bytes).map_err(|problem| PyValueError::new_err(problem.to_string()))?;
+    Ok((profile, bytes.into()))
+}
+
+/// One interleaved raster: YUV and palettes become RGB, the rest is as it is.
+fn interleaved<'a>(
+    layout: Layout,
+    planes: &[&'a Raster],
+    palette: Option<&Raster>,
+) -> Result<(Layout, Cow<'a, Raster>), ImgSeqError> {
+    if matches!(layout.space, Space::Yuv | Space::Palette) {
+        let (layout, mut made) = convert::convert(layout, planes, palette, Target::default())?;
+        return Ok((layout, Cow::Owned(made.remove(0))));
+    }
+    let first = planes
+        .first()
+        .ok_or_else(|| ImgSeqError::new("an image has no pixels"))?;
+    Ok((layout, Cow::Borrowed(first)))
+}
+
+/// A thumbnail's layout, pixels and the profile that now describes them.
+type Thumbnail = (Layout, Raster, Option<Arc<[u8]>>);
+
+/// Resizes to `to` as gray or RGB, in sRGB if the source says it is not.
+fn thumbnail(
+    layout: Layout,
+    planes: &[&Raster],
+    palette: Option<&Raster>,
+    embedded: Option<&[u8]>,
+    to: (u32, u32),
+    options: resize::Options,
+) -> Result<Thumbnail, ImgSeqError> {
+    let (mut layout, raster) = interleaved(layout, planes, palette)?;
+    let mut raster = raster.into_owned();
+    // A thumbnail is for looking at: a broken profile, or one for other pixels,
+    // is ignored rather than refused.
+    let mut embedded = embedded
+        .and_then(|bytes| icc::parse(bytes).ok())
+        .filter(|profile| icc::space_of(profile).is_ok_and(|space| space == layout.space));
+    if layout.space == Space::Cmyk && embedded.is_none() {
+        let target = Target {
+            space: Some(Space::Rgb),
+            ..Target::default()
+        };
+        let (made, mut planes) = convert::convert(layout, &[&raster], None, target)?;
+        (layout, raster) = (made, planes.remove(0));
+    }
+    let manage = embedded.is_some() || !icc::is_srgb(layout.cicp);
+    // Inks are converted before filtering, the rest after, on fewer pixels.
+    let late = layout.space != Space::Cmyk;
+    if late {
+        let (made, mut planes) = resize::resize(layout, &[&raster], to, options)?;
+        (layout, raster) = (made, planes.remove(0));
+    }
+    let mut bytes = None;
+    if manage {
+        let source = match embedded.take() {
+            Some(source) => source,
+            None => icc::assumed(layout.space, layout.cicp, layout.depth == 32)?,
+        };
+        let space = if layout.space == Space::Gray {
+            Space::Gray
+        } else {
+            Space::Rgb
+        };
+        let name = if space == Space::Gray { "gray" } else { "srgb" };
+        let target =
+            icc::builtin(name).ok_or_else(|| ImgSeqError::new("the sRGB profile is missing"))?;
+        raster = icc::transform(
+            &raster,
+            layout.space,
+            layout.alpha,
+            &source,
+            &target,
+            RenderingIntent::RelativeColorimetric,
+            options.threads,
+        )?;
+        bytes = Some(Arc::from(icc::encode(&target)?));
+        layout = Layout {
+            space,
+            cicp: None,
+            ..layout
+        };
+    }
+    if !late {
+        let (made, mut planes) = resize::resize(layout, &[&raster], to, options)?;
+        (layout, raster) = (made, planes.remove(0));
+    }
+    Ok((layout, raster, bytes))
 }
 
 fn is_cmyk(source: SourceColorType) -> bool {
@@ -357,18 +539,18 @@ impl Image {
     /// Width in pixels, after orientation.
     #[getter]
     fn width(&self) -> u32 {
-        self.segment.output_size().0
+        self.size().0
     }
 
     /// Height in pixels, after orientation.
     #[getter]
     fn height(&self) -> u32 {
-        self.segment.output_size().1
+        self.size().1
     }
 
     #[getter]
     fn size(&self) -> (u32, u32) {
-        self.segment.output_size()
+        self.size.unwrap_or_else(|| self.segment.output_size())
     }
 
     /// "L", "LA", "F", "RGB", "RGBA", "P", "CMYK", "CMYKA", "YUV" or "YUVA".
@@ -430,21 +612,10 @@ impl Image {
         self.layout().depth == 32
     }
 
-    /// The embedded ICC profile, if it describes these pixels. Not applied.
+    /// The ICC profile that describes these pixels, if there is one.
     #[getter]
     fn icc_profile<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
-        let info = &self.segment.info;
-        // A profile is for gray, RGB or inks, and says nothing true about
-        // pixels converted from one of those into another.
-        let family = |space| match space {
-            Space::Gray => Space::Gray,
-            Space::Cmyk => Space::Cmyk,
-            _ => Space::Rgb,
-        };
-        let original = family(self.file_layout().space);
-        let kept = family(self.layout().space) == original;
-        let profile = info.icc_profile.as_ref().filter(|_| kept)?;
-        Some(PyBytes::new(py, profile))
+        self.icc.as_ref().map(|profile| PyBytes::new(py, profile))
     }
 
     /// EXIF, with the orientation tag reset when the pixels are already upright.
@@ -528,26 +699,164 @@ impl Image {
         full_range: Option<bool>,
     ) -> PyResult<Self> {
         let target = target_of(mode, bit_depth, subsampling, matrix, full_range)?;
-        let loaded = self.loaded(py)?;
-        let layout = Layout {
-            cicp: loaded.cicp.or(self.layout().cicp),
-            site: loaded.site,
-            ..self.layout()
-        };
-        let planes: Vec<&Raster> = loaded.planes.iter().map(|p| &p.get().raster).collect();
-        let palette = loaded.palette.as_ref().map(|p| &p.get().raster);
+        let (layout, planes, palette) = self.pixels(py)?;
         let (layout, planes) = py
             .detach(|| convert::convert(layout, &planes, palette, target))
             .map_err(error)?;
-        let loaded = Loaded::new(py, planes, None, layout.cicp, layout.site)?;
-        Ok(Self {
-            segment: self.segment.clone(),
-            index: self.index,
-            upright: self.upright,
-            threads: self.threads,
-            converted: Some(layout),
-            loaded: OnceLock::from(loaded),
-        })
+        // A profile is for gray, RGB or inks, and says nothing true about
+        // pixels converted from one of those into another.
+        let kept = family(self.layout().space) == family(layout.space);
+        let icc = self.icc.clone().filter(|_| kept);
+        self.derived(py, layout, planes, icc)
+    }
+
+    /// A new image of `size` `(width, height)` pixels, or `scale` times this
+    /// one. `scale` is a number or `(across, down)`.
+    ///
+    /// `kernel` is any of pic-scale's, such as "nearest", "linear", "cubic",
+    /// "mitchell", "area", "spline36", "lanczos3" or "ewa-lanczos3"; the stubs
+    /// list them all. `linear=True` filters light instead of encoded values.
+    /// The layout is kept, except that a palette is expanded.
+    #[pyo3(signature = (size = None, kernel = "lanczos3", *, scale = None, linear = false))]
+    fn resize(
+        &self,
+        py: Python<'_>,
+        size: Option<(u32, u32)>,
+        kernel: &str,
+        scale: Option<&Bound<'_, PyAny>>,
+        linear: bool,
+    ) -> PyResult<Self> {
+        let to = match (size, scale) {
+            (Some(size), None) => size,
+            (None, Some(scale)) => {
+                let (across, down) = scale
+                    .extract::<f64>()
+                    .map(|both| (both, both))
+                    .or_else(|_| scale.extract::<(f64, f64)>())?;
+                if !(across > 0.0 && down > 0.0) {
+                    return Err(PyValueError::new_err("scale must be above zero"));
+                }
+                let side = |length: u32, by: f64| (f64::from(length) * by).round().max(1.0) as u32;
+                (side(self.width(), across), side(self.height(), down))
+            }
+            _ => return Err(PyValueError::new_err("give either size or scale")),
+        };
+        let options = self.resize_options(kernel, linear)?;
+        check_size(to)?;
+        let (layout, planes, palette) = self.pixels(py)?;
+        let (layout, planes) = py
+            .detach(|| {
+                if layout.space == Space::Palette {
+                    let (layout, planes) =
+                        convert::convert(layout, &planes, palette, Target::default())?;
+                    let planes: Vec<&Raster> = planes.iter().collect();
+                    resize::resize(layout, &planes, to, options)
+                } else {
+                    resize::resize(layout, &planes, to, options)
+                }
+            })
+            .map_err(error)?;
+        self.derived(py, layout, planes, self.icc.clone())
+    }
+
+    /// A smaller copy that fits inside `size` `(width, height)`, as gray or RGB.
+    /// Never enlarges. With `crop=True` it fills the box and cuts the overflow
+    /// off both sides. A profile other than sRGB is converted to sRGB.
+    #[pyo3(signature = (size, *, kernel = "lanczos3", crop = false, linear = false))]
+    fn thumbnail(
+        &self,
+        py: Python<'_>,
+        size: (u32, u32),
+        kernel: &str,
+        crop: bool,
+        linear: bool,
+    ) -> PyResult<Self> {
+        check_size(size)?;
+        let options = self.resize_options(kernel, linear)?;
+        let (width, height) = (self.width(), self.height());
+        let across = f64::from(size.0) / f64::from(width);
+        let down = f64::from(size.1) / f64::from(height);
+        let by = if crop {
+            across.max(down)
+        } else {
+            across.min(down)
+        }
+        .min(1.0);
+        let side = |length: u32| (f64::from(length) * by).round().max(1.0) as u32;
+        let to = (side(width), side(height));
+        let (layout, planes, palette) = self.pixels(py)?;
+        let embedded = self.icc.as_deref();
+        let (layout, raster, icc) = py
+            .detach(|| {
+                let (layout, raster, icc) =
+                    thumbnail(layout, &planes, palette, embedded, to, options)?;
+                let kept = (raster.width.min(size.0), raster.height.min(size.1));
+                let raster = if kept == (raster.width, raster.height) {
+                    raster
+                } else {
+                    resize::centre(&raster, kept)
+                };
+                Ok::<_, ImgSeqError>((layout, raster, icc))
+            })
+            .map_err(error)?;
+        self.derived(py, layout, vec![raster], icc)
+    }
+
+    /// A new image with these pixels moved into another ICC `profile`: bytes,
+    /// or "srgb", "display-p3", "adobe-rgb", "prophoto", "bt2020" or "gray".
+    ///
+    /// The pixels are read as `input_profile`, else the embedded one, else what
+    /// the file's colour codes say, else sRGB (linear for float). The mode
+    /// follows the target profile and the depth stays. `intent` is
+    /// "perceptual", "relative", "saturation" or "absolute".
+    #[pyo3(signature = (profile, *, intent = "relative", input_profile = None))]
+    fn icc_transform(
+        &self,
+        py: Python<'_>,
+        profile: &Bound<'_, PyAny>,
+        intent: &str,
+        input_profile: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let intent = match intent {
+            "perceptual" => RenderingIntent::Perceptual,
+            "relative" => RenderingIntent::RelativeColorimetric,
+            "saturation" => RenderingIntent::Saturation,
+            "absolute" => RenderingIntent::AbsoluteColorimetric,
+            other => return Err(PyValueError::new_err(format!("unknown intent {other:?}"))),
+        };
+        let (target, bytes) = profile_of(profile)?;
+        let given = input_profile.map(profile_of).transpose()?;
+        let (layout, planes, palette) = self.pixels(py)?;
+        let embedded = self.icc.as_deref();
+        let threads = self.threads.get();
+        let (layout, raster) = py
+            .detach(|| {
+                let (layout, raster) = interleaved(layout, &planes, palette)?;
+                let source = match given {
+                    Some((source, _)) => source,
+                    None => match embedded {
+                        Some(bytes) => icc::parse(bytes)?,
+                        None => icc::assumed(layout.space, layout.cicp, layout.depth == 32)?,
+                    },
+                };
+                let moved = icc::transform(
+                    &raster,
+                    layout.space,
+                    layout.alpha,
+                    &source,
+                    &target,
+                    intent,
+                    threads,
+                )?;
+                let layout = Layout {
+                    space: icc::space_of(&target)?,
+                    cicp: None,
+                    ..layout
+                };
+                Ok::<_, ImgSeqError>((layout, moved))
+            })
+            .map_err(error)?;
+        self.derived(py, layout, vec![raster], Some(bytes))
     }
 
     /// Decodes the pixels now instead of on first use.
