@@ -13,3 +13,4 @@ pub mod planar;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod raster;
+pub mod upsample;

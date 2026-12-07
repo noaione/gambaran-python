@@ -407,7 +407,8 @@ pub fn image_info(
             matrix: 6,
             full_range: false,
         }),
-        chroma_location: None,
+        // VP8 chroma sits between the luma samples.
+        chroma_location: Some(crate::color::ChromaLocation::Center),
         orientation,
         transform: if apply_rotation {
             Transform::from_orientation(orientation)

@@ -204,7 +204,7 @@ impl Image {
             None => gambaran_kerangka::decode(info, demand)?,
         };
         let picture = if let Some(float32) = self.converted {
-            let mut raster = Raster::from_decoded(decoded, info.cicp)?;
+            let mut raster = Raster::from_decoded(decoded, info.cicp, info.chroma_location)?;
             if float32 {
                 raster = raster.into_float()?;
             }
@@ -214,7 +214,7 @@ impl Image {
                 cicp: None,
             }
         } else {
-            Picture::native(decoded, info.cicp)?
+            Picture::native(decoded, info.cicp, info.chroma_location)?
         };
         // The header is what the caller has already been told.
         let planes = if kind == Kind::Yuv { self.count() } else { 1 };

@@ -6,8 +6,8 @@
 //! into interleaved gray or RGB with alpha last. Both apply the orientation.
 
 use crate::{
-    color::Cicp,
-    convert::{upsample_plane, yuv_to_rgb},
+    color::{ChromaLocation, Cicp},
+    convert::yuv_to_rgb,
     decoder::{DecodedImage, Pixels, PlaneRows, RowSink},
     error::{ImgSeqError, Result},
     layout::ColorType,
@@ -15,6 +15,7 @@ use crate::{
         ColorFamily, PixelFormat, PlaneSource, SampleType, Transform, alpha_channel, write_alpha,
         write_decoded_planes, write_planar,
     },
+    upsample::upsample_plane,
 };
 
 /// An interleaved picture.
@@ -47,7 +48,11 @@ impl Picture {
     /// # Errors
     ///
     /// The same as [`Raster::from_decoded`].
-    pub fn native(decoded: DecodedImage, cicp: Option<Cicp>) -> Result<Self> {
+    pub fn native(
+        decoded: DecodedImage,
+        cicp: Option<Cicp>,
+        location: Option<ChromaLocation>,
+    ) -> Result<Self> {
         let cicp = decoded.cicp.or(cicp);
         let (width, height, format, transform) = (
             decoded.width,
@@ -108,6 +113,7 @@ impl Picture {
                 let depth = format.bits_per_sample() as u8;
                 let (w, h) = (width as usize, height as usize);
                 let upsample = native_subsampling(format, width, height) != format.sub_sampling();
+                let siting = location.unwrap_or(ChromaLocation::Left);
                 colour
                     .into_iter()
                     .enumerate()
@@ -117,8 +123,7 @@ impl Picture {
                         if index == 1 || index == 2 {
                             size = format.plane_dimensions(index, w, h);
                             if upsample {
-                                data =
-                                    upsample_plane(&data, size, (w, h), depth.div_ceil(8).into());
+                                data = upsample_plane(&data, size, (w, h), depth.into(), siting);
                                 size = (w, h);
                             }
                         }
@@ -131,6 +136,7 @@ impl Picture {
             pixels => vec![Raster::from_decoded(
                 DecodedImage { pixels, ..decoded },
                 cicp,
+                location,
             )?],
         };
         Ok(Self {
@@ -177,7 +183,11 @@ impl Raster {
     ///
     /// Returns [`ImgSeqError`] when a streaming decode fails, or the pixels do
     /// not match the format and size the picture states.
-    pub fn from_decoded(decoded: DecodedImage, cicp: Option<Cicp>) -> Result<Self> {
+    pub fn from_decoded(
+        decoded: DecodedImage,
+        cicp: Option<Cicp>,
+        location: Option<ChromaLocation>,
+    ) -> Result<Self> {
         let DecodedImage {
             width,
             height,
@@ -204,7 +214,7 @@ impl Raster {
         };
         let (channels, data) = match (packed, pixels) {
             (Some(channels), Pixels::Interleaved { buffer, .. }) => (channels, buffer.to_vec()),
-            (_, pixels) => interleave(pixels, format, width, height, cicp)?,
+            (_, pixels) => interleave(pixels, format, width, height, cicp, location)?,
         };
         if data.len() != width as usize * height as usize * channels * bytes {
             return Err(ImgSeqError::new("the decoded picture has the wrong size"));
@@ -406,13 +416,16 @@ fn interleave(
     width: u32,
     height: u32,
     cicp: Option<Cicp>,
+    location: Option<ChromaLocation>,
 ) -> Result<(usize, Vec<u8>)> {
     let (mut colour, alpha) = planes(pixels, format, width, height)?;
     let bytes = format.bytes_per_sample();
     // `colour_step` is how many samples of the first source go to each pixel.
     let mut colour_step = 1;
     if format.color_family() == ColorFamily::Yuv {
-        colour = vec![yuv_to_rgb(&colour, format, width, height, cicp)?];
+        // A file that states no siting is read the way video is.
+        let location = location.unwrap_or(ChromaLocation::Left);
+        colour = vec![yuv_to_rgb(&colour, format, width, height, cicp, location)?];
         colour_step = 3;
         if alpha.is_none() {
             return Ok((3, colour.remove(0)));
@@ -467,7 +480,7 @@ mod tests {
                 timings: DecodeTimings::default(),
                 cicp: None,
             };
-            let picture = Picture::native(decoded, None).unwrap();
+            let picture = Picture::native(decoded, None, None).unwrap();
             picture
                 .planes
                 .iter()
@@ -494,7 +507,7 @@ mod tests {
             timings: DecodeTimings::default(),
             cicp: None,
         };
-        let raster = Raster::from_decoded(decoded, None).unwrap();
+        let raster = Raster::from_decoded(decoded, None, None).unwrap();
         assert_eq!((raster.width, raster.height, raster.channels), (1, 2, 4));
         assert_eq!(raster.data, [1, 3, 5, 7, 2, 4, 6, 8]);
     }

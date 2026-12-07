@@ -149,7 +149,7 @@ pub fn image_info(
         has_exif: false,
         exif: None,
         cicp: cicp(header.color),
-        chroma_location: None,
+        chroma_location: Some(crate::color::ChromaLocation::Center),
         orientation: crate::layout::Orientation::NoTransforms,
         transform: Transform::IDENTITY,
         format,

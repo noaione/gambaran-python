@@ -951,7 +951,14 @@ pub fn image_info(
         has_exif: false,
         exif: None,
         cicp: layout.cicp,
-        chroma_location: None,
+        // 531 is `YCbCrPositioning`: 2 is cosited, and centred is the default.
+        chroma_location: Some(
+            if decoder.get_tag_u32(tiff::tags::Tag::Unknown(531)).ok() == Some(2) {
+                crate::color::ChromaLocation::TopLeft
+            } else {
+                crate::color::ChromaLocation::Center
+            },
+        ),
         orientation,
         transform: if apply_rotation {
             Transform::from_orientation(orientation)

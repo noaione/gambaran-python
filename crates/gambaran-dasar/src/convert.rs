@@ -1,34 +1,16 @@
-//! Chroma upsampling and YUV to RGB conversion for the planes decoders hand out.
+//! YUV to RGB conversion for the planes decoders hand out.
+
+use std::borrow::Cow;
 
 use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
 use crate::{
-    color::{Cicp, UNSPECIFIED},
+    color::{ChromaLocation, Cicp, UNSPECIFIED},
     error::{ImgSeqError, Result},
     pixel::{ColorFamily, PixelFormat},
+    raster::native_subsampling,
+    upsample::upsample_plane,
 };
-
-/// Repeats the samples of a subsampled plane until it is `width` x `height`.
-#[must_use]
-pub fn upsample_plane(
-    plane: &[u8],
-    (plane_width, plane_height): (usize, usize),
-    (width, height): (usize, usize),
-    bytes_per_sample: usize,
-) -> Vec<u8> {
-    let across = width.div_ceil(plane_width.max(1)).max(1);
-    let down = height.div_ceil(plane_height.max(1)).max(1);
-    let mut out = Vec::with_capacity(width * height * bytes_per_sample);
-    for y in 0..height {
-        let start = (y / down) * plane_width * bytes_per_sample;
-        let row = &plane[start..start + plane_width * bytes_per_sample];
-        for x in 0..width {
-            let at = (x / across) * bytes_per_sample;
-            out.extend_from_slice(&row[at..at + bytes_per_sample]);
-        }
-    }
-    out
-}
 
 /// The range and matrix a colour description asks for.
 ///
@@ -80,6 +62,7 @@ pub fn yuv_to_rgb(
     width: u32,
     height: u32,
     cicp: Option<Cicp>,
+    location: ChromaLocation,
 ) -> Result<Vec<u8>> {
     let [y, u, v] = planes else {
         return Err(ImgSeqError::new("a YUV picture has three planes"));
@@ -112,22 +95,36 @@ pub fn yuv_to_rgb(
     }
 
     let (range, matrix) = matrix_of(cicp)?;
-    let chroma_width = format.plane_dimensions(1, w, h).0 as u32;
     let row = width
         .checked_mul(3)
         .ok_or_else(|| ImgSeqError::new("image row is too large"))?;
     let samples = (row as usize)
         .checked_mul(h)
         .ok_or_else(|| ImgSeqError::new("image is too large"))?;
-    let sub = format.sub_sampling();
+    // An odd size is upsampled the way its native planes are; an even one stays
+    // subsampled and the converter takes it as it is.
+    let bits = format.bits_per_sample() as u32;
+    let odd = native_subsampling(format, width, height) != format.sub_sampling();
+    let from = format.plane_dimensions(1, w, h);
+    let full = |plane: &Vec<u8>| upsample_plane(plane, from, (w, h), bits, location);
+    let (u, v) = if odd {
+        (Cow::Owned(full(u)), Cow::Owned(full(v)))
+    } else {
+        (Cow::Borrowed(u.as_slice()), Cow::Borrowed(v.as_slice()))
+    };
+    let (sub, chroma_width) = if odd {
+        ((0, 0), width)
+    } else {
+        (format.sub_sampling(), from.0 as u32)
+    };
 
     if format.bytes_per_sample() == 1 {
         let image = YuvPlanarImage {
             y_plane: y,
             y_stride: width,
-            u_plane: u,
+            u_plane: &u,
             u_stride: chroma_width,
-            v_plane: v,
+            v_plane: &v,
             v_stride: chroma_width,
             width,
             height,
@@ -142,7 +139,7 @@ pub fn yuv_to_rgb(
         return Ok(rgb);
     }
 
-    let (y, u, v) = (words(y), words(u), words(v));
+    let (y, u, v) = (words(y), words(&u), words(&v));
     let image = YuvPlanarImage {
         y_plane: &y,
         y_stride: width,
@@ -153,7 +150,7 @@ pub fn yuv_to_rgb(
         width,
         height,
     };
-    let convert = match (format.bits_per_sample(), sub) {
+    let convert = match (bits, sub) {
         (10, (1, 1)) => yuv::i010_to_rgb10,
         (10, (1, 0)) => yuv::i210_to_rgb10,
         (10, _) => yuv::i410_to_rgb10,
@@ -176,20 +173,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upsampling_repeats_samples_and_clips_the_odd_edge() {
-        let out = upsample_plane(&[1, 2, 3, 4], (2, 2), (3, 3), 1);
-        assert_eq!(out, [1, 1, 2, 1, 1, 2, 3, 3, 4]);
-    }
-
-    #[test]
     fn neutral_chroma_converts_to_gray_at_every_depth() {
         let planes = [vec![200u8; 4], vec![128], vec![128]];
-        let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv420P8, 2, 2, None).unwrap();
+        let rgb = yuv_to_rgb(
+            &planes,
+            PixelFormat::Yuv420P8,
+            2,
+            2,
+            None,
+            ChromaLocation::Left,
+        )
+        .unwrap();
         assert_eq!(rgb, [200u8; 12]);
 
         let plane = |value: u16| value.to_ne_bytes().repeat(4);
         let planes = [plane(600), plane(512), plane(512)];
-        let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv444P10, 2, 2, None).unwrap();
+        let rgb = yuv_to_rgb(
+            &planes,
+            PixelFormat::Yuv444P10,
+            2,
+            2,
+            None,
+            ChromaLocation::Left,
+        )
+        .unwrap();
         // fixed point math is allowed to be one code off
         assert!(words(&rgb).iter().all(|sample| sample.abs_diff(600) <= 1));
     }
@@ -203,6 +210,16 @@ mod tests {
             matrix: 14,
             full_range: true,
         };
-        assert!(yuv_to_rgb(&planes, PixelFormat::Yuv444P8, 1, 1, Some(cicp)).is_err());
+        assert!(
+            yuv_to_rgb(
+                &planes,
+                PixelFormat::Yuv444P8,
+                1,
+                1,
+                Some(cicp),
+                ChromaLocation::Left
+            )
+            .is_err()
+        );
     }
 }
