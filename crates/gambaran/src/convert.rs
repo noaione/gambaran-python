@@ -26,6 +26,9 @@ pub enum Space {
     Gray,
     Rgb,
     Cmyk,
+    /// Lab and XYZ come from a profile and leave through one.
+    Lab,
+    Xyz,
     Yuv,
     /// Indices beside a colour table; only ever a source.
     Palette,
@@ -389,6 +392,9 @@ fn to_direct<'a>(
         .ok_or_else(|| ImgSeqError::new("an image has no pixels"))?;
     match layout.space {
         Space::Gray | Space::Rgb => Ok(Cow::Borrowed(first)),
+        Space::Lab | Space::Xyz => Err(ImgSeqError::new(
+            "Lab and XYZ pixels are converted with icc_transform",
+        )),
         Space::Palette => {
             let palette = palette.ok_or_else(|| ImgSeqError::new("the palette is missing"))?;
             Ok(Cow::Owned(expand_palette(first, palette, layout.alpha)?))

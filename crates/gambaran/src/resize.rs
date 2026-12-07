@@ -22,6 +22,9 @@ pub struct Options {
     pub kernel: ResamplingFunction,
     /// Filter light rather than encoded values.
     pub linear: bool,
+    /// The values already are light, as in float files. Converting an integer
+    /// image to float does not make it so.
+    pub light: bool,
     pub threads: usize,
 }
 
@@ -326,21 +329,31 @@ fn linear(
     curve: Curve,
     options: Options,
 ) -> Result<Raster> {
-    // Float files already hold light.
-    if raster.float {
+    if matches!(curve, Curve::Linear) {
         return packed(raster, to, alpha, options);
     }
     let channels = raster.channels;
     let colour = channels - usize::from(alpha);
-    let top = white(raster.bit_depth);
-    let table: Vec<f32> = (0..=top as u32)
-        .map(|v| curve.decode(v as f32 / top))
-        .collect();
+    let top = if raster.float {
+        1.0
+    } else {
+        white(raster.bit_depth)
+    };
+    // Integers have few enough values to look up.
+    let table: Vec<f32> = if raster.float {
+        Vec::new()
+    } else {
+        (0..=top as u32)
+            .map(|v| curve.decode(v as f32 / top))
+            .collect()
+    };
     let mut values = Vec::new();
     load_into(&raster.data, raster.bit_depth, &mut values);
     for pixel in values.chunks_exact_mut(channels) {
         for (index, value) in pixel.iter_mut().enumerate() {
-            *value = if index < colour {
+            *value = if index < colour && raster.float {
+                curve.decode(value.abs()).copysign(*value)
+            } else if index < colour {
                 table[(*value as usize).min(table.len() - 1)]
             } else {
                 *value / top
@@ -354,7 +367,9 @@ fn linear(
     load_into(&resized.data, 32, &mut values);
     for pixel in values.chunks_exact_mut(channels) {
         for (index, value) in pixel.iter_mut().enumerate() {
-            if index < colour {
+            if index < colour && raster.float {
+                *value = curve.encode(value.abs()).copysign(*value);
+            } else if index < colour {
                 *value = curve.encode(value.clamp(0.0, 1.0));
             }
             *value *= top;
@@ -447,8 +462,12 @@ pub fn resize(
     if layout.space != Space::Yuv {
         let raster = if first.channels > 4 {
             each_channel(first, to, options)?
-        } else if options.linear && layout.space != Space::Cmyk {
-            let curve = Curve::of(layout.cicp.map(|c| c.transfer));
+        } else if options.linear && matches!(layout.space, Space::Gray | Space::Rgb) {
+            let curve = if options.light {
+                Curve::Linear
+            } else {
+                Curve::of(layout.cicp.map(|c| c.transfer))
+            };
             linear(first, to, layout.alpha, curve, options)?
         } else {
             // The fourth channel of CMYK is ink, not coverage.
@@ -522,6 +541,7 @@ mod tests {
         let options = Options {
             kernel: ResamplingFunction::Bilinear,
             linear: true,
+            light: false,
             threads: 1,
         };
         let light = linear(&stripes, (2, 1), false, Curve::Srgb, options).unwrap();

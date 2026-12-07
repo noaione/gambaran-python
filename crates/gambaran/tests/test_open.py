@@ -492,11 +492,23 @@ def test_icc_transform_reads_the_embedded_profile_and_keeps_alpha():
 
 
 def test_colour_codes_are_used_when_there_is_no_profile():
-    source = rgb_image().convert("RGB", bit_depth=32)
-    # float pixels are taken to be linear, so sRGB encoding brightens them
-    assert np.asarray(source.icc_transform("srgb")).mean() > np.asarray(source).mean() + 0.1
-    gray = source.convert("F").icc_transform("srgb")
-    assert (gray.mode, gray.bit_depth) == ("RGB", 32)
+    source = gambaran.open(FIXTURES / "tiff-gray32f-ramp.tiff")
+    # a float file holds linear light, so sRGB encoding brightens it
+    out = source.icc_transform("srgb")
+    assert (out.mode, out.bit_depth) == ("RGB", 32)
+    assert np.asarray(out).mean() > np.asarray(source).mean() + 0.05
+
+
+def test_converting_to_float_does_not_make_values_linear():
+    source = rgb_image()
+    wide = source.convert("RGB", bit_depth=32)
+    expected = np.asarray(source) / 255
+    assert np.abs(np.asarray(wide.icc_transform("srgb")) - expected).max() < 0.01
+    # and linear filtering still goes through the curve
+    plain = np.asarray(source.resize((8, 8), linear=True)) / 255
+    # float keeps the filter's undershoot, which integers clip
+    resized = np.asarray(wide.resize((8, 8), linear=True)).clip(0, 1)
+    assert np.abs(resized - plain).max() < 0.01
 
 
 @pytest.mark.parametrize(
@@ -602,6 +614,199 @@ def test_a_profile_can_be_assigned_without_converting():
 def test_profiles_that_are_refused(call: Any, message: str):
     with pytest.raises(ValueError, match=message):
         call()
+
+
+PROFILES = [
+    "srgb",
+    "display-p3",
+    "display-p3-pq",
+    "dci-p3",
+    "adobe-rgb",
+    "prophoto",
+    "bt2020",
+    "bt2020-pq",
+    "bt2020-hlg",
+    "aces2065-1",
+    "acescg",
+    "lab",
+    "gray",
+]
+PRIMARIES = [
+    "srgb",
+    "bt709",
+    "bt470m",
+    "bt470bg",
+    "bt601",
+    "smpte240",
+    "film",
+    "bt2020",
+    "xyz",
+    "smpte431",
+    "dci-p3",
+    "display-p3",
+    "smpte432",
+    "ebu3213",
+    "adobe-rgb",
+    "prophoto",
+    "aces2065-1",
+    "acescg",
+]
+TRANSFERS = [
+    "bt709",
+    "bt470m",
+    "bt470bg",
+    "bt601",
+    "smpte240",
+    "linear",
+    "log100",
+    "log100-sqrt10",
+    "iec61966-2-4",
+    "bt1361",
+    "srgb",
+    "bt2020-10",
+    "bt2020-12",
+    "pq",
+    "smpte428",
+    "hlg",
+]
+SYSTEM_PROFILES = Path("/System/Library/ColorSync/Profiles")
+needs_cmyk = pytest.mark.skipif(
+    not (SYSTEM_PROFILES / "Generic CMYK Profile.icc").exists(), reason="no CMYK profile on this system"
+)
+
+
+@pytest.mark.parametrize("name", PROFILES)
+def test_every_built_in_profile_is_a_target_and_a_source(name: Any):
+    source = image_of(np.full((4, 4, 3), (200, 90, 40), np.uint8)).convert("RGB", bit_depth=16)
+    there = source.icc_transform(name)
+    back = there.icc_transform("srgb")
+    assert there.profile is not None and there.mode in ("RGB", "L", "LAB")
+    # gray keeps lightness only; PQ spends its codes up to 10000 nits
+    if name != "gray":
+        assert np.abs(np.asarray(back).astype(int) - np.asarray(source)).max() < 1500, name
+
+
+@pytest.mark.parametrize("primaries", PRIMARIES)
+def test_every_named_primaries(primaries: Any):
+    profile = gambaran.Profile.rgb(primaries)
+    assert profile.primaries is not None and profile.white_point is not None
+    assert rgb_image().icc_transform(profile).mode == "RGB"
+
+
+@pytest.mark.parametrize("transfer", TRANSFERS)
+def test_every_named_transfer(transfer: Any):
+    profile = gambaran.Profile.rgb("bt2020", transfer=transfer)
+    assert profile.cicp is not None and profile.cicp[0] == 9
+    # several names share a curve and so a code point apiece
+    assert gambaran.Profile(profile.tobytes()).cicp == profile.cicp
+    assert gambaran.Profile.from_cicp(*profile.cicp).primaries == profile.primaries
+    assert rgb_image().icc_transform(profile).mode == "RGB"
+
+
+def test_colour_codes_stay_only_while_they_are_true():
+    srgb = gambaran.Profile("srgb")
+    assert srgb.cicp == (1, 13)
+    assert srgb.replace(transfer="pq").cicp == (1, 16)
+    assert srgb.replace(primaries="bt2020").cicp == (9, 13)
+    assert srgb.replace(transfer=2.2).cicp is None
+    assert srgb.replace(white_point="d50").cicp is None
+    assert gambaran.Profile.rgb("adobe-rgb").cicp is None
+
+
+def test_each_channel_can_have_its_own_curve():
+    profile = gambaran.Profile.rgb("srgb", transfers=(1.0, "srgb", 2.4))
+    assert profile.transfers == (1.0, "srgb", 2.4) and profile.transfer is None
+    source = image_of(np.full((2, 2, 3), 128, np.uint8))
+    red, green, blue = np.asarray(source.icc_transform(profile))[0, 0].astype(int)
+    assert red < blue and abs(green - 128) <= 1
+    assert against_lcms(rgb_image(64, 64), profile) <= 4
+
+
+@pytest.mark.parametrize("bit_depth", [8, 10, 12, 16, 32])
+def test_a_transform_is_reused_and_matches_icc_transform(bit_depth: Any):
+    transform = gambaran.Transform("srgb", "display-p3", intent="perceptual")
+    for size in ((16, 8), (5, 3)):
+        source = rgb_image(*size).convert("RGBA", bit_depth=bit_depth)
+        out = transform.apply(source)
+        expected = source.icc_transform("display-p3", intent="perceptual", input_profile="srgb")
+        assert np.array_equal(np.asarray(out), np.asarray(expected))
+        assert out.icc_profile == transform.target.tobytes()
+    assert transform.source.description == "sRGB IEC61966-2.1"
+
+
+def test_a_transform_ignores_what_the_image_says():
+    tagged = rgb_image().with_profile("display-p3")
+    out = gambaran.Transform("srgb", "srgb").apply(tagged)
+    assert np.abs(np.asarray(out).astype(int) - np.asarray(tagged)).max() <= 1
+    with pytest.raises(gambaran.DecodeError, match="are not"):
+        gambaran.Transform("gray", "srgb").apply(tagged)
+
+
+@pytest.mark.parametrize("interpolation", ["linear", "tetrahedral", "pyramid", "prism"])
+@pytest.mark.parametrize("intent", ["perceptual", "relative", "saturation", "absolute"])
+def test_every_option(intent: Any, interpolation: Any):
+    source = rgb_image()
+    for flags in ({}, {"high_precision": True, "fixed_point": False, "use_cicp": False, "extended_range": True}):
+        options: Any = {"intent": intent, "interpolation": interpolation, "black_point_compensation": True, **flags}
+        out = gambaran.Transform("srgb", "srgb", **options).apply(source)
+        assert np.abs(np.asarray(out).astype(int) - np.asarray(source)).max() <= 2
+
+
+def test_lab_and_xyz_are_modes():
+    source = image_of(np.array([[[255, 255, 255, 9], [255, 0, 0, 200]]], np.uint8))
+    lab = source.icc_transform("lab")
+    assert (lab.mode, np.asarray(lab)[0, 0].tolist()) == ("LABA", [255, 128, 128, 9])
+    assert np.abs(np.asarray(lab)[0, 1].astype(int) - (138, 209, 198, 200)).max() <= 2
+    assert lab.resize((1, 1), linear=True).mode == "LABA"
+    assert lab.thumbnail((1, 1)).mode == "RGBA"
+    with pytest.raises(gambaran.DecodeError, match="icc_transform"):
+        lab.convert("RGB")
+    with pytest.raises(gambaran.DecodeError, match="input_profile"):
+        lab.with_profile(None).icc_transform("srgb")
+
+
+@pytest.mark.skipif(not (SYSTEM_PROFILES / "Generic XYZ Profile.icc").exists(), reason="no XYZ profile")
+def test_xyz_round_trip():
+    xyz = (SYSTEM_PROFILES / "Generic XYZ Profile.icc").read_bytes()
+    source = rgb_image(64, 64).convert("RGB", bit_depth=16)
+    there = source.icc_transform(xyz)
+    assert there.mode == "XYZ"
+    assert np.abs(np.asarray(there.icc_transform("srgb")).astype(int) - np.asarray(source)).max() < 300
+
+
+@needs_cmyk
+@pytest.mark.parametrize("bpc", [False, True])
+def test_black_point_compensation_follows_lcms(bpc: bool):
+    cmyk = (SYSTEM_PROFILES / "Generic CMYK Profile.icc").read_bytes()
+    srgb = gambaran.Profile("srgb").tobytes()
+    flags = ImageCms.Flags.BLACKPOINTCOMPENSATION if bpc else ImageCms.Flags.NONE
+
+    def theirs(array: np.ndarray, source: bytes, target: bytes, modes: tuple[str, str]) -> np.ndarray:
+        transform = ImageCms.buildTransform(
+            lcms(source),
+            lcms(target),
+            *modes,
+            renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
+            flags=flags,
+        )
+        return np.asarray(ImageCms.applyTransform(Image.fromarray(array, modes[0]), transform))
+
+    ramp = np.repeat(np.arange(256, dtype=np.uint8)[None, :, None], 3, 2)
+    inks = image_of(ramp).icc_transform(cmyk, black_point_compensation=bpc)
+    assert np.abs(np.asarray(inks).astype(int) - theirs(ramp, srgb, cmyk, ("RGB", "CMYK"))).max() <= 4
+    back = inks.icc_transform("srgb", black_point_compensation=bpc)
+    expected = theirs(np.asarray(inks), cmyk, srgb, ("CMYK", "RGB"))
+    assert np.abs(np.asarray(back).astype(int) - expected).max() <= 3
+
+
+@needs_cmyk
+def test_pairs_moxcms_cannot_join_meet_in_the_middle():
+    cmyk = (SYSTEM_PROFILES / "Generic CMYK Profile.icc").read_bytes()
+    inks = rgb_image().icc_transform(cmyk)
+    for target, mode in (("gray", "L"), (cmyk, "CMYK"), ("lab", "LAB")):
+        for bpc in (False, True):
+            assert inks.icc_transform(target, black_point_compensation=bpc).mode == mode
+    assert rgb_image().convert("L").icc_transform(cmyk).mode == "CMYK"
 
 
 def test_cmyk_without_a_profile_needs_one_named():

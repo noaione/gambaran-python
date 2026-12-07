@@ -115,15 +115,41 @@ cmyk.icc_transform("srgb", input_profile=Path("coated.icc").read_bytes())
 ```
 
 - a profile is a name, the bytes of an ICC file or a `gambaran.Profile`.
-- built in: `srgb`, `display-p3`, `adobe-rgb`, `prophoto`, `bt2020` and `gray`.
+- built in: `srgb`, `display-p3`, `display-p3-pq`, `dci-p3`, `adobe-rgb`,
+  `prophoto`, `bt2020`, `bt2020-pq`, `bt2020-hlg`, `aces2065-1`, `acescg`,
+  `lab` and `gray`.
 - pixels are read as `input_profile`, else the embedded profile, else what the
-  file's CICP codes say, else sRGB (linear for float). CMYK needs a profile.
+  file's CICP codes say, else sRGB (linear for float files). CMYK, Lab and XYZ
+  need a profile.
 - the mode follows the target profile, depth and alpha stay, and the new profile
-  is what `icc_profile` returns.
-- intents: `perceptual`, `relative` (default), `saturation`, `absolute`. there is
-  no black point compensation and no HDR tone mapping.
+  is what `icc_profile` returns. Lab and XYZ profiles give `LAB(A)` and
+  `XYZ(A)`, which resize but only convert through `icc_transform`.
+- XYZ is linear, so keep it at 16 bits or float: 8 bits lose the shadows.
 - [moxcms](https://github.com/awxkee/moxcms) does the maths, resizing is
   [pic-scale](https://github.com/awxkee/pic-scale).
+
+options, shared by `icc_transform` and `Transform`:
+
+| option | default | |
+| --- | --- | --- |
+| `intent` | `"relative"` | or `perceptual`, `saturation`, `absolute` |
+| `black_point_compensation` | `False` | as in LittleCMS; ignored for `absolute` |
+| `interpolation` | `"tetrahedral"` | or `linear`, `pyramid`, `prism`, for table profiles |
+| `high_precision` | `False` | finer table weights |
+| `fixed_point` | `True` | faster integer maths |
+| `use_cicp` | `True` | use a profile's colour codes for its curve |
+| `extended_range` | `False` | keep float values outside 0 to 1 between matrix profiles |
+
+for many images, build the transform once:
+
+```python
+to_p3 = gambaran.Transform("srgb", "display-p3", intent="perceptual")
+results = [to_p3.apply(image) for image in images]
+```
+
+`apply` reads every image as the source profile, whatever the image says. there
+is no HDR tone mapping, and no support for profiles of 5 or more inks, which
+`moxcms` cannot convert.
 
 ### profiles
 
@@ -141,11 +167,17 @@ image.with_profile(mine)  # say the pixels already are in it
 Path("mine.icc").write_bytes(mine.tobytes())
 ```
 
-- primaries are three xy pairs or a built-in name, a white point is an xy pair,
-  `"d65"` or `"d50"`.
-- a transfer is `"srgb"`, `"linear"`, `"bt709"`, `"pq"`, `"hlg"`, a gamma, the
-  1, 3, 4, 5 or 7 terms of an ICC parametric curve, or a table of 8 or more
-  linear values from 0 to 1.
+- primaries are three xy pairs or a name: `srgb`, `bt709`, `bt470m`, `bt470bg`,
+  `bt601`, `smpte240`, `film`, `bt2020`, `xyz`, `smpte431`, `dci-p3`,
+  `display-p3`, `smpte432`, `ebu3213`, `adobe-rgb`, `prophoto`, `aces2065-1`,
+  `acescg`. a white point is an xy pair, `"d65"` or `"d50"`.
+- a transfer is a name (`bt709`, `bt470m`, `bt470bg`, `bt601`, `smpte240`,
+  `linear`, `log100`, `log100-sqrt10`, `iec61966-2-4`, `bt1361`, `srgb`,
+  `bt2020-10`, `bt2020-12`, `pq`, `smpte428`, `hlg`), a gamma, the 1, 3, 4, 5 or
+  7 terms of an ICC parametric curve, or a table of 8 or more linear values from
+  0 to 1. `transfers=(red, green, blue)` gives each channel its own.
+- `Profile.from_cicp(9, 16)` makes one from H.273 codes, and `profile.cicp`
+  returns the codes a profile carries.
 - profiles built from lookup tables (CMYK printers, for example) can be read and
   applied but not changed: rewriting them would not keep the tables intact.
 

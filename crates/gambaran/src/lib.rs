@@ -27,9 +27,8 @@ use gambaran_dasar::{
 
 use crate::{
     convert::{Layout, Space, Target},
-    profile::Profile,
+    profile::{Profile, Transform},
 };
-use moxcms::RenderingIntent;
 use pyo3::{
     buffer::PyBuffer,
     create_exception,
@@ -231,6 +230,10 @@ impl Image {
         }
     }
 
+    fn float_file(&self) -> bool {
+        self.segment.info.format.sample_type() == SampleType::Float
+    }
+
     fn layout(&self) -> Layout {
         self.converted.unwrap_or_else(|| self.file_layout())
     }
@@ -240,7 +243,7 @@ impl Image {
         let colour = match layout.space {
             Space::Palette => return 1,
             Space::Gray => 1,
-            Space::Rgb | Space::Yuv => 3,
+            Space::Rgb | Space::Yuv | Space::Lab | Space::Xyz => 3,
             Space::Cmyk => 4,
         };
         colour + usize::from(layout.alpha)
@@ -317,11 +320,38 @@ impl Image {
         })
     }
 
+    /// These pixels moved through `pipeline`. Without one from the caller, the
+    /// source is read off the image.
+    fn transformed(
+        &self,
+        py: Python<'_>,
+        target: &Profile,
+        pipeline: impl FnOnce(Layout) -> Result<Arc<icc::Pipeline>, ImgSeqError> + Send,
+    ) -> PyResult<Self> {
+        let (layout, planes, palette) = self.pixels(py)?;
+        let threads = self.threads.get();
+        let (layout, raster) = py
+            .detach(|| {
+                let (layout, raster) = interleaved(layout, &planes, palette)?;
+                let moved =
+                    pipeline(layout)?.apply(&raster, layout.space, layout.alpha, threads)?;
+                let layout = Layout {
+                    space: icc::space_of(&target.inner)?,
+                    cicp: None,
+                    ..layout
+                };
+                Ok::<_, ImgSeqError>((layout, moved))
+            })
+            .map_err(error)?;
+        self.derived(py, layout, vec![raster], Some(Arc::clone(&target.bytes)))
+    }
+
     fn resize_options(&self, kernel: &str, linear: bool) -> PyResult<resize::Options> {
         Ok(resize::Options {
             kernel: resize::kernel(kernel)
                 .ok_or_else(|| PyValueError::new_err(format!("unknown kernel {kernel:?}")))?,
             linear,
+            light: self.float_file(),
             threads: self.threads.get(),
         })
     }
@@ -348,7 +378,7 @@ impl Image {
 fn family(space: Space) -> Space {
     match space {
         Space::Gray => Space::Gray,
-        Space::Cmyk => Space::Cmyk,
+        Space::Cmyk | Space::Lab | Space::Xyz => space,
         _ => Space::Rgb,
     }
 }
@@ -408,9 +438,10 @@ fn thumbnail(
         let (made, mut planes) = convert::convert(layout, &[&raster], None, target)?;
         (layout, raster) = (made, planes.remove(0));
     }
-    let manage = embedded.is_some() || !icc::is_srgb(layout.cicp);
-    // Inks are converted before filtering, the rest after, on fewer pixels.
-    let late = layout.space != Space::Cmyk;
+    let late = matches!(layout.space, Space::Gray | Space::Rgb);
+    // Inks, Lab and XYZ are converted before filtering, the rest after, on fewer
+    // pixels.
+    let manage = embedded.is_some() || !late || !icc::is_srgb(layout.cicp);
     if late {
         let (made, mut planes) = resize::resize(layout, &[&raster], to, options)?;
         (layout, raster) = (made, planes.remove(0));
@@ -419,7 +450,7 @@ fn thumbnail(
     if manage {
         let source = match embedded.take() {
             Some(source) => source,
-            None => icc::assumed(layout.space, layout.cicp, layout.depth == 32)?,
+            None => icc::assumed(layout.space, layout.cicp, options.light)?,
         };
         let space = if layout.space == Space::Gray {
             Space::Gray
@@ -429,16 +460,10 @@ fn thumbnail(
         let name = if space == Space::Gray { "gray" } else { "srgb" };
         let target =
             icc::builtin(name).ok_or_else(|| ImgSeqError::new("the sRGB profile is missing"))?;
-        raster = icc::transform(
-            &raster,
-            layout.space,
-            layout.alpha,
-            &source,
-            &target,
-            RenderingIntent::RelativeColorimetric,
-            options.threads,
-        )?;
-        bytes = Some(Arc::from(icc::encode(&target)?));
+        let encoded = icc::encode(&target)?;
+        let pipeline = icc::Pipeline::new(source, target, icc::Options::default())?;
+        raster = pipeline.apply(&raster, layout.space, layout.alpha, options.threads)?;
+        bytes = Some(Arc::from(encoded));
         layout = Layout {
             space,
             cicp: None,
@@ -554,6 +579,10 @@ impl Image {
             (Space::Rgb, true) => "RGBA",
             (Space::Cmyk, false) => "CMYK",
             (Space::Cmyk, true) => "CMYKA",
+            (Space::Lab, false) => "LAB",
+            (Space::Lab, true) => "LABA",
+            (Space::Xyz, false) => "XYZ",
+            (Space::Xyz, true) => "XYZA",
             (Space::Yuv, false) => "YUV",
             (Space::Yuv, true) => "YUVA",
         }
@@ -826,64 +855,57 @@ impl Image {
     }
 
     /// A new image with these pixels moved into another ICC `profile`: a
-    /// `Profile`, bytes, or "srgb", "display-p3", "adobe-rgb", "prophoto", "bt2020" or "gray".
+    /// `Profile`, bytes, or a built-in name.
     ///
     /// The pixels are read as `input_profile`, else the embedded one, else what
-    /// the file's colour codes say, else sRGB (linear for float). The mode
-    /// follows the target profile and the depth stays. `intent` is
-    /// "perceptual", "relative", "saturation" or "absolute".
-    #[pyo3(signature = (profile, *, intent = "relative", input_profile = None))]
+    /// the file's colour codes say, else sRGB (linear for float files). The mode
+    /// follows the target profile and the depth stays. The other options are
+    /// those of `Transform`, which is cheaper for many images.
+    #[pyo3(signature = (
+        profile, *, intent = "relative", input_profile = None,
+        black_point_compensation = false, interpolation = "tetrahedral", high_precision = false,
+        fixed_point = true, use_cicp = true, extended_range = false
+    ))]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn icc_transform(
         &self,
         py: Python<'_>,
         profile: &Bound<'_, PyAny>,
         intent: &str,
         input_profile: Option<&Bound<'_, PyAny>>,
+        black_point_compensation: bool,
+        interpolation: &str,
+        high_precision: bool,
+        fixed_point: bool,
+        use_cicp: bool,
+        extended_range: bool,
     ) -> PyResult<Self> {
-        let intent = match intent {
-            "perceptual" => RenderingIntent::Perceptual,
-            "relative" => RenderingIntent::RelativeColorimetric,
-            "saturation" => RenderingIntent::Saturation,
-            "absolute" => RenderingIntent::AbsoluteColorimetric,
-            other => return Err(PyValueError::new_err(format!("unknown intent {other:?}"))),
-        };
-        let Profile {
-            inner: target,
-            bytes,
-        } = Profile::of(profile)?;
+        let options = profile::options(
+            intent,
+            black_point_compensation,
+            interpolation,
+            high_precision,
+            fixed_point,
+            use_cicp,
+            extended_range,
+        )?;
+        let target = Profile::of(profile)?;
         let given = input_profile.map(Profile::of).transpose()?;
-        let (layout, planes, palette) = self.pixels(py)?;
         let embedded = self.icc.as_deref();
-        let threads = self.threads.get();
-        let (layout, raster) = py
-            .detach(|| {
-                let (layout, raster) = interleaved(layout, &planes, palette)?;
-                let source = match given {
-                    Some(source) => source.inner,
-                    None => match embedded {
-                        Some(bytes) => icc::parse(bytes)?,
-                        None => icc::assumed(layout.space, layout.cicp, layout.depth == 32)?,
-                    },
-                };
-                let moved = icc::transform(
-                    &raster,
-                    layout.space,
-                    layout.alpha,
-                    &source,
-                    &target,
-                    intent,
-                    threads,
-                )?;
-                let layout = Layout {
-                    space: icc::space_of(&target)?,
-                    cicp: None,
-                    ..layout
-                };
-                Ok::<_, ImgSeqError>((layout, moved))
-            })
-            .map_err(error)?;
-        self.derived(py, layout, vec![raster], Some(bytes))
+        let float_file = self.float_file();
+        let to = target.inner.clone();
+        self.transformed(py, &target, move |layout| {
+            let source = match given {
+                Some(source) => source.inner,
+                None => match embedded {
+                    Some(bytes) => icc::parse(bytes)?,
+                    None => icc::assumed(layout.space, layout.cicp, float_file)?,
+                },
+            };
+            icc::Pipeline::new(source, to, options).map(Arc::new)
+        })
     }
+
 
     /// Decodes the pixels now instead of on first use.
     fn load(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
@@ -1039,6 +1061,7 @@ fn _gambaran(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Plane>()?;
     module.add_class::<Image>()?;
     module.add_class::<Profile>()?;
+    module.add_class::<Transform>()?;
     module.add_function(wrap_pyfunction!(open, module)?)?;
     Ok(())
 }

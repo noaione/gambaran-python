@@ -9,6 +9,9 @@
 - `Image.resize`, `Image.thumbnail` and `Image.icc_transform`.
 - `Profile`, to read, build and change ICC profiles; `Image.profile` and
   `Image.with_profile`.
+- `Transform`, a colour transform made once and applied to many images, with
+  black point compensation and moxcms's options.
+- `LAB` and `XYZ` modes from `icc_transform`.
 - decodes use every core; `open(..., threads=)` limits them.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.

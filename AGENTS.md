@@ -46,6 +46,10 @@ cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python 
 - native planes are upsampled to 4:4:4 only for odd sizes (`Picture::native`).
   `yuv_to_rgb` always upsamples. both use spline36 (`upsample.rs`); readers don't.
 - what the probe states (size, format, alpha) must be what the decode produces.
+- moxcms has no black point compensation, joins neither two presses nor CMYK
+  and gray, hands out XYZ from `new_lab`, and samples XYZ sources onto a coarse
+  grid. `icc.rs` works around each; compare with LittleCMS before changing it.
+- whether float values are linear follows the file, not the current depth.
 - moxcms rewrites lookup-table profiles wrongly: `Profile` never re-encodes one.
 - moxcms's `update_rgb_colorimetry_from_cicp` returns false when it worked.
 - every pic-scale kernel is exposed. its `box` is not an area average (`area` is).

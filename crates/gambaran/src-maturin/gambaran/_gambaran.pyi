@@ -61,16 +61,72 @@ Kernel = Literal[
     "linear",
     "mitchell",
 ]
-ProfileName = Literal["srgb", "display-p3", "adobe-rgb", "prophoto", "bt2020", "gray"]
+ProfileName = Literal[
+    "srgb",
+    "display-p3",
+    "display-p3-pq",
+    "dci-p3",
+    "adobe-rgb",
+    "prophoto",
+    "bt2020",
+    "bt2020-pq",
+    "bt2020-hlg",
+    "aces2065-1",
+    "acescg",
+    "lab",
+    "gray",
+]
 
 __version__: str
 
 WhitePoint = Literal["d65", "d50"] | tuple[float, float]
 Primaries = (
-    Literal["srgb", "bt709", "display-p3", "adobe-rgb", "prophoto", "bt2020"]
+    Literal[
+        "srgb",
+        "bt709",
+        "bt470m",
+        "bt470bg",
+        "bt601",
+        "smpte240",
+        "film",
+        "bt2020",
+        "xyz",
+        "smpte431",
+        "dci-p3",
+        "display-p3",
+        "smpte432",
+        "ebu3213",
+        "adobe-rgb",
+        "prophoto",
+        "aces2065-1",
+        "acescg",
+    ]
     | tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
 )
-Transfer = Literal["srgb", "linear", "bt709", "pq", "hlg"] | float | Sequence[float]
+Transfer = (
+    Literal[
+        "bt709",
+        "bt470m",
+        "bt470bg",
+        "bt601",
+        "smpte240",
+        "linear",
+        "log100",
+        "log100-sqrt10",
+        "iec61966-2-4",
+        "bt1361",
+        "srgb",
+        "bt2020-10",
+        "bt2020-12",
+        "pq",
+        "smpte428",
+        "hlg",
+    ]
+    | float
+    | Sequence[float]
+)
+Intent = Literal["perceptual", "relative", "saturation", "absolute"]
+Interpolation = Literal["linear", "tetrahedral", "pyramid", "prism"]
 
 class Profile:
     def __new__(cls, source: ProfileName | Buffer | Profile) -> Profile: ...
@@ -80,6 +136,7 @@ class Profile:
         *,
         white_point: WhitePoint | None = None,
         transfer: Transfer | None = None,
+        transfers: tuple[Transfer, Transfer, Transfer] | None = None,
         description: str | None = None,
         copyright: str | None = None,
     ) -> Profile: ...
@@ -91,12 +148,15 @@ class Profile:
         description: str | None = None,
         copyright: str | None = None,
     ) -> Profile: ...
+    @staticmethod
+    def from_cicp(primaries: int, transfer: int) -> Profile: ...
     def replace(
         self,
         *,
         primaries: Primaries | None = None,
         white_point: WhitePoint | None = None,
         transfer: Transfer | None = None,
+        transfers: tuple[Transfer, Transfer, Transfer] | None = None,
         description: str | None = None,
         copyright: str | None = None,
     ) -> Profile: ...
@@ -112,8 +172,32 @@ class Profile:
     def white_point(self) -> tuple[float, float] | None: ...
     @property
     def transfer(self) -> str | float | tuple[float, ...] | list[float] | None: ...
+    @property
+    def transfers(self) -> tuple[object, object, object] | None: ...
+    @property
+    def cicp(self) -> tuple[int, int] | None: ...
     def tobytes(self) -> bytes: ...
     def __bytes__(self) -> bytes: ...
+
+class Transform:
+    def __new__(
+        cls,
+        source: ProfileName | Buffer | Profile,
+        target: ProfileName | Buffer | Profile,
+        *,
+        intent: Intent = "relative",
+        black_point_compensation: bool = False,
+        interpolation: Interpolation = "tetrahedral",
+        high_precision: bool = False,
+        fixed_point: bool = True,
+        use_cicp: bool = True,
+        extended_range: bool = False,
+    ) -> Transform: ...
+    def apply(self, image: Image) -> Image: ...
+    @property
+    def source(self) -> Profile: ...
+    @property
+    def target(self) -> Profile: ...
 
 class DecodeError(Exception):
     """Raised when an image cannot be read or decoded."""
@@ -193,8 +277,14 @@ class Image(Buffer):
         self,
         profile: ProfileName | Buffer | Profile,
         *,
-        intent: Literal["perceptual", "relative", "saturation", "absolute"] = "relative",
+        intent: Intent = "relative",
         input_profile: ProfileName | Buffer | Profile | None = None,
+        black_point_compensation: bool = False,
+        interpolation: Interpolation = "tetrahedral",
+        high_precision: bool = False,
+        fixed_point: bool = True,
+        use_cicp: bool = True,
+        extended_range: bool = False,
     ) -> Image: ...
     def convert(
         self,
