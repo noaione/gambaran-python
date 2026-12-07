@@ -731,7 +731,9 @@ impl JxlParallelRunner for Threads {
 /// single decode is 2.7x at four and 3.5x at eight, and with `prefetch=4` both
 /// are 1.6x). `docs/improvements/49-jxl-decode-threads.md` has the table.
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+    gambaran_dasar::threads::requested().unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+    })
 }
 
 /// Draws the pixels of a frame into `buffer`.

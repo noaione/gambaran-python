@@ -155,6 +155,13 @@ fn picture(item: &AvifItem, bytes: &[u8], label: &std::path::Path) -> Result<Pic
         max_frame_delay: 1,
         ..Settings::default()
     };
+    let settings = match gambaran_dasar::threads::requested() {
+        Some(threads) => Settings {
+            n_threads: threads as u32,
+            ..settings
+        },
+        None => settings,
+    };
 
     let mut decoder = Decoder::open(&settings).map_err(|e| image_error("decode", label, e))?;
     decoder
@@ -231,11 +238,15 @@ pub(super) fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 #[cfg(any(target_env = "musl", test))]
 fn decode_with_stack(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // tealdust needs more than musl's 128 KiB default pthread stack.
+    // The caller's thread count does not follow into a new thread on its own.
+    let threads = gambaran_dasar::threads::requested().and_then(std::num::NonZeroUsize::new);
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("imgseqs-av2".into())
             .stack_size(2 * 1024 * 1024)
-            .spawn_scoped(scope, || decode_inner(info, demand))
+            .spawn_scoped(scope, || {
+                gambaran_dasar::threads::with(threads, || decode_inner(info, demand))
+            })
             .map_err(|error| image_error("start AV2 decoder for", info.label_path(), error))?;
         worker
             .join()

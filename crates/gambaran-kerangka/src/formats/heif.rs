@@ -188,7 +188,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 
     let read_started = Instant::now();
     let expects_alpha = crate::pixel::alpha_channel(info.color_type).is_some() && demand.alpha;
-    let picture = Decoder::default()
+    let mut decoder = Decoder::default();
+    if let Some(threads) = gambaran_dasar::threads::requested() {
+        decoder = decoder.with_threads(threads);
+    }
+    let picture = decoder
         .with_decode_alpha(expects_alpha)
         .with_decode_gain_map(false)
         .decode_yuv(&data)

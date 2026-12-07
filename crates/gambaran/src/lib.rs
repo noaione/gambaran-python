@@ -2,6 +2,7 @@
 
 mod convert;
 
+use std::num::NonZeroUsize;
 use std::{
     ffi::{CStr, c_int, c_void},
     path::PathBuf,
@@ -17,6 +18,7 @@ use gambaran_dasar::{
     layout::SourceColorType,
     pixel::{ColorFamily, SampleType, alpha_channel},
     raster::{Picture, Raster, native_subsampling},
+    threads,
 };
 
 use crate::convert::{Layout, Space, Target};
@@ -154,17 +156,20 @@ struct Image {
     index: usize,
     /// Whether the file's orientation was asked for.
     upright: bool,
+    /// Threads a decode of this image may use.
+    threads: NonZeroUsize,
     /// What a converted image holds; its pixels are loaded from the start.
     converted: Option<Layout>,
     loaded: OnceLock<Loaded>,
 }
 
 impl Image {
-    fn new(segment: Segment, index: usize, upright: bool) -> Self {
+    fn new(segment: Segment, index: usize, upright: bool, threads: NonZeroUsize) -> Self {
         Self {
             segment,
             index,
             upright,
+            threads,
             converted: None,
             loaded: OnceLock::new(),
         }
@@ -263,7 +268,9 @@ impl Image {
         if let Some(loaded) = self.loaded.get() {
             return Ok(loaded);
         }
-        let picture = py.detach(|| self.decode()).map_err(error)?;
+        let picture = py
+            .detach(|| threads::with(Some(self.threads), || self.decode()))
+            .map_err(error)?;
         let loaded = Loaded::new(
             py,
             picture.planes,
@@ -500,7 +507,7 @@ impl Image {
         }
         Bound::new(
             slf.py(),
-            Self::new(image.segment.clone(), index, image.upright),
+            Self::new(image.segment.clone(), index, image.upright, image.threads),
         )
     }
 
@@ -537,6 +544,7 @@ impl Image {
             segment: self.segment.clone(),
             index: self.index,
             upright: self.upright,
+            threads: self.threads,
             converted: Some(layout),
             loaded: OnceLock::from(loaded),
         })
@@ -633,10 +641,37 @@ fn source_of(source: &Bound<'_, PyAny>) -> PyResult<Source> {
     Ok(Source::from_bytes(buffer.to_vec(source.py())?))
 }
 
+/// -1 is every core; otherwise the count itself.
+fn thread_count(threads: i64) -> PyResult<NonZeroUsize> {
+    if threads == -1 {
+        let cores = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+        return Ok(cores.min(NonZeroUsize::new(threads::MAX).unwrap_or(NonZeroUsize::MIN)));
+    }
+    usize::try_from(threads)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .filter(|count| count.get() <= threads::MAX)
+        .ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "threads is -1 for every core, or 1 to {}",
+                threads::MAX
+            ))
+        })
+}
+
 /// Opens an image from a path or bytes. Only the header is read.
+///
+/// `threads` is how many a decode of this image may use, -1 for every core.
+/// Some formats are always single-threaded.
 #[pyfunction]
-#[pyo3(signature = (source, *, apply_orientation = true))]
-fn open(py: Python<'_>, source: &Bound<'_, PyAny>, apply_orientation: bool) -> PyResult<Image> {
+#[pyo3(signature = (source, *, apply_orientation = true, threads = -1))]
+fn open(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+    apply_orientation: bool,
+    threads: i64,
+) -> PyResult<Image> {
+    let threads = thread_count(threads)?;
     let source = source_of(source)?;
     // The readers wrap every failure with the path; keep a missing or unreadable
     // file the OSError Python callers expect.
@@ -659,7 +694,7 @@ fn open(py: Python<'_>, source: &Bound<'_, PyAny>, apply_orientation: bool) -> P
             )
         })
         .map_err(error)?;
-    Ok(Image::new(segment, 0, apply_orientation))
+    Ok(Image::new(segment, 0, apply_orientation, threads))
 }
 
 #[pymodule(gil_used = false)]

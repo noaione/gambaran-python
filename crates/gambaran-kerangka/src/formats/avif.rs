@@ -480,6 +480,9 @@ fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<dav1d::Picture> {
 pub(crate) fn new_decoder(label: &Path) -> Result<dav1d::Decoder> {
     let mut settings = dav1d::Settings::new();
     settings.set_max_frame_delay(1);
+    if let Some(threads) = gambaran_dasar::threads::requested() {
+        settings.set_n_threads(threads as u32);
+    }
     dav1d::Decoder::with_settings(&settings).map_err(|error| decode_error(label, error))
 }
 

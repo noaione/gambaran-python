@@ -94,6 +94,15 @@ data = png.encode(
 samples of 10 and 12 bits keep their value, so pick an encoder format that says
 so (`lukisan.jxl` has `rgb10` and `rgb12`); a 16-bit PNG would look dark.
 
+## threads
+
+a decode uses every core by default (`threads=-1`). `gambaran.open(path,
+threads=2)` limits it to a count from 1 to 256, which is worth doing when you
+decode many images at once from your own threads.
+
+JPEG XL, AVIF, HEIC and WebP follow it. OpenEXR uses its own pool and ignores
+it. everything else is single-threaded.
+
 ## formats
 
 PNG/APNG, JPEG, JPEG XL, WebP, GIF, TIFF, AVIF (AV1 and AV2), HEIC, JPEG 2000,

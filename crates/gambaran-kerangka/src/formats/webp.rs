@@ -541,7 +541,7 @@ fn decode_into_buffer(
             // One internal thread, as the still path sets: the plugin's
             // parallelism is the lookahead pool, and wpd's automatic setting
             // would give every worker a pool of its own.
-            n_threads: 1,
+            n_threads: gambaran_dasar::threads::requested().unwrap_or(1) as _,
             frame_size_limit: limit,
             ..WpdOptions::default()
         })
@@ -727,7 +727,7 @@ fn still_decoder(still: &Still) -> Result<WpdDecoder<'_>> {
     let mut decoder = WpdDecoder::new();
     decoder
         .set_options(WpdOptions {
-            n_threads: 1,
+            n_threads: gambaran_dasar::threads::requested().unwrap_or(1) as _,
             frame_size_limit: still.width.saturating_mul(still.height),
             ..WpdOptions::default()
         })

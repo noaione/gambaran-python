@@ -289,6 +289,26 @@ def test_16_bit_png_samples_are_native_endian():
     assert np.array_equal(pixels >> 8, np.asarray(Image.open(FIXTURES / "alpha-rgba16.png")))
 
 
+def pixels_of(path: Path, threads: int) -> list[bytes] | str:
+    try:
+        image = gambaran.open(path, threads=threads)
+        return [bytes(memoryview(plane)) for i in range(image.n_frames) for plane in image.frame(i).planes]
+    except gambaran.DecodeError as error:
+        return str(error)
+
+
+def test_the_thread_count_does_not_change_the_pixels():
+    for path in sorted(FIXTURES.iterdir()):
+        one = pixels_of(path, 1)
+        assert pixels_of(path, 8) == one == pixels_of(path, -1), path.name
+
+
+@pytest.mark.parametrize("threads", [0, -2, 257])
+def test_a_thread_count_out_of_range_is_refused(threads: int):
+    with pytest.raises(ValueError, match="threads"):
+        gambaran.open(FIXTURES / "alpha-rgba8.png", threads=threads)
+
+
 def test_bytes_and_paths_give_the_same_pixels():
     path = FIXTURES / "avif-yuv420p.avif"
     assert gambaran.open(path.read_bytes()).tobytes() == gambaran.open(path).tobytes()

@@ -6,6 +6,7 @@
 - pixels keep the file's layout (YUV planes, CMYK, palette).
 - `Image.convert(mode, bit_depth=, subsampling=, matrix=, full_range=)` converts
   between gray, RGB, CMYK and YUV; float gray is mode `F`.
+- decodes use every core; `open(..., threads=)` limits them.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.
 - the decoder crates moved here from `vs-imageseqs`. `libheif` is gone: HEIC is

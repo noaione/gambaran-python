@@ -1,6 +1,6 @@
 """Compare how fast Pillow and gambaran read images, and what memory it takes.
 
-    python scripts/bench_read.py [--runs 7] [file ...]
+    python scripts/bench_read.py [--runs 7] [--threads N] [file ...]
 
 Without files it makes 12 MP pictures in a temporary directory. Two tasks:
 ``native`` decodes into whatever layout the library prefers, ``rgb`` ends with
@@ -30,7 +30,7 @@ LIBRARIES = ("pillow", "gambaran")
 TASKS = ("native", "rgb")
 
 
-def reader(library: str, task: str):
+def reader(library: str, task: str, threads: int):
     """A function that reads one file and returns what has to stay alive."""
     if library == "pillow":
         from PIL import Image
@@ -51,7 +51,7 @@ def reader(library: str, task: str):
         import gambaran
 
         def read(path: str):
-            image = gambaran.open(path).load()
+            image = gambaran.open(path, threads=threads).load()
             if task == "native":
                 return image
             return np.asarray(image if image.mode == "RGB" else image.convert("RGB"))
@@ -59,9 +59,9 @@ def reader(library: str, task: str):
     return read
 
 
-def child(library: str, task: str, path: str, runs: int) -> None:
+def child(library: str, task: str, path: str, runs: int, threads: int) -> None:
     """One measurement in a process of its own, so the peak is only its own."""
-    read = reader(library, task)
+    read = reader(library, task, threads)
     # macOS counts bytes, Linux kilobytes.
     unit = 1 if sys.platform == "darwin" else 1024
     before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -114,8 +114,9 @@ def samples(directory: Path) -> list[Path]:
     return [directory / name for name, _, _ in files]
 
 
-def measure(library: str, task: str, path: Path, runs: int) -> dict | None:
+def measure(library: str, task: str, path: Path, runs: int, threads: int) -> dict | None:
     command = [sys.executable, __file__, "--child", library, task, str(path), "--runs", str(runs)]
+    command += ["--threads", str(threads)]
     done = subprocess.run(command, capture_output=True, text=True)
     return json.loads(done.stdout) if done.returncode == 0 else None
 
@@ -124,10 +125,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("files", nargs="*", type=Path)
     parser.add_argument("--runs", type=int, default=7)
+    parser.add_argument("--threads", type=int, default=-1, help="threads for gambaran only")
     parser.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.child:
-        child(*args.child, args.runs)
+        child(*args.child, args.runs, args.threads)
         return
 
     with tempfile.TemporaryDirectory() as temporary:
@@ -138,7 +140,7 @@ def main() -> None:
             print("| pillow peak MB | gambaran peak MB |")
             print("| --- |" + " ---: |" * 8)
             for path in files:
-                results = {library: measure(library, task, path, args.runs) for library in LIBRARIES}
+                results = {library: measure(library, task, path, args.runs, args.threads) for library in LIBRARIES}
                 row = [path.name, f"{path.stat().st_size / 1e6:.1f}"]
                 old, new = results["pillow"], results["gambaran"]
                 for key in ("ms", None, "cpu", "mb"):
