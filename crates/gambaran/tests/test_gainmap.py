@@ -43,6 +43,31 @@ def test_every_container_rebuilds_the_hdr_picture(name: str):
     assert np.all(half[24:] < row(hdr)[24:])
 
 
+@pytest.mark.parametrize(
+    ("name", "from_srgb"),
+    [
+        # Named by a colour encoding: BT.2020.
+        (
+            "gain-cicp.jxl",
+            [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]],
+        ),
+        # By a compressed ICC profile: Display P3.
+        (
+            "gain-icc.jxl",
+            [[0.8225, 0.1775, 0.0], [0.0332, 0.9668, 0.0], [0.0171, 0.0724, 0.9105]],
+        ),
+    ],
+)
+def test_maps_in_the_alternate_colours(name: str, from_srgb: list[list[float]]):
+    image = gambaran.open(FIXTURES / name)
+    found = image.gain_map
+    assert found is not None
+    assert not found.use_base_colour
+    own = np.asarray(gambaran.open(FIXTURES / "gain.jxl").apply_gain_map())
+    moved = np.asarray(image.apply_gain_map())
+    np.testing.assert_allclose(moved, own @ np.array(from_srgb).T, atol=0.005)
+
+
 def test_the_result_can_be_tone_mapped():
     hdr = gambaran.open(FIXTURES / "gain.avif").apply_gain_map()
     out = hdr.tonemap(content_peak=4 * 203)

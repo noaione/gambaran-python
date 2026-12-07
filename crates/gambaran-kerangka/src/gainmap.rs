@@ -270,18 +270,66 @@ fn jxl(data: &[u8]) -> Option<GainMap> {
     let params = iso(data.0.get(..length)?)?;
     data.0 = data.0.get(length..)?;
     let [colour] = data.take()?;
+    let alternate_primaries = jxl_primaries(data.0.get(..usize::from(colour))?);
     data.0 = data.0.get(usize::from(colour)..)?;
-    // shortcut: the alternate profile is stored in the codestream's own ICC
-    // coding and is not read, so a map in alternate colours applies in the
-    // picture's; decode it when a file needs that.
     let profile = data.u32()? as usize;
+    let alternate_icc = data
+        .0
+        .get(..profile)
+        .filter(|bytes| !bytes.is_empty())
+        .and_then(crate::formats::jxl::decompress_icc);
     Some(GainMap {
         params,
         image: data.0.get(profile..)?.to_vec(),
         upright: false,
-        alternate_icc: None,
-        alternate_primaries: None,
+        alternate_icc,
+        alternate_primaries,
     })
+}
+
+/// The primaries a JPEG XL `ColorEncoding` bundle names, as their H.273 code.
+/// `None` for custom ones, gray, or a bundle that defers to an ICC profile.
+fn jxl_primaries(bundle: &[u8]) -> Option<u8> {
+    let mut at = 0;
+    let mut bits = |count: usize| {
+        let value = (0..count).try_fold(0u32, |value, n| {
+            let byte = bundle.get((at + n) / 8)?;
+            Some(value | u32::from(byte >> ((at + n) % 8) & 1) << n)
+        })?;
+        at += count;
+        Some(value)
+    };
+    // All default is sRGB.
+    if bits(1)? == 1 {
+        return Some(1);
+    }
+    let wants_icc = bits(1)? == 1;
+    macro_rules! name {
+        () => {
+            match bits(2)? {
+                0 => 0,
+                1 => 1,
+                2 => 2 + bits(4)?,
+                _ => 18 + bits(6)?,
+            }
+        };
+    }
+    if wants_icc || name!() != 0 {
+        return None;
+    }
+    // A custom white point is two numbers of one of four widths.
+    if name!() == 2 {
+        for _ in 0..2 {
+            let width = [19, 19, 20, 21][bits(2)? as usize];
+            bits(width)?;
+        }
+    }
+    match name!() {
+        1 => Some(1),
+        9 => Some(9),
+        11 => Some(12),
+        _ => None,
+    }
 }
 
 fn be(data: &[u8], at: usize, size: usize) -> Option<u32> {

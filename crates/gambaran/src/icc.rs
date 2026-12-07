@@ -90,6 +90,23 @@ pub fn parse(bytes: &[u8]) -> Result<ColorProfile> {
     ColorProfile::new_from_slice(bytes).map_err(failed)
 }
 
+/// The same primaries and white, with no curve.
+#[must_use]
+pub fn linear(mut profile: ColorProfile) -> ColorProfile {
+    let straight = Some(moxcms::ToneReprCurve::Parametric(vec![1.0]));
+    profile.red_trc = straight.clone();
+    profile.green_trc = straight.clone();
+    profile.blue_trc = straight;
+    profile.cicp = None;
+    // The name it had, such as sRGB's, no longer describes it.
+    profile.description = Some(ProfileText::Localizable(vec![LocalizableString::new(
+        "en".to_owned(),
+        "US".to_owned(),
+        "linear light".to_owned(),
+    )]));
+    profile
+}
+
 /// A colour description that names primaries and a curve, as a profile.
 fn from_cicp(cicp: Cicp) -> Option<ColorProfile> {
     if cicp.primaries == UNSPECIFIED || cicp.transfer == UNSPECIFIED {

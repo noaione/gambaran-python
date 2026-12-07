@@ -127,6 +127,61 @@ pub struct Header {
     intensity_target: f32,
 }
 
+/// Unpacks an ICC profile stored in the codestream's own coding, as gain map
+/// bundles store theirs. The decoder only reads that inside an image header, so
+/// one is written in front of it.
+pub(crate) fn decompress_icc(compressed: &[u8]) -> Option<Vec<u8>> {
+    // (bits, value), low bit first.
+    const HEADER: [(u32, u32); 13] = [
+        // An 8x8 picture.
+        (1, 1),
+        (5, 0),
+        (3, 1),
+        // Metadata, not all default and without the extra fields.
+        (1, 0),
+        (1, 0),
+        // 8-bit integer, 16-bit buffers suffice, no extra channels, xyb.
+        (3, 0),
+        (1, 1),
+        (2, 0),
+        (1, 1),
+        // Colours: an RGB ICC profile follows.
+        (2, 0b10),
+        (2, 0),
+        // No extensions, default transform data.
+        (2, 0),
+        (1, 1),
+    ];
+    let mut stream = vec![0xff, 0x0a];
+    let mut used = 0;
+    let mut push = |bits: u32, value: u32| {
+        for n in 0..bits {
+            if used % 8 == 0 {
+                stream.push(0);
+            }
+            if let Some(last) = stream.last_mut() {
+                *last |= ((value >> n & 1) as u8) << (used % 8);
+            }
+            used += 1;
+        }
+    };
+    for (bits, value) in HEADER {
+        push(bits, value);
+    }
+    for &byte in compressed {
+        push(8, u32::from(byte));
+    }
+    stream.extend_from_slice(&[0; 16]);
+    let source = crate::decoder::Source::from_bytes(stream);
+    let mut file = source.open_reader().ok()?;
+    let label = source.label_path();
+    let decoder = header_over(&mut file, label).ok()?;
+    match decoder.embedded_color_profile()? {
+        JxlColorProfile::Icc(bytes) => Some(bytes.clone()),
+        JxlColorProfile::Simple(_) => None,
+    }
+}
+
 impl Header {
     /// Reads everything the codestream states, from a decoder that has read the
     /// file header and nothing else.

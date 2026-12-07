@@ -12,7 +12,6 @@ use gambaran_kerangka::{
     animation::Rate,
     gainmap::{self, Params},
 };
-use moxcms::{ColorProfile, ToneReprCurve};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{
@@ -35,16 +34,6 @@ pub struct GainMap {
     headroom_base: f32,
     headroom_alternate: f32,
     use_base_colour: bool,
-}
-
-/// The same primaries and white, with no curve.
-fn linear(mut profile: ColorProfile) -> ColorProfile {
-    let straight = Some(ToneReprCurve::Parametric(vec![1.0]));
-    profile.red_trc = straight.clone();
-    profile.green_trc = straight.clone();
-    profile.blue_trc = straight;
-    profile.cicp = None;
-    profile
 }
 
 /// Colour as floats, whatever it was.
@@ -215,7 +204,7 @@ impl Image {
                     return Err(ImgSeqError::new("a gain map needs an RGB picture"));
                 }
                 let (mut layout, raster) = float_rgb(layout, raster.into_owned())?;
-                let light = linear(source.clone());
+                let light = icc::linear(source.clone());
                 let pipeline = icc::Pipeline::new(source, light.clone(), options)?;
                 let raster = pipeline.apply(&raster, layout.space, layout.alpha, threads)?;
                 let mut values = floats(&raster);
@@ -239,7 +228,7 @@ impl Image {
                         })
                         .transpose()?
                 };
-                let light = match alternate.map(linear) {
+                let light = match alternate.map(icc::linear) {
                     Some(alternate) => {
                         let matrix = light.transform_matrix(&alternate).to_f32().v;
                         for pixel in values.chunks_exact_mut(raster.channels) {
