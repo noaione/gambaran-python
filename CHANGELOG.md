@@ -19,6 +19,8 @@
 - `Image.median`, `Image.quantize`, `Image.palette_bit_depth` and
   `convert(weights=)`.
 - `Image.tonemap` for HDR, and `Image.content_peak`.
+- gain maps of JPEG, AVIF, HEIC and JPEG XL: `Image.gain_map` and
+  `Image.apply_gain_map`.
 - `open(max_pixels=)` and `open(allow_truncated=)`.
 - `thumbnail` of an unread JPEG, WebP or JPEG 2000 file decodes it at reduced
   size, unless `linear=True`.

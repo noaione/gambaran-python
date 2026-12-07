@@ -3,6 +3,7 @@
 mod convert;
 mod edit;
 mod filter;
+mod gain;
 mod icc;
 mod ops;
 mod profile;
@@ -448,6 +449,24 @@ impl Image {
             linear,
             light: self.float_file(),
             threads: self.threads.get(),
+        })
+    }
+
+    /// Hands the whole file this image came from to `read`.
+    fn read_file<T: Send>(
+        &self,
+        py: Python<'_>,
+        read: impl FnOnce(&[u8]) -> Option<T> + Send,
+    ) -> PyResult<Option<T>> {
+        let Some(origin) = &self.origin else {
+            return Ok(None);
+        };
+        let source = &origin.segment.info.source;
+        py.detach(|| {
+            Ok(match source {
+                Source::Path(path) => read(&std::fs::read(path)?),
+                Source::Bytes { data, .. } => read(data),
+            })
         })
     }
 
@@ -1333,6 +1352,7 @@ fn _gambaran(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Plane>()?;
     module.add_class::<Image>()?;
     module.add_class::<Profile>()?;
+    module.add_class::<gain::GainMap>()?;
     module.add_class::<Transform>()?;
     module.add_function(wrap_pyfunction!(open, module)?)?;
     edit::register(module)?;

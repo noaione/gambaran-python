@@ -273,6 +273,19 @@ sdr = image.tonemap("display-p3", method="aces", exposure=1.2)
 else 1000. float samples are light with 1.0 at SDR white, 203 cd/m², and come
 out at 16 bits.
 
+### gain maps
+
+Ultra HDR JPEG, and AVIF, HEIC and JPEG XL with an ISO 21496-1 gain map, open as
+their base picture. the map is there when you ask.
+
+```python
+image = gambaran.open("photo.jpg")
+image.gain_map  # None, or the map picture and its numbers
+hdr = image.apply_gain_map()  # linear float, 1.0 is SDR white
+hdr = image.apply_gain_map(headroom=2.0)  # for a display twice as bright
+sdr = hdr.tonemap()
+```
+
 ## threads
 
 a decode uses every core by default (`threads=-1`). `gambaran.open(path,

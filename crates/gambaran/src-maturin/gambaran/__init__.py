@@ -9,6 +9,7 @@ Fast image loading for Python
 
 from gambaran._gambaran import (
     DecodeError,
+    GainMap,
     Image,
     Plane,
     Profile,
@@ -23,6 +24,7 @@ from gambaran._gambaran import (
 
 __all__ = [
     "DecodeError",
+    "GainMap",
     "Image",
     "Plane",
     "Profile",

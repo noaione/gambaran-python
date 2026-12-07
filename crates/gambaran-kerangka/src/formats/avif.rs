@@ -848,14 +848,14 @@ type Listed = ([u8; 4], Range<usize>);
 
 /// One box of a container, as the walk over its payload finds them: the kind,
 /// the range its payload occupies in the file, and that payload.
-type ChildBox<'a> = (&'a [u8; 4], Range<usize>, &'a [u8]);
+pub(crate) type ChildBox<'a> = (&'a [u8; 4], Range<usize>, &'a [u8]);
 
 /// The property numbers of one item, as `ipma` associates them.
 type Associations = Vec<(u32, Vec<u32>)>;
 
 /// The extents of every item, as `iloc` states them: the item, its construction
 /// method, and the offset and length of each of its extents.
-type Extents = Vec<(u32, u8, Vec<(usize, usize)>)>;
+pub(crate) type Extents = Vec<(u32, u8, Vec<(usize, usize)>)>;
 
 /// The references of a container, as `iref` states them: the kind of the
 /// reference, the item it is from, and the items it is to.
@@ -1222,7 +1222,7 @@ fn offset_of(outer: &[u8], inner: &[u8]) -> Option<usize> {
 /// A box whose size is zero runs to the end of its container, and one whose size
 /// is one carries a 64 bit size after its kind. A malformed box ends the walk,
 /// which leaves its file to the decoder rather than guessing.
-fn child_boxes(payload: &[u8], base: usize) -> Option<Vec<ChildBox<'_>>> {
+pub(crate) fn child_boxes(payload: &[u8], base: usize) -> Option<Vec<ChildBox<'_>>> {
     let mut boxes = Vec::new();
     let mut at = 0;
     while at + 8 <= payload.len() {
@@ -1299,7 +1299,7 @@ fn read_ipma(payload: &[u8]) -> Option<Associations> {
 }
 
 /// The extents of every item, as `iloc` states them.
-fn read_iloc(payload: &[u8]) -> Option<Extents> {
+pub(crate) fn read_iloc(payload: &[u8]) -> Option<Extents> {
     let version = *payload.first()?;
     let sizes = *payload.get(4)?;
     let offset_size = usize::from(sizes >> 4);
