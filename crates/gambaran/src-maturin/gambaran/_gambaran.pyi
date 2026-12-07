@@ -286,6 +286,7 @@ class Image(Buffer):
         use_cicp: bool = True,
         extended_range: bool = False,
     ) -> Image: ...
+    def hasalpha(self) -> bool: ...
     def convert(
         self,
         mode: Literal["L", "LA", "F", "RGB", "RGBA", "CMYK", "CMYKA", "YUV", "YUVA"] | None = None,

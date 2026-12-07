@@ -906,6 +906,10 @@ impl Image {
         })
     }
 
+    /// Whether the image has an alpha channel, as `vips` spells it.
+    fn hasalpha(&self) -> bool {
+        self.layout().alpha
+    }
 
     /// Decodes the pixels now instead of on first use.
     fn load(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {

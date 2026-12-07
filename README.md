@@ -77,6 +77,7 @@ image.convert("YUV", subsampling="4:2:0", bit_depth=10, matrix="bt709", full_ran
 
 ```python
 image.resize((800, 600))
+image.hasalpha()  # as in vips
 image.resize(scale=0.5, kernel="spline36")
 image.resize((800, 600), linear=True)  # filter light, not encoded values
 image.thumbnail((256, 256))  # fits inside, never enlarges

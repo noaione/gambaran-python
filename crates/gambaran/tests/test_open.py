@@ -755,7 +755,7 @@ def test_every_option(intent: Any, interpolation: Any):
 def test_lab_and_xyz_are_modes():
     source = image_of(np.array([[[255, 255, 255, 9], [255, 0, 0, 200]]], np.uint8))
     lab = source.icc_transform("lab")
-    assert (lab.mode, np.asarray(lab)[0, 0].tolist()) == ("LABA", [255, 128, 128, 9])
+    assert (lab.mode, lab.hasalpha(), np.asarray(lab)[0, 0].tolist()) == ("LABA", True, [255, 128, 128, 9])
     assert np.abs(np.asarray(lab)[0, 1].astype(int) - (138, 209, 198, 200)).max() <= 2
     assert lab.resize((1, 1), linear=True).mode == "LABA"
     assert lab.thumbnail((1, 1)).mode == "RGBA"
@@ -807,6 +807,15 @@ def test_pairs_moxcms_cannot_join_meet_in_the_middle():
         for bpc in (False, True):
             assert inks.icc_transform(target, black_point_compensation=bpc).mode == mode
     assert rgb_image().convert("L").icc_transform(cmyk).mode == "CMYK"
+
+
+def test_hasalpha():
+    source = rgb_image()
+    assert not source.hasalpha()
+    for name in MODES:
+        mode: Any = name
+        assert source.convert(mode).hasalpha() == mode.endswith("A"), mode
+    assert gambaran.open(FIXTURES / "alpha-rgba8.png").hasalpha()
 
 
 def test_cmyk_without_a_profile_needs_one_named():
