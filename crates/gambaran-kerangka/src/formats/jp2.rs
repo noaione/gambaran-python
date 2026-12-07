@@ -916,7 +916,9 @@ fn decode_interleaved(
     // a 19.4 M sample gray page. It is the same bytes, because the crate
     // rounds with `f32::round` and casts to `u8` exactly as this module does.
     if !wide {
-        let buffer = decoded.data_u8();
+        let buffer = decoded
+            .data_u8()
+            .map_err(|error| image_error("decode", path, error.to_string()))?;
         if buffer.len() == samples.saturating_mul(channels) {
             return Ok(Pixels::Interleaved { color_type, buffer });
         }
