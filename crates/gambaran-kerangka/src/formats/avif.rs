@@ -8,18 +8,10 @@
 //! is monochrome, `colr` whether an ICC profile is attached and what colour it
 //! states, and `auxC` whether an auxiliary item holds alpha.
 //!
-//! The samples themselves are yuv, and `image` converts every file to r,g,b as
-//! it decodes it: for a 4:2:0 page that is a bilinear upsample of two thirds of
-//! the samples, forty percent more memory in the frame, and a conversion the
-//! graph consuming the frames usually undoes again. `dav1d` hands the planes
-//! over as they are coded, so a file whose samples the container describes is
-//! handed out as the yuv format they are in; see
-//! `docs/improvements/12-heif-avif-yuv-output.md`.
-//!
-//! A file that states no matrix the frame properties can name keeps the r,g,b
-//! the `image` decoder produces for it. [`image_info`] still describes such a
-//! file, and [`handles`] then declines it, so the two readers of the boxes have
-//! to agree about what the container says.
+//! `dav1d` hands the planes over as they are coded: YUV as YUV, a monochrome
+//! picture as one gray plane and the identity matrix as R, G and B planes. A
+//! subsampled picture whose size its subsampling does not divide is upsampled
+//! to 4:4:4. Image sequences are in [`crate::animation::avif`].
 
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -34,6 +26,7 @@ use dav1d::{PixelLayout, PlanarImageComponent};
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
+    convert::upsample_plane,
     decoder::{
         DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
     },
@@ -92,20 +85,8 @@ pub fn image_info(
     {
         return super::av2::image_info(source, apply_rotation, file, orientation_of(&properties));
     }
-    // A container this reader will not decode is libheif's to describe and to
-    // decode, and that is a decision the *container* makes rather than the
-    // samples: a grid of tiles and a construction method this walker does not
-    // follow are the cases, and libheif reads both. The `image` decoder used to
-    // be asked instead, and could not: it has no monochrome avif, so a grid of
-    // monochrome tiles ended as `Invalid argument`.
-    //
-    // This is asked before the properties are read, because a container this
-    // walk refuses may not have the properties this reader wants at all, and it
-    // is before any format is chosen, so the probe reports the format libheif
-    // hands out. [`handles`] reads the same walk, so the probe and the decode
-    // cannot disagree about which library owns the file.
     if !meta.native_eligible() {
-        return super::heif::describe(source, apply_rotation, &mut *file);
+        return None;
     }
     // A grid's own properties hold no coding record: what the picture is made of
     // is the tiles' `av1C`, and how big it is comes from the item's payload. Its
@@ -114,14 +95,13 @@ pub fn image_info(
     let (header, width, height) = if meta.is_grid() {
         let descriptor =
             read_ranges(&mut *file, file_len as u64, &meta.primary_ranges(8).ok()?).ok()?;
-        let mut tiled = match meta.tiled(&descriptor) {
-            Some(tiled) => tiled,
-            // A grid this reader will not join is `libheif`'s, which joins any.
-            None => return super::heif::describe(source, apply_rotation, &mut *file),
-        };
+        let mut tiled = meta.tiled(&meta.tiles, &descriptor)?;
         let grid = meta.primary_properties()?;
+        let own = AvifHeader::colour(&grid);
         tiled.header.orientation = orientation_of(&grid);
-        tiled.header.cicp = cicp_of(&grid).or(tiled.header.cicp);
+        tiled.header.cicp = own.2.or(tiled.header.cicp);
+        tiled.header.has_icc_profile |= own.0;
+        tiled.header.icc_profile = own.1.or(tiled.header.icc_profile);
         (tiled.header, tiled.grid.width, tiled.grid.height)
     } else {
         let header = AvifHeader::read(&meta.primary_properties()?)?;
@@ -144,54 +124,18 @@ pub fn image_info(
     // The colour the frames are tagged with is the one the `colr` box states,
     // and the sequence header of the coded image when the item has no box:
     // `avifenc` writes one, and a lot of other writers state the codes in the
-    // bitstream alone.
-    // A grid's payload is a tiling rather than a coded picture, so there is no
-    // sequence header in it to read a colour description out of.
-    let cicp = if meta.is_grid() {
-        header.cicp
-    } else {
-        header.cicp.or_else(|| {
-            let payload = read_ranges(
-                &mut *file,
-                file_len as u64,
-                &meta.primary_ranges(SEQUENCE_HEADER_LIMIT).ok()?,
-            )
-            .ok()?;
-            sequence_header_cicp(&payload)
-        })
-    };
-
-    // A monochrome item holds one plane, and libheif hands that plane over as
-    // the gray the container states. This reader has no monochrome avif path of
-    // its own, so the container is libheif's to describe and to decode, exactly
-    // as an r,g,b one is. The `image` decoder used to be asked for these, which
-    // is where the path had always been; see
-    // `docs/improvements/05-monochrome-heif.md`.
-    if header.monochrome {
-        return super::heif::describe(source, apply_rotation, &mut *file);
-    }
-
-    // The samples are yuv when the container states a matrix the frame
-    // properties can name. A file that states none, states "unspecified", or
-    // states the identity - whose samples are already r,g,b and have no planar
-    // yuv format to be handed out as - is libheif's, which reads the r,g,b
-    // planes this reader has no decoder for. So is a container this walk
-    // refuses at all. Either way it is described from libheif's own answer
-    // rather than from the `image` decoder's, because the description and the
-    // decode have to name the same library.
-    //
-    // So is a picture whose own subsampling cannot fill a frame of its size: a
-    // 4:2:0 one of an odd width or height has no frame to be handed out as, and
-    // libheif upsamples it to 4:4:4, which every size fits. See
-    // [`crate::pixel::PixelFormat::fits`].
-    let Some(format) = cicp
-        .filter(|cicp| usable_matrix(cicp.matrix))
-        .and_then(|_| yuv_format(header.chroma, header.depth))
-        .filter(|format| format.fits(width, height))
-    else {
-        return super::heif::describe(source, apply_rotation, &mut *file);
-    };
-    let color_type = header.colour_color_type(has_alpha);
+    // bitstream alone. A grid's bitstream is that of its tiles.
+    let cicp = header.cicp.or_else(|| {
+        let ranges = match meta.tiles.first() {
+            Some(tile) => meta.item_ranges(*tile, SEQUENCE_HEADER_LIMIT),
+            None => meta.primary_ranges(SEQUENCE_HEADER_LIMIT),
+        }
+        .ok()?;
+        let payload = read_ranges(&mut *file, file_len as u64, &ranges).ok()?;
+        sequence_header_cicp(&payload)
+    });
+    let format = output_format(&header, cicp, width, height)?;
+    let color_type = header.color_type(has_alpha);
     Some(ImageInfo {
         route: None,
         subimage: None,
@@ -219,8 +163,12 @@ pub fn image_info(
 /// clip does not read it and does not create the decoder that would decode it;
 /// see [`crate::decoder::Demand`]. That also means a colour-only read no longer
 /// refuses a file whose alpha item is broken, which is the point rather than an
-/// accident: the item is not part of what such a call hands out, and
-/// [`crate::formats::avif::decode`]'s own checks are about the picture.
+/// accident: the item is not part of what such a call hands out.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the container or a coded item cannot be read,
+/// or no longer matches what the probe recorded.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let label = info.label_path();
@@ -241,167 +189,24 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     {
         return super::av2::decode(info, demand);
     }
-    // Three containers are not this reader's decode, and the walk above is what
-    // tells them apart. [`handles`] claims every `.avif`, so this is where a
-    // file is handed to the library that really reads it -- once, from the walk
-    // that was going to happen anyway.
-    //
-    // A container the walk refuses is libheif's, which joins a grid of tiles and
-    // follows a construction method this walk does not. The `image` decoder used
-    // to be asked and could not: it has no monochrome avif, so a grid of
-    // monochrome cells ended as `Invalid argument`.
-    if !meta.native_eligible() {
-        return super::heif::decode(info, demand);
-    }
-    // A file that is not an avif at all, whatever its extension says. The route
-    // sent it here from the extension alone, which is the one case where a file
-    // this reader cannot read is not libheif's either: there is no picture here
-    // and no reader in this tree that knows the file.
     if !has_avif_brand(&boxes) {
         return Err(image_error("decode", label, "the container is not an avif"));
     }
-    // An avif whose samples are not yuv is libheif's: an r,g,b one has no
-    // planar format to be handed out as, and a monochrome one is a single
-    // plane this reader has no avif path for. The probe left both to libheif,
-    // so this is the same library the description named.
-    if info.format.color_family() != ColorFamily::Yuv {
-        return super::heif::decode(info, demand);
-    }
-    // A grid's picture is its tiles, so what it is made of comes from their
-    // coding record and how big it is from the item's own payload. The item has
-    // to be one this reader joins, which is the same call the probe made.
-    let tiled = if meta.is_grid() {
-        let descriptor = read_ranges(&mut file, file_len as u64, &meta.primary_ranges(8)?)
-            .map_err(|error| image_error("read", label, error))?;
-        match meta.tiled(&descriptor) {
-            Some(tiled) => Some(tiled),
-            // A grid this reader will not join is `libheif`'s, and the probe
-            // named it as the same library's.
-            None => return super::heif::decode(info, demand),
-        }
-    } else {
-        None
-    };
-    let (width, height, chroma, depth) = match &tiled {
-        Some(tiled) => (
-            tiled.grid.width,
-            tiled.grid.height,
-            tiled.header.chroma,
-            tiled.header.depth,
-        ),
-        None => {
-            let header = AvifHeader::read(&meta.primary_properties().ok_or_else(|| {
-                image_error(
-                    "read the boxes of",
-                    label,
-                    "no properties for the primary item",
-                )
-            })?)
-            .ok_or_else(|| image_error("read the boxes of", label, "no coding record"))?;
-            (header.width, header.height, header.chroma, header.depth)
-        }
-    };
-    // A picture whose own subsampling cannot fill a frame of its size is
-    // libheif's, which upsamples it to 4:4:4; the probe routed it the same way,
-    // so this is the library its description named.
-    if !yuv_format(chroma, depth).is_some_and(|format| format.fits(width, height)) {
-        return super::heif::decode(info, demand);
-    }
-    if (width, height) != (info.width, info.height)
-        || yuv_format(chroma, depth) != Some(info.format)
-    {
-        return Err(ImgSeqError::new(format!(
-            "image '{}' changed after probing (was {}x{} {}, now {width}x{height} {:?})",
-            label.display(),
-            info.width,
-            info.height,
-            info.format.name(),
-            yuv_format(chroma, depth).map(PixelFormat::name),
-        )));
-    }
-    let coded = read_ranges(
-        &mut file,
-        file_len as u64,
-        &meta.primary_ranges(usize::MAX)?,
-    )
-    .map_err(|error| image_error("read", label, error))?;
     let expects_alpha = crate::pixel::alpha_channel(info.color_type).is_some() && demand.alpha;
-    let alpha_coded = if expects_alpha {
-        Some(
-            meta.alpha_ranges(usize::MAX)?
-                .ok_or_else(|| {
-                    image_error("read the alpha item of", label, "the container holds none")
-                })
-                .and_then(|ranges| {
-                    read_ranges(&mut file, file_len as u64, &ranges)
-                        .map_err(|error| image_error("read", label, error))
-                })?,
-        )
-    } else {
-        None
-    };
     let metadata = metadata_started.elapsed();
 
-    let buffer_started = Instant::now();
-    let mut planes = Vec::with_capacity(info.format.plane_count());
-    for plane in 0..info.format.plane_count() {
-        planes.push(vec![0; plane_size(info, plane)?.2]);
-    }
-    let mut alpha = if expects_alpha {
-        Some(vec![0; alpha_size(info)?])
+    let read_started = Instant::now();
+    let colour = decode_picture(&meta, &mut file, meta.primary, &meta.tiles, info)?;
+    let planes = arrange(colour, info)?;
+    let alpha = if expects_alpha {
+        let item = meta.aux.filter(|_| meta.has_alpha()).ok_or_else(|| {
+            image_error("read the alpha item of", label, "the container holds none")
+        })?;
+        let picture = decode_picture(&meta, &mut file, item, &meta.alpha_tiles, info)?;
+        Some(alpha_plane(picture, info)?)
     } else {
         None
     };
-    let buffer = buffer_started.elapsed();
-
-    let read_started = Instant::now();
-    if let Some(tiled) = tiled.as_ref() {
-        join_tiles(&meta, &mut file, file_len, tiled, info, &mut planes)?;
-        return Ok(DecodedImage {
-            width: info.width,
-            height: info.height,
-            format: info.format,
-            transform: info.transform,
-            pixels: Pixels::Planar {
-                planes,
-                alpha: None,
-            },
-            timings: DecodeTimings {
-                open,
-                metadata,
-                buffer,
-                read: read_started.elapsed(),
-            },
-        });
-    }
-    let picture = decode_item(&coded, info)?;
-    check_picture(&picture, info, info.format.plane_count())?;
-    for (index, target) in planes.iter_mut().enumerate() {
-        let component = [
-            PlanarImageComponent::Y,
-            PlanarImageComponent::U,
-            PlanarImageComponent::V,
-        ][index.min(2)];
-        copy_plane(&picture, component, info, index, target)?;
-    }
-    if let (Some(coded), Some(target)) = (alpha_coded, alpha.as_mut()) {
-        let plane = decode_item(&coded, info)?;
-        let depth = plane
-            .bits_per_component()
-            .map(|bits| bits.0)
-            .unwrap_or_default();
-        if plane.pixel_layout() != PixelLayout::I400
-            || depth != nominal_depth(info.format.alpha_format())
-        {
-            return Err(image_error(
-                "decode the alpha item of",
-                info.label_path(),
-                "it is not the depth of the image it belongs to",
-            ));
-        }
-        copy_alpha(&plane, info, target)?;
-    }
-    let read = read_started.elapsed();
 
     Ok(DecodedImage {
         width: info.width,
@@ -412,10 +217,257 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         timings: DecodeTimings {
             open,
             metadata,
-            buffer,
-            read,
+            read: read_started.elapsed(),
+            ..DecodeTimings::default()
         },
     })
+}
+
+/// Tightly packed planes as they are coded: one for a monochrome picture and
+/// three otherwise.
+pub(crate) struct Coded {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) layout: PixelLayout,
+    pub(crate) depth: usize,
+    pub(crate) planes: Vec<Vec<u8>>,
+}
+
+/// Size of plane `index` of a `width` x `height` picture in `layout`.
+pub(crate) fn coded_plane(
+    layout: PixelLayout,
+    index: usize,
+    width: usize,
+    height: usize,
+) -> (usize, usize) {
+    match layout {
+        PixelLayout::I420 if index > 0 => (width.div_ceil(2), height.div_ceil(2)),
+        PixelLayout::I422 if index > 0 => (width.div_ceil(2), height),
+        _ => (width, height),
+    }
+}
+
+impl Coded {
+    fn new(width: usize, height: usize, layout: PixelLayout, depth: usize) -> Result<Self> {
+        let count = if layout == PixelLayout::I400 { 1 } else { 3 };
+        let bytes = if depth > 8 { 2 } else { 1 };
+        let planes = (0..count)
+            .map(|index| {
+                let (across, down) = coded_plane(layout, index, width, height);
+                let size = across
+                    .checked_mul(down)
+                    .and_then(|samples| samples.checked_mul(bytes))
+                    .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+                let mut plane = Vec::new();
+                plane
+                    .try_reserve_exact(size)
+                    .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
+                plane.resize(size, 0);
+                Ok(plane)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            width,
+            height,
+            layout,
+            depth,
+            planes,
+        })
+    }
+
+    /// Copies `picture` in with its top left corner at `left`, `top`, clipping
+    /// what passes the right or bottom edge.
+    fn blit(&mut self, picture: &dav1d::Picture, left: usize, top: usize) -> Result<()> {
+        if picture.pixel_layout() != self.layout
+            || picture.bits_per_component().map(|bits| bits.0) != Some(self.depth)
+        {
+            return Err(ImgSeqError::new(
+                "a coded picture is not the layout or depth of its image",
+            ));
+        }
+        let bytes = if self.depth > 8 { 2 } else { 1 };
+        let (width, height) = (picture.width() as usize, picture.height() as usize);
+        for (index, target) in self.planes.iter_mut().enumerate() {
+            let component = [
+                PlanarImageComponent::Y,
+                PlanarImageComponent::U,
+                PlanarImageComponent::V,
+            ][index];
+            let (plane_width, plane_height) =
+                coded_plane(self.layout, index, self.width, self.height);
+            let (source_width, source_height) = coded_plane(self.layout, index, width, height);
+            // The corner in this plane's own samples.
+            let (x, y) = coded_plane(self.layout, index, left, top);
+            let rows = source_height.min(plane_height.saturating_sub(y));
+            let row = source_width.min(plane_width.saturating_sub(x)) * bytes;
+            let stride = picture.stride(component) as usize;
+            let data = picture.plane(component);
+            for line in 0..rows {
+                let source = data
+                    .as_ref()
+                    .get(line * stride..line * stride + row)
+                    .ok_or_else(|| ImgSeqError::new("a coded plane is shorter than its rows"))?;
+                let to = ((y + line) * plane_width + x) * bytes;
+                target[to..to + row].copy_from_slice(source);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A decoded picture as tightly packed planes.
+pub(crate) fn coded_from(picture: &dav1d::Picture) -> Result<Coded> {
+    let depth = picture
+        .bits_per_component()
+        .map(|bits| bits.0)
+        .ok_or_else(|| ImgSeqError::new("the coded picture states no depth"))?;
+    let mut coded = Coded::new(
+        picture.width() as usize,
+        picture.height() as usize,
+        picture.pixel_layout(),
+        depth,
+    )?;
+    coded.blit(picture, 0, 0)?;
+    Ok(coded)
+}
+
+/// Decodes one image item, joining the tiles when it is a grid.
+///
+/// The tiles are placed in the order `dimg` lists them: left to right, then
+/// down. A tile whose right or bottom edge passes the joined picture is clipped
+/// to it.
+fn decode_picture(
+    meta: &Meta,
+    file: &mut InputReader,
+    item: u32,
+    tiles: &[u32],
+    info: &ImageInfo,
+) -> Result<Coded> {
+    let label = info.label_path();
+    let mut read = |ranges: Vec<Range<usize>>| {
+        read_ranges(file, meta.file_len as u64, &ranges)
+            .map_err(|error| image_error("read", label, error))
+    };
+    let size = (info.width as usize, info.height as usize);
+    if tiles.is_empty() {
+        let coded = read(meta.item_ranges(item, usize::MAX)?)?;
+        let picture = decode_item(&coded, info)?;
+        if (picture.width() as usize, picture.height() as usize) != size {
+            return Err(image_error(
+                "decode",
+                label,
+                "the coded picture is not the size its container states",
+            ));
+        }
+        return coded_from(&picture);
+    }
+    let descriptor = read(meta.item_ranges(item, 8)?)?;
+    let tiled = meta
+        .tiled(tiles, &descriptor)
+        .ok_or_else(|| image_error("decode", label, "the grid is malformed"))?;
+    if (tiled.grid.width as usize, tiled.grid.height as usize) != size {
+        return Err(image_error(
+            "decode",
+            label,
+            "the grid is not the size of its image",
+        ));
+    }
+    let (tile_width, tile_height) = (tiled.header.width as usize, tiled.header.height as usize);
+    let mut canvas = None;
+    for (index, tile) in tiles.iter().enumerate() {
+        let coded = read(meta.item_ranges(*tile, usize::MAX)?)?;
+        let picture = decode_item(&coded, info)?;
+        if (picture.width(), picture.height()) != (tiled.header.width, tiled.header.height) {
+            return Err(image_error(
+                "decode",
+                label,
+                format!("tile {index} is not the size the grid describes"),
+            ));
+        }
+        if canvas.is_none() {
+            canvas = Some(Coded::new(
+                size.0,
+                size.1,
+                picture.pixel_layout(),
+                tiled.header.depth.into(),
+            )?);
+        }
+        let columns = tiled.grid.columns;
+        if let Some(canvas) = canvas.as_mut() {
+            canvas.blit(
+                &picture,
+                (index % columns) * tile_width,
+                (index / columns) * tile_height,
+            )?;
+        }
+    }
+    canvas.ok_or_else(|| image_error("decode", label, "the grid has no tiles"))
+}
+
+/// Lays coded planes out as the planes of the probed format.
+pub(crate) fn arrange(coded: Coded, info: &ImageInfo) -> Result<Vec<Vec<u8>>> {
+    let mismatch = || {
+        ImgSeqError::new(format!(
+            "image '{}' is not the {} its container describes (coded as {:?} {} bit)",
+            info.label_path().display(),
+            info.format.name(),
+            coded.layout,
+            coded.depth,
+        ))
+    };
+    let family = info.format.color_family();
+    let gray = family == ColorFamily::Gray;
+    if coded.depth != info.format.bits_per_sample() as usize
+        || gray != (coded.layout == PixelLayout::I400)
+        || (family == ColorFamily::Rgb && coded.layout != PixelLayout::I444)
+    {
+        return Err(mismatch());
+    }
+    let mut planes = coded.planes;
+    if family == ColorFamily::Rgb {
+        // The identity matrix stores green, blue, red.
+        planes.rotate_right(1);
+    } else if !gray {
+        let layout = match info.format.sub_sampling() {
+            (1, 1) => PixelLayout::I420,
+            (1, 0) => PixelLayout::I422,
+            _ => PixelLayout::I444,
+        };
+        if layout != coded.layout {
+            // Only the upsample of a size the subsampling does not divide.
+            if layout != PixelLayout::I444 {
+                return Err(mismatch());
+            }
+            let size = (coded.width, coded.height);
+            for (index, plane) in planes.iter_mut().enumerate().skip(1) {
+                *plane = upsample_plane(
+                    plane,
+                    coded_plane(coded.layout, index, size.0, size.1),
+                    size,
+                    info.format.bytes_per_sample(),
+                );
+            }
+        }
+    }
+    Ok(planes)
+}
+
+/// The alpha plane of a decoded alpha image.
+pub(crate) fn alpha_plane(coded: Coded, info: &ImageInfo) -> Result<Vec<u8>> {
+    if coded.layout != PixelLayout::I400
+        || coded.depth != info.format.alpha_format().bits_per_sample() as usize
+    {
+        return Err(image_error(
+            "decode the alpha item of",
+            info.label_path(),
+            "it is not the depth of the image it belongs to",
+        ));
+    }
+    coded
+        .planes
+        .into_iter()
+        .next()
+        .ok_or_else(|| ImgSeqError::new("the alpha picture holds no plane"))
 }
 
 /// Decodes one coded av1 item into its picture.
@@ -432,11 +484,15 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 /// default, so the tile threads that decode one page in parallel are unchanged.
 fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<dav1d::Picture> {
     let label = info.label_path();
+    let mut decoder = new_decoder(label)?;
+    take_picture(&mut decoder, coded, label)
+}
+
+/// A decoder that hands each picture over as soon as its data is in.
+pub(crate) fn new_decoder(label: &Path) -> Result<dav1d::Decoder> {
     let mut settings = dav1d::Settings::new();
     settings.set_max_frame_delay(1);
-    let mut decoder =
-        dav1d::Decoder::with_settings(&settings).map_err(|error| decode_error(label, error))?;
-    take_picture(&mut decoder, coded, label)
+    dav1d::Decoder::with_settings(&settings).map_err(|error| decode_error(label, error))
 }
 
 /// Whether the decoder has taken all of the input it was given.
@@ -445,7 +501,7 @@ fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<dav1d::Picture> {
 /// take yet, and `Ok` when it took all of it; the wrapper keeps the rest and
 /// hands it back through [`ItemDecoder::submit_pending`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Submission {
+pub(crate) enum Submission {
     /// The decoder has all of the item.
     Complete,
     /// The decoder kept some of it and has to be drained before taking more.
@@ -454,7 +510,7 @@ enum Submission {
 
 /// The decoder calls the loop over one item makes, so the loop that decides an
 /// item holds no picture can be tested without a coded item to decode.
-trait ItemDecoder {
+pub(crate) trait ItemDecoder {
     /// What one decoded picture is.
     type Picture;
 
@@ -512,7 +568,11 @@ impl Submission {
 /// apart, and with the synchronous decode [`decode_item`] asks for, an `Again`
 /// once the decoder has all of the item is the file saying it holds no picture
 /// rather than a state to wait out.
-fn take_picture<D: ItemDecoder>(decoder: &mut D, coded: &[u8], path: &Path) -> Result<D::Picture> {
+pub(crate) fn take_picture<D: ItemDecoder>(
+    decoder: &mut D,
+    coded: &[u8],
+    path: &Path,
+) -> Result<D::Picture> {
     let mut submission = decoder
         .submit(coded)
         .map_err(|error| decode_error(path, error))?;
@@ -542,285 +602,10 @@ fn take_picture<D: ItemDecoder>(decoder: &mut D, coded: &[u8], path: &Path) -> R
     }
 }
 
-/// Checks the coded picture against what the probe recorded.
-fn check_picture(picture: &dav1d::Picture, info: &ImageInfo, planes: usize) -> Result<()> {
-    let depth = picture.bits_per_component().map(|bits| bits.0);
-    let layout = picture.pixel_layout();
-    let wanted = match planes {
-        1 => PixelLayout::I400,
-        _ => expected_layout(info.format),
-    };
-    let ok = (picture.width(), picture.height()) == (info.width, info.height)
-        && layout == wanted
-        && depth == Some(nominal_depth(info.format));
-    if !ok {
-        return Err(ImgSeqError::new(format!(
-            "image '{}' is not the {} its container describes (coded as {layout:?} {depth:?} bit {}x{})",
-            info.label_path().display(),
-            info.format.name(),
-            picture.width(),
-            picture.height(),
-        )));
-    }
-    Ok(())
-}
-
-/// Decodes each tile of a grid into the plane the frame holds.
-///
-/// The tiles are read in the order `dimg` lists them, which is the order they are
-/// placed in: left to right, then down. A tile whose right or bottom edge passes
-/// the joined picture is clipped to it, which is how a grid whose size is not a
-/// whole number of tiles is written.
-fn join_tiles(
-    meta: &Meta,
-    file: &mut InputReader,
-    file_len: usize,
-    tiled: &Tiled,
-    info: &ImageInfo,
-    planes: &mut [Vec<u8>],
-) -> Result<()> {
-    let label = info.label_path();
-    let columns = tiled.grid.columns.max(1);
-    let tile_width = usize::try_from(tiled.header.width)
-        .map_err(|_| ImgSeqError::new("a tile is wider than an address"))?;
-    let tile_height = usize::try_from(tiled.header.height)
-        .map_err(|_| ImgSeqError::new("a tile is taller than an address"))?;
-    let frame_width = usize::try_from(info.width)
-        .map_err(|_| ImgSeqError::new("image width does not fit in memory"))?;
-    let frame_height = usize::try_from(info.height)
-        .map_err(|_| ImgSeqError::new("image height does not fit in memory"))?;
-    let sample = info.format.bytes_per_sample();
-    for (index, item) in meta.tiles.iter().enumerate() {
-        let coded = read_ranges(file, file_len as u64, &meta.tile_ranges(*item, usize::MAX)?)
-            .map_err(|error| image_error("read", label, error))?;
-        let picture = decode_item(&coded, info)?;
-        check_tile(&picture, tiled, info, index)?;
-        let (column, row) = (index % columns, index / columns);
-        for (plane, target) in planes.iter_mut().enumerate() {
-            let component = [
-                PlanarImageComponent::Y,
-                PlanarImageComponent::U,
-                PlanarImageComponent::V,
-            ][plane.min(2)];
-            let (across, down) = match info.format.sub_sampling() {
-                _ if plane == 0 => (1usize, 1usize),
-                (across, down) => (1usize << across, 1usize << down),
-            };
-            let (plane_width, plane_height) =
-                info.format
-                    .plane_dimensions(plane, frame_width, frame_height);
-            let (tile_across, tile_down) =
-                info.format.plane_dimensions(plane, tile_width, tile_height);
-            let left = (column * tile_width) / across;
-            let top = (row * tile_height) / down;
-            let rows = tile_down.min(plane_height.saturating_sub(top));
-            let row_bytes = tile_across.min(plane_width.saturating_sub(left)) * sample;
-            let stride = usize::try_from(picture.stride(component))
-                .map_err(|_| ImgSeqError::new("the decoded stride does not fit in memory"))?;
-            let data = picture.plane(component);
-            for y in 0..rows {
-                let from = y * stride;
-                let to = ((top + y) * plane_width + left) * sample;
-                let source = data.as_ref().get(from..from + row_bytes).ok_or_else(|| {
-                    image_error(
-                        "decode",
-                        info.label_path(),
-                        "a tile is shorter than its own rows",
-                    )
-                })?;
-                target
-                    .get_mut(to..to + row_bytes)
-                    .ok_or_else(|| {
-                        image_error(
-                            "decode",
-                            info.label_path(),
-                            "a plane is smaller than its own tiles",
-                        )
-                    })?
-                    .copy_from_slice(source);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Checks one decoded tile against what the grid's coding record states.
-fn check_tile(
-    picture: &dav1d::Picture,
-    tiled: &Tiled,
-    info: &ImageInfo,
-    index: usize,
-) -> Result<()> {
-    let depth = picture.bits_per_component().map(|bits| bits.0);
-    let ok = (picture.width(), picture.height()) == (tiled.header.width, tiled.header.height)
-        && picture.pixel_layout() == expected_layout(info.format)
-        && depth == Some(nominal_depth(info.format));
-    if !ok {
-        return Err(ImgSeqError::new(format!(
-            "tile {index} of image '{}' is not the {} the grid describes (coded as {:?} {depth:?} bit {}x{})",
-            info.label_path().display(),
-            info.format.name(),
-            picture.pixel_layout(),
-            picture.width(),
-            picture.height(),
-        )));
-    }
-    Ok(())
-}
-
-/// Row bytes of one plane of the frame, and how many bytes the plane holds.
-fn plane_size(info: &ImageInfo, plane: usize) -> Result<(usize, usize, usize)> {
-    let width = usize::try_from(info.width)
-        .map_err(|_| ImgSeqError::new("image width does not fit in memory"))?;
-    let height = usize::try_from(info.height)
-        .map_err(|_| ImgSeqError::new("image height does not fit in memory"))?;
-    let (plane_width, plane_height) = info.format.plane_dimensions(plane, width, height);
-    let row = plane_width
-        .checked_mul(info.format.bytes_per_sample())
-        .ok_or_else(|| ImgSeqError::new("image row is too large"))?;
-    let size = row
-        .checked_mul(plane_height)
-        .ok_or_else(|| ImgSeqError::new("image is too large"))?;
-    Ok((row, plane_height, size))
-}
-
-/// Row bytes, height and size of the alpha plane, which is never subsampled.
-fn alpha_plane_size(info: &ImageInfo) -> Result<(usize, usize, usize)> {
-    let width = usize::try_from(info.width)
-        .map_err(|_| ImgSeqError::new("image width does not fit in memory"))?;
-    let height = usize::try_from(info.height)
-        .map_err(|_| ImgSeqError::new("image height does not fit in memory"))?;
-    let row = width
-        .checked_mul(info.format.alpha_format().bytes_per_sample())
-        .ok_or_else(|| ImgSeqError::new("image row is too large"))?;
-    let size = row
-        .checked_mul(height)
-        .ok_or_else(|| ImgSeqError::new("image is too large"))?;
-    Ok((row, height, size))
-}
-
-/// Size of the alpha plane, which is never subsampled.
-fn alpha_size(info: &ImageInfo) -> Result<usize> {
-    alpha_plane_size(info).map(|(_, _, size)| size)
-}
-
-/// Copies one plane of a decoded picture into the tightly packed buffer of the
-/// frame, dropping the stride padding the decoder leaves between rows.
-fn copy_plane(
-    picture: &dav1d::Picture,
-    component: PlanarImageComponent,
-    info: &ImageInfo,
-    plane: usize,
-    target: &mut [u8],
-) -> Result<()> {
-    let (row, height, _) = plane_size(info, plane)?;
-    let stride = usize::try_from(picture.stride(component))
-        .map_err(|_| ImgSeqError::new("the decoded stride does not fit in memory"))?;
-    let data = picture.plane(component);
-    copy_rows(
-        target,
-        row,
-        stride,
-        height,
-        data.as_ref(),
-        if plane == 0 { "luma" } else { "chroma" },
-        info,
-    )
-}
-
-/// Copies the alpha item into the buffer the alpha clip is written from.
-fn copy_alpha(picture: &dav1d::Picture, info: &ImageInfo, target: &mut [u8]) -> Result<()> {
-    let (row, height, _) = alpha_plane_size(info)?;
-    let stride = usize::try_from(picture.stride(PlanarImageComponent::Y))
-        .map_err(|_| ImgSeqError::new("the decoded stride does not fit in memory"))?;
-    let data = picture.plane(PlanarImageComponent::Y);
-    copy_rows(target, row, stride, height, data.as_ref(), "alpha", info)
-}
-
-/// Copies the rows of one decoded plane into a tightly packed buffer. The
-/// decoder lays a plane out with a stride of its own, which is what the frame
-/// format does not have room for.
-fn copy_rows(
-    target: &mut [u8],
-    row: usize,
-    stride: usize,
-    height: usize,
-    data: &[u8],
-    name: &str,
-    info: &ImageInfo,
-) -> Result<()> {
-    if target.len() != row * height {
-        return Err(ImgSeqError::new(
-            "the plane buffer is not the size of its plane",
-        ));
-    }
-    if stride < row {
-        return Err(ImgSeqError::new(format!(
-            "the decoded {name} plane of '{}' has a stride of {stride} bytes, less than the {row} the frame needs",
-            info.label_path().display(),
-        )));
-    }
-    for (index, destination) in target.chunks_exact_mut(row).enumerate() {
-        let start = index * stride;
-        let source = data.get(start..start + row).ok_or_else(|| {
-            ImgSeqError::new(format!(
-                "the decoded {name} plane of '{}' is shorter than its own rows",
-                info.label_path().display(),
-            ))
-        })?;
-        destination.copy_from_slice(source);
-    }
-    Ok(())
-}
-
-/// The layout dav1d reports for a format this module hands out.
-const fn expected_layout(format: PixelFormat) -> PixelLayout {
-    match format {
-        PixelFormat::Yuv422P8
-        | PixelFormat::Yuv422P10
-        | PixelFormat::Yuv422P12
-        | PixelFormat::Yuv422P14
-        | PixelFormat::Yuv422P16 => PixelLayout::I422,
-        PixelFormat::Yuv444P8
-        | PixelFormat::Yuv444P10
-        | PixelFormat::Yuv444P12
-        | PixelFormat::Yuv444P14
-        | PixelFormat::Yuv444P16 => PixelLayout::I444,
-        _ => PixelLayout::I420,
-    }
-}
-
-/// The number of bits a format names.
-const fn nominal_depth(format: PixelFormat) -> usize {
-    match format {
-        PixelFormat::Gray10
-        | PixelFormat::Yuv420P10
-        | PixelFormat::Yuv422P10
-        | PixelFormat::Yuv444P10 => 10,
-        PixelFormat::Gray12
-        | PixelFormat::Yuv444P12
-        | PixelFormat::Yuv420P12
-        | PixelFormat::Yuv422P12 => 12,
-        PixelFormat::Gray14
-        | PixelFormat::Yuv420P14
-        | PixelFormat::Yuv422P14
-        | PixelFormat::Yuv444P14 => 14,
-        PixelFormat::Gray16
-        | PixelFormat::Rgb16
-        | PixelFormat::Yuv420P16
-        | PixelFormat::Yuv422P16
-        | PixelFormat::Yuv444P16 => 16,
-        _ => 8,
-    }
-}
-
 /// The yuv format a subsampled layout of `depth` bits is handed out as.
 ///
-/// A depth with no format of its own - twelve bit 4:2:0, say - keeps the r,g,b
-/// this reader builds from the item's own planes, which is why this answers
-/// `None` rather than rounding the samples into a format that would misstate
-/// them.
-const fn yuv_format(chroma: u8, depth: u8) -> Option<PixelFormat> {
+/// `None` for a depth with no format of its own.
+pub(crate) const fn yuv_format(chroma: u8, depth: u8) -> Option<PixelFormat> {
     match (chroma, depth) {
         (2, 8) => Some(PixelFormat::Yuv420P8),
         (1, 8) => Some(PixelFormat::Yuv422P8),
@@ -835,14 +620,29 @@ const fn yuv_format(chroma: u8, depth: u8) -> Option<PixelFormat> {
     }
 }
 
-/// Whether `_Matrix` can name the coefficients a file states.
-///
-/// The identity is a statement about samples that are already r,g,b, and
-/// VapourSynth has no planar format for those, so a file that states it - like
-/// one that states nothing, or states "unspecified" - keeps the r,g,b the
-/// `image` decoder produces.
-const fn usable_matrix(matrix: u8) -> bool {
-    matrix != 0 && matrix != UNSPECIFIED
+/// The format the planes of an image are handed out as, or `None` when no
+/// format describes them.
+fn output_format(
+    header: &AvifHeader,
+    cicp: Option<Cicp>,
+    width: u32,
+    height: u32,
+) -> Option<PixelFormat> {
+    let identity = cicp.is_some_and(|cicp| cicp.matrix == 0);
+    if header.monochrome || identity {
+        // The identity matrix only means anything at full resolution.
+        if !header.monochrome && header.chroma != 0 {
+            return None;
+        }
+        let color_type = header.color_type(false);
+        return Some(PixelFormat::from_color_type(color_type)?.at_depth(header.depth.into()));
+    }
+    let format = yuv_format(header.chroma, header.depth)?;
+    if format.fits(width, height) {
+        Some(format)
+    } else {
+        yuv_format(0, header.depth)
+    }
 }
 
 /// The orientation the container's own `irot` and `imir` properties describe.
@@ -903,10 +703,7 @@ fn orientation_of(properties: &[Property<'_>]) -> Orientation {
 /// `None` means the boxes could not be walked, which is a file whose transform
 /// is unknown rather than absent. This is the ISO base media file format item
 /// metadata walker this module already reads an avif with, and a heif container
-/// holds the same boxes: [`crate::formats::heif`] uses it because `libheif`
-/// applies a container's `irot` and `imir` as it decodes but the `libheif-rs`
-/// wrapper exposes no getter for them, so the plugin cannot otherwise tell what
-/// it has been handed.
+/// holds the same boxes, which is how [`crate::formats::heif`] uses it.
 pub(crate) fn container_orientation(file: &mut InputReader) -> Option<Orientation> {
     // The `irot` and `imir` items are among the leading boxes, so this reads the
     // same prefix the probe above reads, out of the same open.
@@ -1003,15 +800,32 @@ impl AvifHeader {
         })
     }
 
-    /// Color type a colour image of this depth is probed as, which is what the
-    /// alpha item beside it decides the last channel of.
-    const fn colour_color_type(&self, has_alpha: bool) -> ColorType {
-        match (self.depth > 8, has_alpha) {
-            (false, false) => ColorType::Rgb8,
-            (false, true) => ColorType::Rgba8,
-            (true, false) => ColorType::Rgb16,
-            (true, true) => ColorType::Rgba16,
+    /// Color type the image is probed as; the alpha item beside it decides the
+    /// last channel.
+    const fn color_type(&self, has_alpha: bool) -> ColorType {
+        match (self.monochrome, self.depth > 8, has_alpha) {
+            (true, false, false) => ColorType::L8,
+            (true, false, true) => ColorType::La8,
+            (true, true, false) => ColorType::L16,
+            (true, true, true) => ColorType::La16,
+            (false, false, false) => ColorType::Rgb8,
+            (false, false, true) => ColorType::Rgba8,
+            (false, true, false) => ColorType::Rgb16,
+            (false, true, true) => ColorType::Rgba16,
         }
+    }
+
+    /// The `colr` boxes of a grid item, which has no coding record of its own.
+    fn colour(properties: &[Property<'_>]) -> (bool, Option<Arc<[u8]>>, Option<Cicp>) {
+        let mut icc = None;
+        let mut cicp = None;
+        for property in properties.iter().filter(|p| p.kind == b"colr") {
+            if matches!(property.payload.get(..4), Some(b"prof" | b"rICC")) {
+                icc = icc.or_else(|| property.payload.get(4..).map(Arc::from));
+            }
+            cicp = nclx_cicp(property.payload).or(cicp);
+        }
+        (icc.is_some(), icc, cicp)
     }
 }
 
@@ -1059,7 +873,7 @@ type References = Vec<([u8; 4], u32, Vec<u32>)>;
 /// The tiling a grid item's payload describes.
 ///
 /// Eight bytes: a version and a set of flags, both zero, the row and column
-/// counts minus one, and the joined picture's width and height minus one.
+/// counts minus one, and the joined picture's width and height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grid {
     columns: usize,
@@ -1076,8 +890,8 @@ impl Grid {
         }
         let columns = usize::from(*payload.get(3)?) + 1;
         let rows = usize::from(*payload.get(2)?) + 1;
-        let width = u32::from(u16::from_be_bytes(payload.get(4..6)?.try_into().ok()?)) + 1;
-        let height = u32::from(u16::from_be_bytes(payload.get(6..8)?.try_into().ok()?)) + 1;
+        let width = u32::from(u16::from_be_bytes(payload.get(4..6)?.try_into().ok()?));
+        let height = u32::from(u16::from_be_bytes(payload.get(6..8)?.try_into().ok()?));
         Some(Self {
             columns,
             rows,
@@ -1124,6 +938,8 @@ struct Meta {
     /// The tiles the primary item is a grid of, in the order `dimg` lists them.
     /// EMPTY for a file whose primary item is a coded picture itself.
     tiles: Vec<u32>,
+    /// The tiles of the alpha item, when it is a grid itself.
+    alpha_tiles: Vec<u32>,
     /// The properties of the auxiliary item, which have to name alpha.
     aux_properties: Vec<Listed>,
 }
@@ -1170,11 +986,15 @@ impl Meta {
         // its own payload describes the tiling rather than holding a picture.
         // The reference order is the tile order: top left first, then across and
         // down, which is what places them.
-        let tiles = references
-            .iter()
-            .find(|(kind, from, _)| *kind == *b"dimg" && *from == primary)
-            .map(|(_, _, to)| to.clone())
-            .unwrap_or_default();
+        let tiles_of = |item: u32| {
+            references
+                .iter()
+                .find(|(kind, from, _)| *kind == *b"dimg" && *from == item)
+                .map(|(_, _, to)| to.clone())
+                .unwrap_or_default()
+        };
+        let tiles = tiles_of(primary);
+        let alpha_tiles = aux.map(tiles_of).unwrap_or_default();
         let aux_properties = match aux {
             Some(item) => associations
                 .iter()
@@ -1198,6 +1018,7 @@ impl Meta {
             idat,
             aux,
             tiles,
+            alpha_tiles,
             aux_properties,
         })
     }
@@ -1235,26 +1056,24 @@ impl Meta {
     /// the samples, a monochrome one -- the monochrome avif path is `libheif`'s --
     /// and a grid whose alpha is a second item, which would have to be a grid of
     /// its own.
-    fn tiled(&self, descriptor: &[u8]) -> Option<Tiled> {
-        if self.tiles.is_empty() || self.has_alpha() {
+    fn tiled(&self, tiles: &[u32], descriptor: &[u8]) -> Option<Tiled> {
+        if tiles.is_empty() {
             return None;
         }
         let grid = Grid::read(descriptor)?;
-        if grid.count() != self.tiles.len() {
+        if grid.count() != tiles.len() {
             return None;
         }
         let mut header: Option<AvifHeader> = None;
-        for tile in &self.tiles {
+        for tile in tiles {
             let tile_header = AvifHeader::read(&self.properties_of(*tile)?)?;
-            if tile_header.monochrome {
-                return None;
-            }
             match &header {
                 None => header = Some(tile_header),
                 Some(first) => {
                     if (first.width, first.height) != (tile_header.width, tile_header.height)
                         || first.chroma != tile_header.chroma
                         || first.depth != tile_header.depth
+                        || first.monochrome != tile_header.monochrome
                     {
                         return None;
                     }
@@ -1308,10 +1127,10 @@ impl Meta {
     }
 
     /// The byte ranges of one tile's payload, up to `limit` of them.
-    fn tile_ranges(&self, tile: u32, limit: usize) -> Result<Vec<Range<usize>>> {
+    fn item_ranges(&self, tile: u32, limit: usize) -> Result<Vec<Range<usize>>> {
         let (method, ranges) = self
             .extents_of(tile)
-            .ok_or_else(|| ImgSeqError::new("the container does not locate a tile of its grid"))?;
+            .ok_or_else(|| ImgSeqError::new("the container does not locate an item"))?;
         self.data_ranges(method, ranges, limit)
     }
 
@@ -1664,15 +1483,6 @@ fn nclx_cicp(payload: &[u8]) -> Option<Cicp> {
 /// The colour description a set of item properties states, when one of them is a
 /// `colr` box holding `nclx` codes.
 ///
-/// A grid item carries the colour of the picture it tiles and no `av1C` of its
-/// own, so this is the read [`AvifHeader::read`] cannot do for one.
-fn cicp_of(properties: &[Property<'_>]) -> Option<Cicp> {
-    properties
-        .iter()
-        .filter(|property| property.kind == b"colr")
-        .find_map(|property| nclx_cicp(property.payload))
-}
-
 /// The colour description the sequence header of a coded av1 item states.
 ///
 /// Every avif that states its colour has to state it here, because this is where
@@ -1999,6 +1809,22 @@ fn decode_error(path: &Path, error: impl std::fmt::Display) -> ImgSeqError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grid_states_its_size_exactly_and_its_tile_counts_minus_one() {
+        let grid = Grid::read(&[0, 0, 1, 2, 1, 0, 0, 200]).expect("a 16 bit grid");
+        assert_eq!((grid.rows, grid.columns), (2, 3));
+        assert_eq!((grid.width, grid.height), (256, 200));
+    }
+
+    #[test]
+    fn grid_fixtures_are_the_size_of_their_source() {
+        for name in ["avif-grid.avif", "avif-grid-colour.avif"] {
+            let info = image_info_at(&crate::fixture(name), true).expect("the grid is described");
+            assert_eq!((info.width, info.height), (256, 256), "{name}");
+            decode(&info, Demand::ALL).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
     use std::collections::VecDeque;
     use std::io::Cursor;
 
@@ -2285,16 +2111,6 @@ mod tests {
         // that has one.
         assert_eq!(yuv_format(2, 16), None);
         assert_eq!(yuv_format(0, 16), None);
-    }
-
-    #[test]
-    fn a_matrix_the_properties_cannot_name_is_not_handed_out_as_yuv() {
-        assert!(usable_matrix(1));
-        assert!(usable_matrix(6));
-        // The identity is a statement about samples that are already r,g,b.
-        assert!(!usable_matrix(0));
-        // "Unspecified" would have to be labelled with a guess.
-        assert!(!usable_matrix(UNSPECIFIED));
     }
 
     #[test]
@@ -2723,8 +2539,8 @@ mod tests {
             "the grid item is located; joining one is `tiled`'s question"
         );
         // The tile this container implies has no properties of its own, so this
-        // reader will not join the grid and `libheif` is asked instead.
-        assert!(meta.tiled(&[0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        // reader will not join the grid.
+        assert!(meta.tiled(&meta.tiles, &[0, 0, 0, 0, 0, 0, 0, 0]).is_none());
 
         let boxes = container(&properties(), &[], None);
         let mut meta = walked(&boxes).expect("the container is walked");
@@ -3508,23 +3324,14 @@ mod tests {
             let path = crate::fixture(name);
             let shown_info = image_info_at(&path, true).expect("the container describes it");
             assert_eq!(shown_info.orientation, code, "{name}");
-            // Only a yuv container is this reader's, and it hands the stored
-            // picture over with the transform that reaches the shown one beside
-            // it. Everything else -- r,g,b and monochrome alike -- is libheif's,
-            // and libheif applies the container's own transform as it decodes:
-            // the size it reports is the shown one and nothing is left to apply.
-            let decoded_here = matches!(shown_info.format.color_family(), ColorFamily::Yuv);
-            if !decoded_here {
-                assert_eq!((shown_info.width, shown_info.height), shown, "{name}");
-                assert_eq!(shown_info.transform, Transform::IDENTITY, "{name}");
-            } else {
-                assert_eq!((shown_info.width, shown_info.height), stored, "{name}");
-                assert_eq!(
-                    shown_info.transform,
-                    Transform::from_orientation(code),
-                    "{name}"
-                );
-            }
+            // The stored picture is handed over with the transform that reaches
+            // the shown one beside it.
+            assert_eq!((shown_info.width, shown_info.height), stored, "{name}");
+            assert_eq!(
+                shown_info.transform,
+                Transform::from_orientation(code),
+                "{name}"
+            );
             assert_eq!(
                 (shown_info.output_width(), shown_info.output_height()),
                 shown,
@@ -3538,15 +3345,7 @@ mod tests {
                 stored,
                 "{name}"
             );
-            // Rotation off is what undoes a transform, so a file decoded with
-            // one applied is turned back by this and a file this reader walked
-            // is already stored and has nothing to undo.
-            let expected = if !decoded_here {
-                Transform::from_orientation(crate::pixel::inverse_orientation(code))
-            } else {
-                Transform::IDENTITY
-            };
-            assert_eq!(stored_info.transform, expected, "{name}");
+            assert_eq!(stored_info.transform, Transform::IDENTITY, "{name}");
         }
     }
 

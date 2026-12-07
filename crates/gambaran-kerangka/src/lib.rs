@@ -5,7 +5,7 @@ pub mod formats;
 pub use decoder::{decode, probe, probe_segment, probe_segments};
 pub use gambaran_dasar as core;
 
-pub(crate) use gambaran_dasar::{color, error, exif, layout, pixel};
+pub(crate) use gambaran_dasar::{color, convert, error, exif, layout, pixel, planar};
 
 #[cfg(test)]
 pub(crate) fn fixture(name: &str) -> std::path::PathBuf {

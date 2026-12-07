@@ -307,7 +307,7 @@ pub fn probe_segment_source_with(
             crate::animation::gif::segment_info(info.clone(), fps, input.reader()?)?
         }
         Some(Format::Avif | Format::Heif) => {
-            crate::animation::heif::segment_info(info.clone(), fps, input.reader()?)?
+            crate::animation::avif::segment_info(info.clone(), fps, input.reader()?)?
         }
         // A jpeg xl's scan still reads the whole source when it holds a timeline,
         // and the header the probe read already said whether it does.
@@ -748,7 +748,6 @@ mod tests {
             "animation.gif",
             "animation.webp",
             "animation.avif",
-            "animation.heic",
             "animation.jxl",
         ] {
             let path = fixture(name);
@@ -903,12 +902,16 @@ mod tests {
         );
 
         let heic = fixture("alpha-rgba8.heic");
-        let info =
-            crate::formats::heif::describe(&Source::from_path(&heic), true, &mut moved(&heic))
-                .expect("libheif describes it");
+        let info = crate::formats::heif::image_info(
+            &Source::from_path(&heic),
+            true,
+            None,
+            &mut moved(&heic),
+        )
+        .expect("hpvcd describes it");
         assert!(
             info.width > 0 && info.height > 0,
-            "the heic size comes from libheif"
+            "the heic size comes from its boxes"
         );
 
         let exr = fixture("exr-none.exr");
@@ -931,7 +934,7 @@ mod tests {
     ///
     /// The open count is `input_opens`, which counts opens through `Input`. The
     /// two that remain are the ones that cannot be shared and are *not* counted
-    /// here: `libheif` and the `exr` crate each open the path themselves, which
+    /// here: `hpvcd` and the `exr` crate each read the path themselves, which
     /// is why this slice was worth less for a heif and an openexr than it was for
     /// an avif.
     #[test]
@@ -1089,17 +1092,27 @@ mod tests {
         }
     }
 
-    /// An avif and a heif sequence both state their timing in the container's
+    /// An avif sequence states its timing in the container's
     /// sample tables, which is what the frames are placed by.
     #[test]
     fn a_sequence_is_placed_by_its_own_sample_tables() {
-        for name in ["animation.avif", "animation.heic"] {
+        let heic = probe_segment(
+            &fixture("animation.heic"),
+            Rate::from_fps(24, 1),
+            true,
+            false,
+        );
+        assert!(
+            heic.is_err(),
+            "an animated heic is refused, not shown as a still"
+        );
+        {
+            let name = "animation.avif";
             let segment = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)
                 .expect("the fixture probes");
             assert!(segment.animated, "{name}");
             assert_eq!(segment.output_size(), (16, 12), "{name}");
-            // The avif states 80/170/110/240 ms and the heic four 150 ms
-            // samples; both are 600 ms, which ends 14.4 ticks in at 24 fps.
+            // 80/170/110/240 ms is 600 ms, which ends 14.4 ticks in at 24 fps.
             assert_eq!(segment.frame_count(), 15, "{name}");
             assert_eq!(
                 segment.info.format,

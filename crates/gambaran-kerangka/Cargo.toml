@@ -12,7 +12,7 @@ description = "Image and animated sequence decoders for gambaran-dasar"
 gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.1" }
 tiff.workspace = true
 exr.workspace = true
-libheif-rs.workspace = true
+hpvcd.workspace = true
 jxl.workspace = true
 dav1d.workspace = true
 tealdust.workspace = true

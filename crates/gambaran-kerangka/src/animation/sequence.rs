@@ -20,6 +20,7 @@
 
 use std::{
     io::{Read, Seek, SeekFrom},
+    ops::Range,
     path::Path,
 };
 
@@ -140,6 +141,11 @@ pub struct Sequence {
     pub crop: Option<Crop>,
     /// Size of the coded pictures before the aperture is applied.
     pub coded: Option<(u32, u32)>,
+    /// Where each coded sample of the picture track sits in the file, in decode
+    /// order. Empty when the tables cannot be read.
+    pub samples: Vec<Range<u64>>,
+    /// The same for the track holding alpha, when there is one.
+    pub alpha: Option<Vec<Range<u64>>>,
 }
 
 /// Reads what the first visual track of `path` states about its timeline.
@@ -194,10 +200,21 @@ pub fn read(file: &mut InputReader, path: &Path) -> Result<Option<Sequence>> {
         let shown = edit_list(&data, trak, path)?;
         let crop = crop_of(&data, Some(trak));
         let coded = coded_size(&data);
+        let alpha = boxes(&data, moov.start, moov.end)
+            .into_iter()
+            .filter(|candidate| candidate.is(b"trak"))
+            .find(|trak| {
+                child(&data, *trak, b"tref")
+                    .and_then(|tref| child(&data, tref, b"auxl"))
+                    .is_some()
+            })
+            .map(|trak| sample_ranges(&data, trak, length).unwrap_or_default());
         return Ok(Some(Sequence {
             timing: TrackTiming { shown, ..timing },
             crop,
             coded,
+            samples: sample_ranges(&data, trak, length).unwrap_or_default(),
+            alpha,
         }));
     }
 
@@ -283,6 +300,72 @@ fn is_picture_track(data: &[u8], trak: Box_) -> bool {
         return false;
     }
     &payload[8..12] == b"pict"
+}
+
+/// Where the samples of one track sit, from its size, chunk and offset tables.
+///
+/// `None` for tables that are missing, disagree, or point outside the file.
+fn sample_ranges(data: &[u8], trak: Box_, length: u64) -> Option<Vec<Range<u64>>> {
+    let mdia = child(data, trak, b"mdia")?;
+    let minf = child(data, mdia, b"minf")?;
+    let stbl = child(data, minf, b"stbl")?;
+    let table = |kind: &[u8; 4]| child(data, stbl, kind).map(|b| &data[b.start..b.end]);
+    let word = |payload: &[u8], at: usize| {
+        let bytes = payload.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    };
+
+    let stsz = table(b"stsz")?;
+    let uniform = word(stsz, 4)?;
+    let count = word(stsz, 8)? as usize;
+    if count > MAX_SAMPLES {
+        return None;
+    }
+    let (offsets, wide) = match table(b"stco") {
+        Some(stco) => (stco, false),
+        None => (table(b"co64")?, true),
+    };
+    let chunks = word(offsets, 4)? as usize;
+    let stsc = table(b"stsc")?;
+    let runs = (0..word(stsc, 4)? as usize)
+        .map(|run| {
+            let at = 8 + run * 12;
+            Some((word(stsc, at)?, word(stsc, at + 4)?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let mut samples = Vec::with_capacity(count);
+    let mut run = 0;
+    for chunk in 0..chunks {
+        while runs
+            .get(run + 1)
+            .is_some_and(|(first, _)| *first as usize <= chunk + 1)
+        {
+            run += 1;
+        }
+        let mut at = if wide {
+            let bytes = offsets.get(8 + chunk * 8..16 + chunk * 8)?;
+            u64::from_be_bytes(bytes.try_into().ok()?)
+        } else {
+            u64::from(word(offsets, 8 + chunk * 4)?)
+        };
+        for _ in 0..runs.get(run)?.1 {
+            if samples.len() == count {
+                break;
+            }
+            let size = match uniform {
+                0 => word(stsz, 12 + samples.len() * 4)?,
+                size => size,
+            };
+            let end = at.checked_add(u64::from(size))?;
+            if end > length {
+                return None;
+            }
+            samples.push(at..end);
+            at = end;
+        }
+    }
+    (samples.len() == count).then_some(samples)
 }
 
 /// The timing table of one track.
