@@ -526,6 +526,66 @@ impl Image {
 
 #[pymethods]
 impl Image {
+    /// This image with other samples: one array for each of `planes`, with its
+    /// shape and type. Everything else is kept.
+    fn with_planes(&self, py: Python<'_>, planes: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
+        let (layout, old, palette) = self.pixels(py)?;
+        if planes.len() != old.len() {
+            return Err(invalid(format!(
+                "this image has {} planes, not {}",
+                old.len(),
+                planes.len()
+            )));
+        }
+        let made = old
+            .iter()
+            .zip(&planes)
+            .map(|(old, new)| {
+                let (samples, shape) = Samples::of(new)?;
+                let mut wanted = vec![old.height as usize, old.width as usize];
+                if old.channels > 1 {
+                    wanted.push(old.channels);
+                }
+                if shape != wanted {
+                    return Err(invalid(format!(
+                        "a plane of shape {wanted:?} cannot take one of {shape:?}"
+                    )));
+                }
+                let data = match (samples, layout.depth) {
+                    (Samples::U8(values), 8) => {
+                        let entries = palette.map_or(256, |table| table.height as usize);
+                        if values.iter().any(|&v| usize::from(v) >= entries) {
+                            return Err(invalid("an index is past the end of the palette"));
+                        }
+                        values
+                    }
+                    (Samples::U16(values), depth @ (10 | 12 | 16)) => {
+                        if values.iter().any(|&v| u32::from(v) >= 1 << depth) {
+                            return Err(invalid(format!("a sample does not fit in {depth} bits")));
+                        }
+                        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+                    }
+                    (Samples::F32(values), 32) => {
+                        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+                    }
+                    (_, depth) => {
+                        return Err(PyTypeError::new_err(format!(
+                            "the type of the array does not fit a bit depth of {depth}"
+                        )));
+                    }
+                };
+                Ok(raster_of(
+                    old.width,
+                    old.height,
+                    old.channels,
+                    layout.depth,
+                    data,
+                ))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        self.derived_with(py, layout, made, palette.cloned(), self.icc.clone())
+    }
+
     /// The pixels inside `box` `(left, top, right, bottom)`.
     #[pyo3(signature = (r#box))]
     fn crop(&self, py: Python<'_>, r#box: (i64, i64, i64, i64)) -> PyResult<Self> {

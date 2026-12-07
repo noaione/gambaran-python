@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -10,6 +11,8 @@ import pytest
 from PIL import Image, ImageFilter
 
 import gambaran
+
+FIXTURES = Path(__file__).parents[3] / "tests" / "fixtures"
 
 
 def noise(*shape: int, dtype: type = np.uint8, top: int = 256) -> np.ndarray:
@@ -421,3 +424,57 @@ def test_convert_with_weights():
     assert np.abs(pixels(out) - expected).max() <= 0.51
     with pytest.raises(ValueError, match="weights"):
         gambaran.from_array(array).convert("RGB", weights=(1, 0, 0))
+
+
+def described(image: gambaran.Image) -> tuple[Any, ...]:
+    return (
+        image.mode,
+        image.size,
+        image.bit_depth,
+        image.subsampling,
+        image.cicp,
+        image.icc_profile,
+        image.exif,
+        image.dpi,
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["tiff-ycbcr-420.tiff", "tiff-alpha-unassociated.tiff", "tiff-half.tiff"],
+)
+def test_with_planes_changes_only_the_samples(name: str):
+    source = gambaran.open(FIXTURES / name)
+    planes = [np.asarray(plane)[::-1] for plane in source.planes]
+    made = source.with_planes(planes)
+    assert described(made) == described(source)
+    for got, want in zip(made.planes, planes, strict=True):
+        np.testing.assert_array_equal(pixels(got), want)
+
+
+def test_with_planes_keeps_metadata_and_palette():
+    buffer = BytesIO()
+    exif = Image.Exif()
+    exif[0x010F] = "maker"
+    Image.new("RGB", (8, 6)).save(buffer, "JPEG", exif=exif, dpi=(300, 300), icc_profile=b"x" * 200)
+    source = gambaran.open(buffer.getvalue())
+    made = source.with_planes(source.planes)
+    assert source.exif and source.dpi and source.icc_profile
+    assert described(made) == described(source)
+
+    indexed = gambaran.from_array(noise(4, 5, top=2), "P", palette=noise(2, 3))
+    made = indexed.with_planes([1 - pixels(indexed)])
+    assert made.palette is not None and indexed.palette is not None
+    np.testing.assert_array_equal(pixels(made.palette), pixels(indexed.palette))
+    with pytest.raises(ValueError, match="palette"):
+        indexed.with_planes([np.full((4, 5), 2, np.uint8)])
+
+
+def test_with_planes_refuses_what_does_not_fit():
+    image = gambaran.new("RGB", (5, 4), bit_depth=10)
+    good = np.zeros((4, 5, 3), np.uint16)
+    for planes in ([], [good, good], [good[:3]], [good + 1024]):
+        with pytest.raises(ValueError):
+            image.with_planes(planes)
+    with pytest.raises(TypeError):
+        image.with_planes([good.astype(np.uint8)])

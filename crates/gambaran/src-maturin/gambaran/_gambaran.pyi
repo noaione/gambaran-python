@@ -788,6 +788,39 @@ class Image(Buffer):
             or ``None``.
         """
 
+    def with_planes(self, planes: Sequence[Buffer]) -> Image:
+        """Return a copy of this image holding other samples.
+
+        Mode, bit depth, size, subsampling, CICP, ICC profile, palette, EXIF and
+        DPI are kept.
+
+        Parameters
+        ----------
+        planes: Sequence[Buffer]
+            One array for each of :attr:`planes`, with the same shape and type.
+            The samples are copied.
+
+        Returns
+        -------
+        :class:`Image`
+            New image with those samples.
+
+        Raises
+        ------
+        ValueError
+            Wrong number of planes or shape, a sample too large for the bit
+            depth, or an index past the end of the palette.
+        TypeError
+            An array whose type does not fit the bit depth.
+        DecodeError
+            Decoding this image failed.
+
+        Notes
+        -----
+        Only the type and range of the samples are checked. For limited range
+        YUV, keeping them in range is the caller's job.
+        """
+
     @property
     def exif(self) -> bytes | None:
         """Raw EXIF bytes from the source file, if any (``None`` for :func:`new`/:func:`from_array`).

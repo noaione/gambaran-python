@@ -131,6 +131,7 @@ levels = page.convert("L").lut([min(255, v * 5 // 4) for v in range(256)])
 | call | what it does |
 | --- | --- |
 | `gambaran.from_array(array, mode=None)` | an image of an array's samples, copied. `"P"` takes a `palette`. |
+| `image.with_planes(planes)` | the same image with other samples, one array per plane; layout and metadata are kept. |
 | `gambaran.new(mode, size, color=None)` | one colour, black when not given. |
 | `gambaran.merge(images, mode)` | single channel images as the channels of one. |
 | `gambaran.join(images, direction="horizontal")` | side by side or stacked, gray widening to colour. |
