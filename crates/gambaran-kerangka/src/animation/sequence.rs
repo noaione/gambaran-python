@@ -146,6 +146,9 @@ pub struct Sequence {
     pub samples: Vec<Range<u64>>,
     /// The same for the track holding alpha, when there is one.
     pub alpha: Option<Vec<Range<u64>>>,
+    /// The `hvcC` of each of the two, for the tracks that are HEVC.
+    pub config: Option<Vec<u8>>,
+    pub alpha_config: Option<Vec<u8>>,
 }
 
 /// Reads what the first visual track of `path` states about its timeline.
@@ -200,21 +203,22 @@ pub fn read(file: &mut InputReader, path: &Path) -> Result<Option<Sequence>> {
         let shown = edit_list(&data, trak, path)?;
         let crop = crop_of(&data, Some(trak));
         let coded = coded_size(&data);
-        let alpha = boxes(&data, moov.start, moov.end)
+        let alpha_trak = boxes(&data, moov.start, moov.end)
             .into_iter()
             .filter(|candidate| candidate.is(b"trak"))
             .find(|trak| {
                 child(&data, *trak, b"tref")
                     .and_then(|tref| child(&data, tref, b"auxl"))
                     .is_some()
-            })
-            .map(|trak| sample_ranges(&data, trak, length).unwrap_or_default());
+            });
         return Ok(Some(Sequence {
             timing: TrackTiming { shown, ..timing },
             crop,
             coded,
             samples: sample_ranges(&data, trak, length).unwrap_or_default(),
-            alpha,
+            alpha: alpha_trak.map(|trak| sample_ranges(&data, trak, length).unwrap_or_default()),
+            config: hevc_config(&data, trak),
+            alpha_config: alpha_trak.and_then(|trak| hevc_config(&data, trak)),
         }));
     }
 
@@ -585,8 +589,9 @@ fn crop_of(data: &[u8], trak: Option<Box_>) -> Option<Crop> {
     item_crop(data)
 }
 
-/// The clean aperture of the first sample description of a track.
-fn sample_crop(data: &[u8], trak: Box_) -> Option<Crop> {
+/// The first entry of a track's sample description, starting at the boxes
+/// inside it rather than at the fields before them.
+fn sample_entry(data: &[u8], trak: Box_) -> Option<Box_> {
     let mdia = child(data, trak, b"mdia")?;
     let minf = child(data, mdia, b"minf")?;
     let stbl = child(data, minf, b"stbl")?;
@@ -596,7 +601,22 @@ fn sample_crop(data: &[u8], trak: Box_) -> Option<Crop> {
     let entry = boxes(data, stsd.start + 8, stsd.end.min(data.len()))
         .into_iter()
         .next()?;
-    let clap = child(data, entry, b"clap")?;
+    // A visual sample entry holds 78 bytes of fields.
+    Some(Box_ {
+        start: entry.start.checked_add(78)?.min(entry.end),
+        ..entry
+    })
+}
+
+/// The decoder configuration of an HEVC track.
+fn hevc_config(data: &[u8], trak: Box_) -> Option<Vec<u8>> {
+    let config = child(data, sample_entry(data, trak)?, b"hvcC")?;
+    Some(data.get(config.start..config.end)?.to_vec())
+}
+
+/// The clean aperture of the first sample description of a track.
+fn sample_crop(data: &[u8], trak: Box_) -> Option<Crop> {
+    let clap = child(data, sample_entry(data, trak)?, b"clap")?;
     read_clap(data, clap)
 }
 

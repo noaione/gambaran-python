@@ -1164,7 +1164,7 @@ mod tests {
         }
     }
 
-    /// An avif sequence states its timing in the container's
+    /// An avif or heif sequence states its timing in the container's
     /// sample tables, which is what the frames are placed by.
     #[test]
     fn a_sequence_is_placed_by_its_own_sample_tables() {
@@ -1173,11 +1173,12 @@ mod tests {
             Rate::from_fps(24, 1),
             true,
             false,
-        );
-        assert!(
-            heic.is_err(),
-            "an animated heic is refused, not shown as a still"
-        );
+        )
+        .expect("the fixture probes");
+        assert!(heic.animated);
+        assert_eq!(heic.output_size(), (16, 12));
+        // Four samples of 150 ms.
+        assert_eq!(heic.presentations.len(), 4);
         {
             let name = "animation.avif";
             let segment = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)

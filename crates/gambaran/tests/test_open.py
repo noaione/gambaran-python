@@ -17,7 +17,6 @@ FIXTURES = Path(__file__).parents[3] / "tests" / "fixtures"
 REFUSED = {
     "alpha-jp2-grayalpha-unlabelled.jp2",
     "animation-elst-skip.avif",
-    "animation.heic",
     "avif-broken-alpha.avif",
     "avif-no-picture.avif",
     "dib-not-a-dib.dib",

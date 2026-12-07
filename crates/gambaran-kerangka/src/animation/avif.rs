@@ -7,7 +7,7 @@
 //! The decoder is a forward cursor, so a backward request starts again from the
 //! first sample.
 //!
-//! HEIC sequences are not read.
+//! HEIC sequences share the container and are handed to [`super::heif`].
 
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -34,7 +34,7 @@ use super::{AnimationDecoder, AnimationSource, Presentation, Rate, SegmentInfo};
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file is a sequence whose timeline or sample
-/// tables cannot be read, or a HEIC sequence.
+/// tables cannot be read.
 pub fn segment_info(
     mut info: ImageInfo,
     fps: Rate,
@@ -48,13 +48,9 @@ pub fn segment_info(
         return Ok(None);
     }
     if info.route != Some(crate::formats::identify::Format::Avif) {
-        return Err(image_error(
-            "probe",
-            label,
-            "animated HEIC is not supported",
-        ));
+        return super::heif::segment_info(info, fps, sequence).map(Some);
     }
-    let presentations = presentations(&sequence.timing, label)?;
+    let presentations = presentations(&sequence.timing, false, label)?;
     if sequence.samples.len() < presentations.len()
         || sequence
             .alpha
@@ -106,11 +102,17 @@ pub fn segment_info(
 ///
 /// Each presentation is held until the next one starts, so the offsets decide
 /// the holds as well as the instants; the last is held to the end of the track,
-/// which is the decode time after it. A track whose offsets put a sample before
-/// the one before it is refused: this reader replays the pictures in the order
-/// they are decoded, and it has nowhere to put a presentation that has to be
-/// shown before the one it follows.
-fn presentations(timing: &TrackTiming, path: &Path) -> Result<Vec<Presentation>> {
+/// which is the decode time after it.
+///
+/// `reordered` is for a decoder that hands pictures out in the order they are
+/// shown: the instants are sorted and counted from the first. Without it, a
+/// track whose offsets put a sample before the one before it is refused, as
+/// there is nowhere to put such a presentation.
+pub(super) fn presentations(
+    timing: &TrackTiming,
+    reordered: bool,
+    path: &Path,
+) -> Result<Vec<Presentation>> {
     let mut instants = Vec::with_capacity(timing.durations.len());
     let mut decode = 0i64;
     let mut last = 0i64;
@@ -122,7 +124,7 @@ fn presentations(timing: &TrackTiming, path: &Path) -> Result<Vec<Presentation>>
                 ImgSeqError::new(format!("the timeline of '{}' overflows", path.display()))
             })?
             .max(0);
-        if instant < last {
+        if instant < last && !reordered {
             return Err(ImgSeqError::new(format!(
                 "the composition offsets of '{}' put sample {index} before the one before it",
                 path.display()
@@ -133,6 +135,12 @@ fn presentations(timing: &TrackTiming, path: &Path) -> Result<Vec<Presentation>>
         decode = decode.checked_add(i64::from(duration)).ok_or_else(|| {
             ImgSeqError::new(format!("the timeline of '{}' overflows", path.display()))
         })?;
+    }
+    if reordered {
+        instants.sort_unstable();
+        // The offsets delay every picture by the same amount to make room.
+        let first = instants.first().copied().unwrap_or(0);
+        instants.iter_mut().for_each(|instant| *instant -= first);
     }
     // The decode time after the last sample is where the track ends, and that is
     // what holds the last presentation for its own duration.
@@ -202,7 +210,7 @@ fn sample(
 }
 
 /// Cuts the clean aperture out of a coded picture.
-fn cut(picture: Coded, crop: Crop, path: &Path) -> Result<Coded> {
+pub(super) fn cut(picture: Coded, crop: Crop, path: &Path) -> Result<Coded> {
     let (x, y) = (crop.x as usize, crop.y as usize);
     let (width, height) = (crop.width as usize, crop.height as usize);
     let (across, down) = coded_plane(picture.layout, 1, 2, 2);

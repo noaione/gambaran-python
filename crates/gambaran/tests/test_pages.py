@@ -45,3 +45,39 @@ def test_one_page_stays_a_still():
     image = gambaran.open(PAGES.parent / "tiff-rgb8.tiff")
     assert image.n_frames == 1
     assert image.frame(0).size == image.size
+
+
+def test_heic_sequence():
+    image = gambaran.open(PAGES.parent / "animation.heic")
+    assert (image.n_frames, image.is_animated, image.mode) == (4, True, "RGBA")
+    frames = [image.frame(index) for index in range(4)]
+    assert [frame.duration for frame in frames] == [0.15] * 4
+    first = np.asarray(frames[0]).copy()
+    assert not np.array_equal(first, np.asarray(frames[3]))
+    # Going back starts the decoder again.
+    np.testing.assert_array_equal(np.asarray(image.frame(0)), first)
+
+
+def test_heic_frames_come_in_the_order_they_are_shown():
+    # Twelve frames with B pictures: a square moves right six pixels a frame,
+    # and the transparent band widens by eight.
+    image = gambaran.open(PAGES.parent / "animation-bframes.heic")
+    assert (image.n_frames, image.mode, image.size) == (12, "YUVA", (96, 64))
+    for index in [*range(12), 4]:
+        frame = image.frame(index)
+        assert frame.duration == pytest.approx(0.1)
+        rgba = np.asarray(frame.convert("RGBA")).astype(int)
+        yellow = np.flatnonzero((rgba[20, :, 0] > 180) & (rgba[20, :, 2] < 100))
+        assert abs(yellow[0] - (4 + 6 * index)) <= 1
+        assert (rgba[0, :, 3] < 180).sum() == min(8 * index, 96)
+
+
+def test_a_damaged_heic_sequence_is_refused():
+    data = bytearray((PAGES.parent / "animation-bframes.heic").read_bytes())
+    # The last box holds the samples.
+    start = data.rindex(b"mdat") + 4
+    data[start:] = bytes(len(data) - start)
+    image = gambaran.open(bytes(data))
+    with pytest.raises(gambaran.DecodeError):
+        for index in range(image.n_frames):
+            image.frame(index).load()

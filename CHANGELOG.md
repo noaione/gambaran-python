@@ -14,6 +14,7 @@
 - `LAB` and `XYZ` modes from `icc_transform`.
 - `Image.hasalpha`.
 - every page of a multi-page TIFF, by `Image.n_frames` and `Image.frame`.
+- HEIC image sequences.
 - `from_array`, `new`, `merge` and `join`; `Image.crop`, `rot`, `flip`, `lut`,
   `histogram`, `extrema`, `channel`, `flatten`, `paste` and `embed`.
 - the `area` kernel is now the exact area average.
@@ -31,5 +32,5 @@
   odd-sized pictures.
 - the decoder crates moved here from `vs-imageseqs`. `libheif` is gone: HEIC is
   decoded by `hpvcd` and every AVIF by `dav1d`.
-- no longer supported compared with `libheif`: animated HEIC, AV1 inside HEIC and
+- no longer supported compared with `libheif`: AV1 inside HEIC and
   HEIC above 12 bits.

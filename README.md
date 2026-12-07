@@ -318,12 +318,12 @@ it. everything else is single-threaded.
 
 PNG/APNG, JPEG, JPEG XL, WebP, GIF, TIFF, AVIF (AV1 and AV2), HEIC, JPEG 2000,
 OpenEXR, Radiance HDR, BMP, ICO, TGA, DDS, PNM, farbfeld and QOI. animations:
-APNG, GIF, WebP, JPEG XL and AVIF.
+APNG, GIF, WebP, JPEG XL, AVIF and HEIC sequences.
 
 limits:
 
 - HEIC is decoded by [hpvcd](https://github.com/awxkee/hpvcd), which is young.
-  animated HEIC, AV1 inside HEIC and depths above 12 bits are not supported.
+  AV1 inside HEIC and depths above 12 bits are not supported.
 
 ## building from source
 
