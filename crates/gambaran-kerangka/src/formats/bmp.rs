@@ -736,17 +736,11 @@ impl RowStream for Rows {
         let width = header.width as usize;
         let height = header.height as usize;
         let (row_bytes, _) = geometry(header)?;
-        // A twenty four or thirty two bit bitmap stores its colours in the order
-        // the sink's blue-first placement wants them in, so its row goes straight
-        // to the planes: `unpack_row` would copy it into a scratch row first, and
-        // that is a whole pass over the picture for a swap and a drop that
-        // `place_bgr8` and `place_rgba8` already do. Every other subtype (a
-        // palette, a sixteen bit field, a run) does need unpacking.
-        let direct = match header.image_type {
-            ImageType::Rgb24 => Some(3),
-            ImageType::Rgb32 if !header.has_alpha => Some(4),
-            _ => None,
-        };
+        // A twenty four bit row is already in the order `place_bgr8` reads, so it
+        // skips the scratch row. Every other subtype is unpacked first,
+        // including thirty two bits: no placement takes blue first with a
+        // fourth byte.
+        let direct = header.image_type == ImageType::Rgb24;
         let mut source = vec![0u8; row_bytes];
         let mut line = vec![0u8; width * 3];
         for row in 0..height {
@@ -758,13 +752,11 @@ impl RowStream for Rows {
             } else {
                 height - 1 - row
             };
-            let placed = match direct {
-                Some(3) => sink.place_bgr8(&source[..width * 3], target_row),
-                Some(4) => sink.place_rgba8(&source[..width * 4], target_row),
-                _ => {
-                    unpack_row(header, &source, &mut line, width, 3);
-                    sink.place_rgb8(&line, target_row)
-                }
+            let placed = if direct {
+                sink.place_bgr8(&source[..width * 3], target_row)
+            } else {
+                unpack_row(header, &source, &mut line, width, 3);
+                sink.place_rgb8(&line, target_row)
             };
             placed.ok_or_else(|| ImgSeqError::new("the frame holds no three colour planes"))?;
         }
