@@ -4,6 +4,8 @@
 //! Everything converts from the pixels an image has now, so a chain of calls
 //! loses what each step loses and nothing comes back.
 
+use std::borrow::Cow;
+
 use gambaran_dasar::{
     color::Cicp,
     convert::{matrix_of, yuv_to_rgb},
@@ -63,30 +65,35 @@ fn sample_bytes(depth: u8) -> usize {
     usize::from(depth).div_ceil(8)
 }
 
-/// Every sample as stored, integers not yet scaled.
-fn load(raster: &Raster) -> Vec<f32> {
-    if raster.float {
-        let samples = raster.data.as_chunks::<4>().0.iter();
-        samples.map(|b| f32::from_ne_bytes(*b)).collect()
-    } else if raster.bit_depth > 8 {
-        let samples = raster.data.as_chunks::<2>().0.iter();
-        samples.map(|b| f32::from(u16::from_ne_bytes(*b))).collect()
-    } else {
-        raster.data.iter().map(|&v| f32::from(v)).collect()
+/// Appends every sample of `bytes` as stored, integers not yet scaled.
+fn load_into(bytes: &[u8], depth: u8, out: &mut Vec<f32>) {
+    match depth {
+        32 => out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_ne_bytes(*b)),
+        ),
+        9.. => out.extend(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f32::from(u16::from_ne_bytes(*b))),
+        ),
+        _ => out.extend(bytes.iter().map(|&v| f32::from(v))),
     }
 }
 
-/// Packs samples already in the units of `depth`, rounding and clipping integers.
-fn store(
-    width: u32,
-    height: u32,
-    channels: usize,
-    depth: u8,
-    samples: impl ExactSizeIterator<Item = f32>,
-) -> Result<Raster> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(samples.len().saturating_mul(sample_bytes(depth)))
-        .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
+fn load(raster: &Raster) -> Vec<f32> {
+    let mut out = Vec::with_capacity(raster.data.len() / sample_bytes(raster.bit_depth));
+    load_into(&raster.data, raster.bit_depth, &mut out);
+    out
+}
+
+/// Appends samples already in the units of `depth`, rounding and clipping integers.
+fn store_into(depth: u8, samples: impl Iterator<Item = f32>, data: &mut Vec<u8>) {
     match depth {
         32 => data.extend(samples.flat_map(f32::to_ne_bytes)),
         9.. => {
@@ -95,14 +102,36 @@ fn store(
         }
         _ => data.extend(samples.map(|v| (v.clamp(0.0, 255.0) + 0.5) as u8)),
     }
-    Ok(Raster {
+}
+
+fn reserve(size: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(size)
+        .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
+    Ok(data)
+}
+
+fn raster_of(width: u32, height: u32, channels: usize, depth: u8, data: Vec<u8>) -> Raster {
+    Raster {
         width,
         height,
         channels,
         bit_depth: depth,
         float: depth == 32,
         data,
-    })
+    }
+}
+
+fn store(
+    width: u32,
+    height: u32,
+    channels: usize,
+    depth: u8,
+    samples: impl ExactSizeIterator<Item = f32>,
+) -> Result<Raster> {
+    let mut data = reserve(samples.len().saturating_mul(sample_bytes(depth)))?;
+    store_into(depth, samples, &mut data);
+    Ok(raster_of(width, height, channels, depth, data))
 }
 
 /// Rewrites a full range raster at another depth and channel layout. `map` fills
@@ -113,47 +142,144 @@ fn remap(
     depth: u8,
     map: impl Fn(&[f32], &mut [f32]),
 ) -> Result<Raster> {
+    // A block at a time, so the float working copy stays small.
+    const BLOCK: usize = 4096;
     let from = if raster.float {
         1.0
     } else {
         white(raster.bit_depth)
     };
     let to = if depth == 32 { 1.0 } else { white(depth) };
-    let input = load(raster);
     let pixels = raster.width as usize * raster.height as usize;
-    let mut out = vec![0.0f32; pixels * channels];
-    let mut pixel = [0.0f32; 5];
-    let used = &mut pixel[..raster.channels];
-    for (source, target) in input
-        .chunks_exact(raster.channels)
-        .zip(out.chunks_exact_mut(channels))
-    {
-        for (value, &sample) in used.iter_mut().zip(source) {
-            *value = sample / from;
+    let mut data = reserve(pixels.saturating_mul(channels * sample_bytes(depth)))?;
+    let mut input = Vec::with_capacity(BLOCK * raster.channels);
+    let mut output = vec![0.0f32; BLOCK * channels];
+    let step = BLOCK * raster.channels * sample_bytes(raster.bit_depth);
+    for block in raster.data.chunks(step.max(1)) {
+        input.clear();
+        load_into(block, raster.bit_depth, &mut input);
+        for value in &mut input {
+            *value /= from;
         }
-        map(used, target);
-        for value in target {
-            *value *= to;
+        let count = input.len() / raster.channels;
+        let target = &mut output[..count * channels];
+        for (source, pixel) in input
+            .chunks_exact(raster.channels)
+            .zip(target.chunks_exact_mut(channels))
+        {
+            map(source, pixel);
         }
+        store_into(depth, target.iter().map(|v| v * to), &mut data);
     }
-    store(
+    Ok(raster_of(
         raster.width,
         raster.height,
         channels,
         depth,
-        out.into_iter(),
-    )
+        data,
+    ))
+}
+
+/// Copies whole samples between channel layouts. Output channel `n` is input
+/// channel `pick[n]`, or `opaque` where there is no such channel.
+fn pick_channels<const B: usize, const IN: usize, const OUT: usize>(
+    data: &[u8],
+    pick: [usize; OUT],
+    opaque: [u8; B],
+    out: &mut [u8],
+) {
+    let source = data.as_chunks::<B>().0.as_chunks::<IN>().0;
+    let target = out.as_chunks_mut::<B>().0.as_chunks_mut::<OUT>().0;
+    for (to, from) in target.iter_mut().zip(source) {
+        for (value, &at) in to.iter_mut().zip(&pick) {
+            *value = from.get(at).copied().unwrap_or(opaque);
+        }
+    }
+}
+
+/// [`pick_channels`] for a raster: no arithmetic, so the depth stays.
+fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
+    let depth = raster.bit_depth;
+    let pixels = raster.width as usize * raster.height as usize;
+    let mut data = reserve(pixels.saturating_mul(pick.len() * sample_bytes(depth)))?;
+    data.resize(data.capacity(), 0);
+    let mut opaque = Vec::new();
+    let full = if depth == 32 { 1.0 } else { white(depth) };
+    store_into(depth, std::iter::once(full), &mut opaque);
+    // The sizes are spelled out so that each copy loop has them as constants.
+    macro_rules! copy {
+        ($b:literal, $in:literal, $out:literal) => {
+            pick_channels::<$b, $in, $out>(
+                &raster.data,
+                std::array::from_fn(|n| pick[n]),
+                std::array::from_fn(|n| opaque[n]),
+                &mut data,
+            )
+        };
+    }
+    macro_rules! outputs {
+        ($b:literal, $in:literal) => {
+            match pick.len() {
+                1 => copy!($b, $in, 1),
+                2 => copy!($b, $in, 2),
+                3 => copy!($b, $in, 3),
+                _ => copy!($b, $in, 4),
+            }
+        };
+    }
+    macro_rules! inputs {
+        ($b:literal) => {
+            match raster.channels {
+                1 => outputs!($b, 1),
+                2 => outputs!($b, 2),
+                3 => outputs!($b, 3),
+                _ => outputs!($b, 4),
+            }
+        };
+    }
+    match sample_bytes(depth) {
+        1 => inputs!(1),
+        2 => inputs!(2),
+        _ => inputs!(4),
+    }
+    Ok(raster_of(
+        raster.width,
+        raster.height,
+        pick.len(),
+        depth,
+        data,
+    ))
 }
 
 /// Converts gray or RGB, with alpha last, into gray or RGB.
-fn direct(raster: &Raster, alpha: bool, space: Space, keep: bool, depth: u8) -> Result<Raster> {
+fn direct(
+    raster: Cow<'_, Raster>,
+    alpha: bool,
+    space: Space,
+    keep: bool,
+    depth: u8,
+) -> Result<Raster> {
     let gray_in = raster.channels < 3;
     let gray_out = space == Space::Gray;
-    if gray_in == gray_out && alpha == keep && raster.bit_depth == depth {
-        return Ok(raster.clone());
-    }
     let channels = if gray_out { 1 } else { 3 } + usize::from(keep);
-    remap(raster, channels, depth, |from, to| {
+    if raster.bit_depth == depth && (gray_in || !gray_out) {
+        if gray_in == gray_out && alpha == keep {
+            return Ok(raster.into_owned());
+        }
+        let mut pick: Vec<usize> = (0..channels - usize::from(keep))
+            .map(|n| if gray_in { 0 } else { n })
+            .collect();
+        if keep {
+            // Past the last channel is opaque.
+            pick.push(if alpha {
+                raster.channels - 1
+            } else {
+                raster.channels
+            });
+        }
+        return shuffle(&raster, &pick);
+    }
+    remap(&raster, channels, depth, |from, to| {
         if gray_out {
             // Pillow's weights.
             to[0] = if gray_in {
@@ -172,31 +298,55 @@ fn direct(raster: &Raster, alpha: bool, space: Space, keep: bool, depth: u8) -> 
     })
 }
 
+/// Looks every index up in a table of ready made `N` byte pixels.
+fn look_up<const N: usize>(indices: &[u8], table: &[u8], out: &mut [u8]) {
+    let mut entries = [[0u8; N]; 256];
+    for (entry, source) in entries.iter_mut().zip(table.as_chunks::<N>().0) {
+        *entry = *source;
+    }
+    for (pixel, &index) in out.as_chunks_mut::<N>().0.iter_mut().zip(indices) {
+        *pixel = entries[usize::from(index)];
+    }
+}
+
 fn expand_palette(indices: &Raster, palette: &Raster, alpha: bool) -> Result<Raster> {
     // The table is `height` entries of `width` channels.
     let entry = palette.width as usize;
-    let bytes = sample_bytes(palette.bit_depth);
+    let depth = palette.bit_depth;
+    let bytes = sample_bytes(depth);
     let channels = 3 + usize::from(alpha);
-    let mut data = Vec::with_capacity(indices.data.len() * channels * bytes);
-    for &index in &indices.data {
-        let start = usize::from(index) * entry * bytes;
-        let colour = palette
-            .data
-            .get(start..start + entry * bytes)
-            .ok_or_else(|| ImgSeqError::new("a palette index has no entry"))?;
-        data.extend_from_slice(&colour[..channels.min(entry) * bytes]);
+    let entries = palette.height as usize;
+    if indices
+        .data
+        .iter()
+        .max()
+        .is_some_and(|&top| usize::from(top) >= entries)
+    {
+        return Err(ImgSeqError::new("a palette index has no entry"));
+    }
+    // The table in the layout wanted, so each pixel is one copy.
+    let mut table = Vec::new();
+    for colour in palette.data.chunks_exact(entry * bytes) {
+        table.extend_from_slice(&colour[..channels.min(entry) * bytes]);
         if channels > entry {
-            data.extend(std::iter::repeat_n(0xff, bytes));
+            table.extend(std::iter::repeat_n(0xff, bytes));
         }
     }
-    Ok(Raster {
-        width: indices.width,
-        height: indices.height,
+    let mut data = reserve(indices.data.len().saturating_mul(channels * bytes))?;
+    data.resize(data.capacity(), 0);
+    match channels * bytes {
+        3 => look_up::<3>(&indices.data, &table, &mut data),
+        4 => look_up::<4>(&indices.data, &table, &mut data),
+        6 => look_up::<6>(&indices.data, &table, &mut data),
+        _ => look_up::<8>(&indices.data, &table, &mut data),
+    }
+    Ok(raster_of(
+        indices.width,
+        indices.height,
         channels,
-        bit_depth: palette.bit_depth,
-        float: false,
+        depth,
         data,
-    })
+    ))
 }
 
 fn yuv444(depth: u8) -> Result<PixelFormat> {
@@ -221,16 +371,21 @@ fn full_chroma(layout: Layout, plane: &Raster, width: u32, height: u32) -> Vec<u
     }
 }
 
-/// The source as interleaved gray or RGB at its own depth, alpha last.
-fn to_direct(layout: Layout, planes: &[&Raster], palette: Option<&Raster>) -> Result<Raster> {
+/// The source as interleaved gray or RGB at its own depth, alpha last. A
+/// palette is expanded without alpha unless `layout.alpha` asks for it.
+fn to_direct<'a>(
+    layout: Layout,
+    planes: &[&'a Raster],
+    palette: Option<&Raster>,
+) -> Result<Cow<'a, Raster>> {
     let first = *planes
         .first()
         .ok_or_else(|| ImgSeqError::new("an image has no pixels"))?;
     match layout.space {
-        Space::Gray | Space::Rgb => Ok(first.clone()),
+        Space::Gray | Space::Rgb => Ok(Cow::Borrowed(first)),
         Space::Palette => {
             let palette = palette.ok_or_else(|| ImgSeqError::new("the palette is missing"))?;
-            expand_palette(first, palette, layout.alpha)
+            Ok(Cow::Owned(expand_palette(first, palette, layout.alpha)?))
         }
         Space::Cmyk => {
             let color_type = match (layout.depth, layout.alpha) {
@@ -241,12 +396,12 @@ fn to_direct(layout: Layout, planes: &[&Raster], palette: Option<&Raster>) -> Re
                 _ => None,
             };
             let channels = 3 + usize::from(layout.alpha);
-            match color_type {
-                Some(color_type) => Ok(Raster {
+            Ok(Cow::Owned(match color_type {
+                Some(color_type) => Raster {
                     channels,
                     data: cmyk_to_rgb_interleaved(color_type, &first.data)?.1,
                     ..first.clone()
-                }),
+                },
                 // Inks at a depth only a conversion made.
                 None => remap(first, channels, layout.depth, |from, to| {
                     for ink in 0..3 {
@@ -255,8 +410,8 @@ fn to_direct(layout: Layout, planes: &[&Raster], palette: Option<&Raster>) -> Re
                     if layout.alpha {
                         to[3] = from[4];
                     }
-                }),
-            }
+                })?,
+            }))
         }
         Space::Yuv => {
             let [y, u, v, ..] = planes else {
@@ -281,11 +436,11 @@ fn to_direct(layout: Layout, planes: &[&Raster], palette: Option<&Raster>) -> Re
                 }
                 None => (3, rgb),
             };
-            Ok(Raster {
+            Ok(Cow::Owned(Raster {
                 channels,
                 data,
                 ..(*y).clone()
-            })
+            }))
         }
     }
 }
@@ -366,7 +521,7 @@ fn requantize(layout: Layout, planes: &[&Raster], out: Layout) -> Result<Vec<Ras
     }
     if out.alpha {
         result.push(match planes.get(3) {
-            Some(alpha) => direct(alpha, false, Space::Gray, false, out.depth)?,
+            Some(alpha) => direct(Cow::Borrowed(alpha), false, Space::Gray, false, out.depth)?,
             None => opaque(width, height, out.depth)?,
         });
     }
@@ -487,6 +642,11 @@ pub fn convert(
     }
 
     if space != Space::Yuv {
+        // A palette whose alpha is being dropped does not need to expand it.
+        let layout = Layout {
+            alpha: layout.alpha && (alpha || layout.space != Space::Palette),
+            ..layout
+        };
         let source = to_direct(layout, planes, palette)?;
         let raster = if space == Space::Cmyk {
             // Pillow's formula: the inks are the inverse and there is no black.
@@ -505,7 +665,7 @@ pub fn convert(
                 }
             })?
         } else {
-            direct(&source, layout.alpha, space, alpha, depth)?
+            direct(source, layout.alpha, space, alpha, depth)?
         };
         return Ok((out, vec![raster]));
     }
@@ -565,7 +725,13 @@ pub fn convert(
     }
 
     let source = to_direct(layout, planes, palette)?;
-    let rgb = direct(&source, layout.alpha, Space::Rgb, false, depth)?;
+    let rgb = direct(
+        Cow::Borrowed(source.as_ref()),
+        layout.alpha,
+        Space::Rgb,
+        false,
+        depth,
+    )?;
     let (width, height) = (rgb.width, rgb.height);
     let [y, u, v] = encode(&rgb, cicp)?;
     let raster = |data, w: u32, h: u32| Raster {
@@ -675,6 +841,27 @@ mod tests {
         };
         let (made, planes) = convert(layout(Space::Rgb), &[&rgb], None, target).unwrap();
         assert_eq!((made.sub, planes[1].width), ((0, 0), 3));
+    }
+
+    #[test]
+    fn channels_are_shuffled_without_touching_samples() {
+        let gray = raster(2, 1, 2, vec![7, 100, 9, 200]);
+        let rgba = direct(Cow::Borrowed(&gray), true, Space::Rgb, true, 8).unwrap();
+        assert_eq!(rgba.data, [7, 7, 7, 100, 9, 9, 9, 200]);
+        let ten = raster_of(1, 1, 1, 10, 5u16.to_ne_bytes().to_vec());
+        let opaque = direct(Cow::Borrowed(&ten), false, Space::Gray, true, 10).unwrap();
+        assert_eq!(load(&opaque), [5.0, 1023.0]);
+    }
+
+    #[test]
+    fn a_palette_expands_with_or_without_its_alpha() {
+        let indices = raster(2, 1, 1, vec![1, 0]);
+        let table = raster(4, 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let rgb = expand_palette(&indices, &table, false).unwrap();
+        assert_eq!(rgb.data, [5, 6, 7, 1, 2, 3]);
+        let rgba = expand_palette(&indices, &table, true).unwrap();
+        assert_eq!(rgba.data, [5, 6, 7, 8, 1, 2, 3, 4]);
+        assert!(expand_palette(&raster(1, 1, 1, vec![2]), &table, true).is_err());
     }
 
     #[test]
