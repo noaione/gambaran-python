@@ -68,8 +68,8 @@ tealdust = { version = "0.1.8", default-features = false, features = [
     "sse",
 ] }
 hayro-jpeg2000 = { version = "0.5.0", default-features = false, features = ["std", "simd"] }
-zune-core = { version = "0.5.4", default-features = false, features = ["std"] }
-zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "neon", "x86"] }
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "71dddc72b7668afc1c4b07f2a1bbfc49e327d49a", default-features = false, features = ["std"] }
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "71dddc72b7668afc1c4b07f2a1bbfc49e327d49a", default-features = false, features = ["std", "neon", "x86"] }
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # not published on crates.io, so pinned by revision

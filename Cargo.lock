@@ -265,8 +265,8 @@ dependencies = [
  "tealdust",
  "tiff",
  "wpd",
- "zune-core",
- "zune-jpeg",
+ "zune-core 0.5.4 (git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a)",
+ "zune-jpeg 0.5.16-rc4",
 ]
 
 [[package]]
@@ -831,7 +831,7 @@ dependencies = [
  "half",
  "quick-error",
  "weezl",
- "zune-jpeg",
+ "zune-jpeg 0.5.15",
 ]
 
 [[package]]
@@ -971,6 +971,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
 
 [[package]]
+name = "zune-core"
+version = "0.5.4"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a#71dddc72b7668afc1c4b07f2a1bbfc49e327d49a"
+
+[[package]]
 name = "zune-inflate"
 version = "0.2.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -985,5 +990,13 @@ version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
- "zune-core",
+ "zune-core 0.5.4 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.16-rc4"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a#71dddc72b7668afc1c4b07f2a1bbfc49e327d49a"
+dependencies = [
+ "zune-core 0.5.4 (git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a)",
 ]

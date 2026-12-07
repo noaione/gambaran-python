@@ -104,6 +104,12 @@ def test_cmyk_stays_cmyk(name: str):
     assert image.convert().mode == "RGB"
 
 
+def test_cmyk_with_only_black_at_full_size():
+    # c, m and y at half size under a full size k, which zune-jpeg 0.5.15 refused.
+    path = FIXTURES / "cmyk-jhm17-420.jpg"
+    np.testing.assert_array_equal(np.asarray(gambaran.open(path)), np.asarray(Image.open(path)))
+
+
 @pytest.mark.parametrize(("size", "subsampling"), [((16, 8), "4:2:0"), ((15, 8), "4:4:4"), ((16, 7), "4:4:4")])
 def test_odd_sized_yuv_is_upsampled(size: tuple[int, int], subsampling: str):
     data = BytesIO()
