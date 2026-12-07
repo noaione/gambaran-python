@@ -637,6 +637,40 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     )))
 }
 
+/// The power of two, up to 8, that `width` x `height` can be divided by while
+/// staying at least `minimum`.
+pub(crate) fn reduction(width: u32, height: u32, minimum: (u32, u32)) -> u32 {
+    [8, 4, 2]
+        .into_iter()
+        .find(|&by| width.div_ceil(by) >= minimum.0 && height.div_ceil(by) >= minimum.1)
+        .unwrap_or(1)
+}
+
+/// Decodes a smaller version of the picture, at least `minimum` before any
+/// orientation, where the format can do that for less work than the whole.
+///
+/// `None` when it cannot: the caller decodes in full, which is also what reports
+/// whatever is wrong with a file this gave up on.
+#[must_use]
+pub fn decode_reduced(
+    info: &ImageInfo,
+    demand: Demand,
+    minimum: (u32, u32),
+) -> Option<DecodedImage> {
+    if reduction(info.width, info.height, minimum) == 1 {
+        return None;
+    }
+    let decoded = match info.route? {
+        Format::Jpeg => formats::jpeg::decode_at(info, demand, Some(minimum)),
+        Format::Jp2 => formats::jp2::decode_at(info, demand, Some(minimum)),
+        Format::Webp => formats::webp::decode_at(info, demand, Some(minimum)),
+        _ => return None,
+    };
+    decoded
+        .ok()
+        .filter(|picture| (picture.width, picture.height) != (info.width, info.height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Demand, Pixels, decode, probe, probe_segment};

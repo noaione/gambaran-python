@@ -589,6 +589,15 @@ fn decode_into_buffer(
 /// orientation, because the transform is the frame writer's.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    decode_at(info, demand, None)
+}
+
+/// [`decode`], scaled down by `wpd` to no less than `minimum`.
+pub(crate) fn decode_at(
+    info: &ImageInfo,
+    demand: Demand,
+    minimum: Option<(u32, u32)>,
+) -> Result<DecodedImage> {
     let open_started = Instant::now();
     // The decoder works from memory, so the source is read once here and nothing
     // goes back to the disk. The bytes are handed to the still below rather
@@ -617,11 +626,15 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // The size the bitstream states is not read here: the picture the decoder
     // produces is compared against the probe by `check_picture`, when the frame
     // the caller asked for is filled.
+    let by = minimum.map_or(1, |minimum| {
+        crate::decoder::reduction(info.width, info.height, minimum)
+    });
     let still = Still {
         data,
         source: info.source.clone(),
-        width: info.width,
-        height: info.height,
+        width: info.width.div_ceil(by),
+        height: info.height.div_ceil(by),
+        stored: (info.width, info.height),
         color_type: info.color_type,
         format: info.format,
         transform: info.transform,
@@ -631,7 +644,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // where the transform lives: a transpose is read across a plane rather than
     // along it, and only a buffer can be read that way. Everything else goes
     // straight into the frame the call is filling.
-    if still.transform == Transform::IDENTITY && !demand.packed {
+    if still.transform == Transform::IDENTITY && !demand.packed && by == 1 {
         return Ok(still.into_stream());
     }
     still.buffered()
@@ -659,6 +672,8 @@ struct Still {
     /// against.
     width: u32,
     height: u32,
+    /// The size in the file, which differs when the decoder is asked to scale.
+    stored: (u32, u32),
     /// The layout the buffer the decoder writes holds.
     color_type: ColorType,
     /// The format the frame is written as.
@@ -729,7 +744,9 @@ fn still_decoder(still: &Still) -> Result<WpdDecoder<'_>> {
     decoder
         .set_options(WpdOptions {
             n_threads: gambaran_dasar::threads::requested().unwrap_or(1) as _,
-            frame_size_limit: still.width.saturating_mul(still.height),
+            frame_size_limit: still.stored.0.saturating_mul(still.stored.1),
+            scale: (still.stored != (still.width, still.height))
+                .then_some((still.width as i32, still.height as i32)),
             ..WpdOptions::default()
         })
         .map_err(|error| image_error("decode", label, error))?;
@@ -811,6 +828,7 @@ impl RowStream for Still {
             source: self.source.clone(),
             width: self.width,
             height: self.height,
+            stored: self.stored,
             color_type: self.color_type,
             format: self.format,
             transform: self.transform,

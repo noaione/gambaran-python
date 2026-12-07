@@ -19,7 +19,7 @@ use std::{
 use gambaran_dasar::{
     animation::{Rate, Segment},
     color::Cicp,
-    decoder::{Demand, ProbeOptions, Source},
+    decoder::{Demand, ProbeOptions, Source, orientation_size},
     error::ImgSeqError,
     exif::reset_orientation,
     layout::SourceColorType,
@@ -307,6 +307,52 @@ impl Image {
             )));
         }
         Ok(picture)
+    }
+
+    /// The file decoded no larger than a thumbnail of `to` needs, when nothing
+    /// has been decoded yet and the format can do it.
+    fn reduced(&self, py: Python<'_>, to: (u32, u32)) -> Option<(Layout, Picture)> {
+        let origin = self.origin.as_ref()?;
+        if self.loaded.get().is_some()
+            || self.converted.is_some()
+            || self.size.is_some()
+            || origin.segment.decoder().is_some()
+        {
+            return None;
+        }
+        let info = &origin.segment.info;
+        let layout = Self::file_layout(origin);
+        let demand = Demand {
+            packed: true,
+            ..if layout.space == Space::Cmyk {
+                Demand::RAW
+            } else {
+                Demand::ALL
+            }
+        };
+        // Twice the size asked for leaves the kernel something to work with.
+        let double = |side: u32| side.saturating_mul(2);
+        let minimum = orientation_size(info.transform, double(to.0), double(to.1));
+        py.detach(|| {
+            threads::with(Some(self.threads), || {
+                let decoded = gambaran_kerangka::decode_reduced(info, demand, minimum)?;
+                let mut sub = (0, 0);
+                if layout.space == Space::Yuv {
+                    sub = native_subsampling(info.format, decoded.width, decoded.height);
+                    if info.transform.transposes() {
+                        sub = (sub.1, sub.0);
+                    }
+                }
+                let picture = Picture::native(decoded, info.cicp, info.chroma_location).ok()?;
+                let layout = Layout {
+                    sub,
+                    cicp: picture.cicp.or(layout.cicp),
+                    site: picture.site,
+                    ..layout
+                };
+                Some((layout, picture))
+            })
+        })
     }
 
     /// The decoded pixels and what they are.
@@ -908,7 +954,16 @@ impl Image {
         .min(1.0);
         let side = |length: u32| (f64::from(length) * by).round().max(1.0) as u32;
         let to = (side(width), side(height));
-        let (layout, planes, palette) = self.pixels(py)?;
+        // Averaging light needs every pixel, not what a codec scaled in gamma.
+        let reduced = if linear { None } else { self.reduced(py, to) };
+        let (layout, planes, palette) = match &reduced {
+            Some((layout, picture)) => (
+                *layout,
+                picture.planes.iter().collect(),
+                picture.palette.as_ref(),
+            ),
+            None => self.pixels(py)?,
+        };
         let embedded = self.icc.as_deref();
         let (layout, raster, icc) = py
             .detach(|| {

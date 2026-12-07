@@ -18,6 +18,8 @@
 - the `area` kernel is now the exact area average.
 - `Image.median`, `Image.quantize`, `Image.palette_bit_depth` and
   `convert(weights=)`.
+- `thumbnail` of an unread JPEG, WebP or JPEG 2000 file decodes it at reduced
+  size, unless `linear=True`.
 - decodes use every core; `open(..., threads=)` limits them.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.

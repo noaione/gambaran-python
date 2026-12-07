@@ -169,13 +169,22 @@ pub fn image_info_at(path: &Path, apply_rotation: bool) -> Result<ImageInfo> {
 /// Decode a JPEG 2000 image into an interleaved buffer or its coded yuv planes.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    decode_at(info, demand, None)
+}
+
+/// [`decode`], leaving out the resolution levels above `minimum`.
+pub(crate) fn decode_at(
+    info: &ImageInfo,
+    demand: Demand,
+    minimum: Option<(u32, u32)>,
+) -> Result<DecodedImage> {
     let label = info.label_path();
     let open_started = Instant::now();
     let mut data = info.source.read_all()?.to_vec();
     let open = open_started.elapsed();
 
     let metadata_started = Instant::now();
-    let header = parse_header(&data, label)?;
+    let mut header = parse_header(&data, label)?;
     let (color_type, format) = output_format(&header, label)?;
     if (header.width, header.height, color_type, format)
         != (info.width, info.height, info.color_type, info.format)
@@ -219,10 +228,16 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         // the crate is asked for the components rather than for the picture its
         // `pclr` box would build from them.
         resolve_palette_indices: header.palette.is_none(),
+        target_resolution: minimum.filter(|_| {
+            header.palette.is_none() && format.color_family() != crate::pixel::ColorFamily::Yuv
+        }),
         ..DecodeSettings::default()
     };
     let image =
         Image::new(&data, &settings).map_err(|error| image_error("decode", label, error))?;
+    if settings.target_resolution.is_some() {
+        (header.width, header.height) = (image.width(), image.height());
+    }
     if (image.width(), image.height()) != (header.width, header.height) {
         return Err(image_error(
             "decode",

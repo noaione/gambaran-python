@@ -29,8 +29,10 @@
 use std::{path::Path, time::Instant};
 
 use zune_core::{
-    bytestream::ZByteReaderTrait, bytestream::ZCursor, colorspace::ColorSpace,
-    options::DecoderOptions,
+    bytestream::ZByteReaderTrait,
+    bytestream::ZCursor,
+    colorspace::ColorSpace,
+    options::{DecoderOptions, JpegScale},
 };
 use zune_jpeg::JpegDecoder;
 
@@ -285,6 +287,15 @@ fn info(source: &crate::decoder::Source, header: &Header, apply_rotation: bool) 
 /// it probed as, or cannot be decoded.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
+    decode_at(info, demand, None)
+}
+
+/// [`decode`], scaled down in the transform to no less than `minimum`.
+pub(crate) fn decode_at(
+    info: &ImageInfo,
+    demand: Demand,
+    minimum: Option<(u32, u32)>,
+) -> Result<DecodedImage> {
     let label = info.label_path();
     let open_started = Instant::now();
     let raw_bytes = info.source.read_all()?;
@@ -326,7 +337,27 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // The requested output has to match the layout the probe recorded, because
     // the two decide different things: the layout says how many channels the
     // writer will read and this says how many the decoder writes.
-    decoder.set_options(decoder.options().jpeg_set_out_colorspace(out_colorspace));
+    let scale = minimum.and_then(|minimum| {
+        match crate::decoder::reduction(header.width, header.height, minimum) {
+            8 => Some(JpegScale::Eighth),
+            4 => Some(JpegScale::Quarter),
+            2 => Some(JpegScale::Half),
+            _ => None,
+        }
+    });
+    decoder.set_options(
+        decoder
+            .options()
+            .jpeg_set_out_colorspace(out_colorspace)
+            .jpeg_set_scale(scale),
+    );
+    let (width, height) = match scale {
+        Some(scale) => decoder
+            .scaled_dimensions(scale)
+            .map(|(width, height)| (width as u32, height as u32))
+            .ok_or_else(|| image_error("decode", label, "the picture cannot be scaled"))?,
+        None => (header.width, header.height),
+    };
     let size = decoder.output_buffer_size().ok_or_else(|| {
         image_error(
             "decode",
@@ -370,8 +401,8 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let read = read_started.elapsed();
 
     Ok(DecodedImage {
-        width: header.width,
-        height: header.height,
+        width,
+        height,
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Interleaved {
