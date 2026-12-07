@@ -973,10 +973,16 @@ fn unpack_row(header: &Header, source: &[u8], target: &mut [u8], width: usize, c
                 target[x * channels..x * channels + 3].copy_from_slice(&entry);
             }
         }
+        // Stored blue, green, red. Fixed size chunks, which vectorize.
+        ImageType::Rgb24 if channels == 3 => {
+            let pixels = target.as_chunks_mut::<3>().0.iter_mut();
+            for (to, from) in pixels.zip(source.as_chunks::<3>().0).take(width) {
+                *to = [from[2], from[1], from[0]];
+            }
+        }
         ImageType::Rgb24 => {
             for x in 0..width {
                 let at = x * 3;
-                // Stored blue, green, red.
                 target[x * channels] = source[at + 2];
                 target[x * channels + 1] = source[at + 1];
                 target[x * channels + 2] = source[at];

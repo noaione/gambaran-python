@@ -74,6 +74,7 @@
 //! for the profile branch, which had none at all, and `tests/readalpha.vpy`
 //! asserts all of them end to end.
 
+use gambaran_dasar::decoder::Demand;
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -586,7 +587,7 @@ fn decode_into_buffer(
 /// one still not handed out as a row stream is the one whose file states an
 /// orientation, because the transform is the frame writer's.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let open_started = Instant::now();
     // The decoder works from memory, so the source is read once here and nothing
     // goes back to the disk. The bytes are handed to the still below rather
@@ -629,7 +630,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     // where the transform lives: a transpose is read across a plane rather than
     // along it, and only a buffer can be read that way. Everything else goes
     // straight into the frame the call is filling.
-    if still.transform == Transform::IDENTITY {
+    if still.transform == Transform::IDENTITY && !demand.packed {
         return Ok(still.into_stream());
     }
     still.buffered()
@@ -1540,7 +1541,7 @@ mod tests {
         assert_eq!(probed.format, PixelFormat::Yuv420P8);
         assert_eq!((probed.width, probed.height), (16, 16));
 
-        let decoded = decode(&probed).expect("the fixture to decode");
+        let decoded = decode(&probed, Demand::ALL).expect("the fixture to decode");
         assert_eq!(decoded.format, PixelFormat::Yuv420P8);
         let (planes, alpha) = planes_of(
             decoded.pixels,
@@ -1588,7 +1589,7 @@ mod tests {
     #[test]
     fn the_planes_are_the_ones_libwebp_wrote() {
         let (_, probed) = lossy_fixture();
-        let decoded = decode(&probed).expect("the fixture to decode");
+        let decoded = decode(&probed, Demand::ALL).expect("the fixture to decode");
         let (planes, _) = planes_of(
             decoded.pixels,
             decoded.format,
@@ -1618,7 +1619,7 @@ mod tests {
     #[test]
     fn the_planes_rebuild_the_rgb_libwebp_wrote() {
         let (_, probed) = lossy_fixture();
-        let decoded = decode(&probed).expect("the fixture to decode");
+        let decoded = decode(&probed, Demand::ALL).expect("the fixture to decode");
         let (planes, _) = planes_of(
             decoded.pixels,
             decoded.format,
@@ -1675,7 +1676,7 @@ mod tests {
             "the fixture states one"
         );
 
-        let decoded = decode(&probed).expect("the fixture to decode");
+        let decoded = decode(&probed, Demand::ALL).expect("the fixture to decode");
         // The stored size, with the handed-out size transposed, which is what
         // makes this the orientation path rather than the identity one.
         assert_eq!(
@@ -1703,7 +1704,7 @@ mod tests {
         let (_, probed) = fixture_probe("lossless-rgb.webp");
         assert_eq!(probed.color_type, ColorType::Rgb8);
 
-        let decoded = decode(&probed).expect("the stream to decode");
+        let decoded = decode(&probed, Demand::ALL).expect("the stream to decode");
         assert_eq!((decoded.width, decoded.height), (3, 2));
         assert_eq!(decoded.format, PixelFormat::Rgb8);
         let (planes, alpha) = planes_of(
@@ -1726,7 +1727,7 @@ mod tests {
         let (_, probed) = fixture_probe("lossless-rgba.webp");
         assert_eq!(probed.color_type, ColorType::Rgba8);
 
-        let decoded = decode(&probed).expect("the stream to decode");
+        let decoded = decode(&probed, Demand::ALL).expect("the stream to decode");
         assert_eq!(decoded.format, PixelFormat::Rgb8);
         let (planes, alpha) = planes_of(
             decoded.pixels,
@@ -1774,7 +1775,7 @@ mod tests {
 
         // The size the bitstream states is read when the frame is filled, so
         // the refusal is the decode's and not the probe's.
-        let error = fill_error(decode(&stale).expect("a still to hand over"));
+        let error = fill_error(decode(&stale, Demand::ALL).expect("a still to hand over"));
         assert!(
             error.to_string().contains("changed after probing"),
             "{error}"
@@ -1791,7 +1792,8 @@ mod tests {
     fn the_stream_refuses_a_file_that_is_not_a_bitstream() {
         let path = write_temp("not-a-bitstream.webp", b"not a webp image");
 
-        let error = fill_error(decode(&info(&path, ColorType::Rgb8, 3, 2)).expect("a still"));
+        let error =
+            fill_error(decode(&info(&path, ColorType::Rgb8, 3, 2), Demand::ALL).expect("a still"));
         assert!(error.to_string().contains("not a WebP file"), "{error}");
         let _ = std::fs::remove_file(&path);
     }
@@ -1813,7 +1815,7 @@ mod tests {
         assert_eq!((probed.width, probed.height), (16, 12));
         assert_eq!(probed.color_type, ColorType::Rgba8);
 
-        let decoded = decode(&probed).expect("the timeline's first picture");
+        let decoded = decode(&probed, Demand::ALL).expect("the timeline's first picture");
         assert_eq!((decoded.width, decoded.height), (16, 12));
         assert_eq!(decoded.format, PixelFormat::Rgb8);
         // The same picture the timeline hands a segment, which is the one the

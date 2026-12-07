@@ -277,6 +277,18 @@ def test_conversions_that_are_refused(args: tuple, kwargs: dict, message: str):
         rgb_image().convert(*args, **kwargs)
 
 
+@pytest.mark.parametrize("name", ["bmp-rgb32.bmp", "bmp-rgb32-v5.bmp"])
+def test_32_bit_bitmaps_keep_red_and_blue_apart(name: str):
+    path = FIXTURES / name
+    assert np.array_equal(np.asarray(gambaran.open(path)), np.asarray(Image.open(path).convert("RGB")))
+
+
+def test_16_bit_png_samples_are_native_endian():
+    pixels = np.asarray(gambaran.open(FIXTURES / "alpha-rgba16.png"))
+    # pillow keeps the high byte of each sample
+    assert np.array_equal(pixels >> 8, np.asarray(Image.open(FIXTURES / "alpha-rgba16.png")))
+
+
 def test_bytes_and_paths_give_the_same_pixels():
     path = FIXTURES / "avif-yuv420p.avif"
     assert gambaran.open(path.read_bytes()).tobytes() == gambaran.open(path).tobytes()

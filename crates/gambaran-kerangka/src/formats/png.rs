@@ -603,7 +603,8 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     // generic decoder made for it -- the buffer below carries `info.transform`,
     // which is the rearrangement that buffer got. Everything the walk refuses for
     // any *other* reason is still not this path's and is left alone.
-    if !reader.info().interlaced
+    if !demand.packed
+        && !reader.info().interlaced
         && info.transform == Transform::IDENTITY
         && reader.info().animation_control.is_none()
     {
@@ -716,7 +717,8 @@ fn decode_indexed_png<R: BufRead + Seek>(
     let h = height as usize;
     let row_bytes = frame_info.line_size;
     let indices = if bits == 8 && row_bytes == w {
-        raw[..w * h].to_vec()
+        raw.truncate(w * h);
+        raw
     } else {
         let mut out = Vec::with_capacity(w * h);
         for y in 0..h {

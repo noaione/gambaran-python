@@ -30,6 +30,10 @@ pub struct Demand {
     /// Whether indexed palette sources should be returned as [`Pixels::Indexed`]
     /// rather than expanded to RGB/RGBA.
     pub preserve_palette: bool,
+    /// Whether the caller keeps interleaved pixels in one buffer. Readers that
+    /// would stream rows into separate planes decode whole instead, which saves
+    /// putting the planes back together.
+    pub packed: bool,
 }
 
 impl Demand {
@@ -38,22 +42,38 @@ impl Demand {
         alpha: true,
         preserve_cmyk: false,
         preserve_palette: false,
+        packed: false,
     };
     /// The colour planes alone, for a call that hands out no alpha clip.
     pub const COLOR: Self = Self {
         alpha: false,
         preserve_cmyk: false,
         preserve_palette: false,
+        packed: false,
     };
     /// Raw decoded representation including alpha, CMYK, and indexed palettes.
     pub const RAW: Self = Self {
         alpha: true,
         preserve_cmyk: true,
         preserve_palette: true,
+        packed: false,
     };
 }
 
 /// Where an image or animation is read from.
+/// A whole file, read into the shared allocation itself: collecting it first and
+/// converting would hold the file twice.
+fn read_shared(path: &std::path::Path) -> std::io::Result<Arc<[u8]>> {
+    let mut file = std::fs::File::open(path)?;
+    let length =
+        usize::try_from(file.metadata()?.len()).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    let mut data: Arc<[u8]> = std::iter::repeat_n(0, length).collect();
+    if let Some(bytes) = Arc::get_mut(&mut data) {
+        std::io::Read::read_exact(&mut file, bytes)?;
+    }
+    Ok(data)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     /// A file on disk.
@@ -123,9 +143,7 @@ impl Source {
     /// Returns [`ImgSeqError`] when a file source cannot be read.
     pub fn read_all(&self) -> Result<Arc<[u8]>> {
         match self {
-            Self::Path(path) => std::fs::read(path)
-                .map(Arc::from)
-                .map_err(|error| image_error("open", path, error)),
+            Self::Path(path) => read_shared(path).map_err(|error| image_error("open", path, error)),
             Self::Bytes { data, .. } => Ok(Arc::clone(data)),
         }
     }

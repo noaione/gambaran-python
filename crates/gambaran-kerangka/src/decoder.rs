@@ -38,7 +38,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
     Some(match route {
         Some(Format::Avif) => formats::avif::decode(info, demand),
         Some(Format::Heif) => formats::heif::decode(info, demand),
-        Some(Format::Webp) => formats::webp::decode(info),
+        Some(Format::Webp) => formats::webp::decode(info, demand),
         Some(Format::Jxl) => formats::jxl::decode(info),
         Some(Format::Jp2) => formats::jp2::decode(info, demand),
         Some(Format::Jpeg) => formats::jpeg::decode(info, demand),
@@ -48,6 +48,9 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         Some(Format::Farbfeld) => formats::farbfeld::stream(info),
         // Three of these walk their own rows straight into the frame when they
         // can, and fall back to the whole buffer when they cannot.
+        Some(Format::Bmp) if demand.packed => formats::bmp::decode(info, demand),
+        Some(Format::Tga) if demand.packed => formats::tga::decode(info, demand),
+        Some(Format::Pnm) if demand.packed => formats::pnm::decode(info),
         Some(Format::Bmp) => {
             formats::bmp::stream(info, demand).and_then(|streamed| match streamed {
                 Some(ready) => Ok(ready),
@@ -605,6 +608,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // one pass over the picture instead of the two a whole buffer costs. The
     // timings come from the walk, which is where the read happens, so the ones
     // below are a placeholder for a file this branch does not take.
+    if demand.packed
+        && let Some(decoded) = formats::png::decode(info, demand)?
+    {
+        return Ok(decoded);
+    }
     if let Some(pixels) = formats::png::stream(info, demand) {
         return Ok(DecodedImage {
             width: info.width,
@@ -649,6 +657,35 @@ mod tests {
         crate::decoder::Source::from_path(path)
             .open_reader()
             .expect("the fixture opens")
+    }
+
+    #[test]
+    fn packed_and_streamed_decodes_agree_on_every_fixture() {
+        let packed = Demand {
+            packed: true,
+            ..Demand::ALL
+        };
+        let directory = crate::fixture("");
+        for entry in std::fs::read_dir(directory).expect("the fixtures are readable") {
+            let path = entry.expect("a fixture").path();
+            let Ok(info) = probe(&path, true, false) else {
+                continue;
+            };
+            let upright = |demand| {
+                let decoded = decode(&info, demand).ok()?;
+                gambaran_dasar::raster::Raster::from_decoded(
+                    decoded,
+                    info.cicp,
+                    info.chroma_location,
+                )
+                .ok()
+            };
+            assert!(
+                upright(Demand::ALL) == upright(packed),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     /// A probe reads a file's head once, and the timeline decision reads the

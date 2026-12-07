@@ -233,7 +233,13 @@ impl Image {
         };
         let decoded = match self.segment.decoder() {
             Some(decoder) => decoder.presentation(self.index)?,
-            None => gambaran_kerangka::decode(info, demand)?,
+            None => {
+                let demand = Demand {
+                    packed: true,
+                    ..demand
+                };
+                gambaran_kerangka::decode(info, demand)?
+            }
         };
         let picture = Picture::native(decoded, info.cicp, info.chroma_location)?;
         // The header is what the caller has already been told.
