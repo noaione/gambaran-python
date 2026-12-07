@@ -1,6 +1,7 @@
 pub mod animation;
 pub mod cmyk;
 pub mod color;
+pub mod convert;
 pub mod decoder;
 pub mod error;
 pub mod exif;
@@ -9,3 +10,6 @@ pub mod identify;
 pub mod layout;
 pub mod pixel;
 pub mod planar;
+#[cfg(feature = "python")]
+pub mod python;
+pub mod raster;

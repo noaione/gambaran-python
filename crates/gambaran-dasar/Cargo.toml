@@ -9,9 +9,13 @@ rust-version.workspace = true
 description = "Core layout, pixel format, color metadata, and timeline types for gambaran-kerangka"
 
 [features]
+# Reading a `gambaran.Image` from another pyo3 extension module.
+python = ["dep:pyo3"]
 # Enables thread-local open and head-read counters on `Input` and `identify`
 # for integration tests in `gambaran-kerangka`.
 test-counters = []
 
 [dependencies]
 thiserror.workspace = true
+yuv.workspace = true
+pyo3 = { workspace = true, optional = true }

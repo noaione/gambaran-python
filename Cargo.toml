@@ -16,6 +16,9 @@ categories = ["multimedia::images"]
 # Python bridge
 pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
 
+# Colour conversion
+yuv = { version = "0.8.21", default-features = false, features = ["avx", "sse", "rdm"] }
+
 # Error handling
 thiserror = "2.0.21"
 
@@ -24,7 +27,6 @@ thiserror = "2.0.21"
 png = { version = "0.18.1", default-features = false, features = ["zlib-rs"] }
 tiff = { version = "0.11.3", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"] }
 exr = "1.74.3"
-libheif-rs = { version = "3.0.0", default-features = false, features = ["v1_23"] }
 # HEIC (HEVC) stills
 hpvcd = "0.3.6"
 jxl = { version = "0.8.0", default-features = false, features = ["all-simd"] }

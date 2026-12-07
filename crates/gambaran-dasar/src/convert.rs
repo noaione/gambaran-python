@@ -1,0 +1,190 @@
+//! Chroma upsampling and YUV to RGB conversion for the planes decoders hand out.
+
+use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
+
+use crate::{
+    color::{Cicp, UNSPECIFIED},
+    error::{ImgSeqError, Result},
+    pixel::{ColorFamily, PixelFormat},
+};
+
+/// Repeats the samples of a subsampled plane until it is `width` x `height`.
+#[must_use]
+pub fn upsample_plane(
+    plane: &[u8],
+    (plane_width, plane_height): (usize, usize),
+    (width, height): (usize, usize),
+    bytes_per_sample: usize,
+) -> Vec<u8> {
+    let across = width.div_ceil(plane_width.max(1)).max(1);
+    let down = height.div_ceil(plane_height.max(1)).max(1);
+    let mut out = Vec::with_capacity(width * height * bytes_per_sample);
+    for y in 0..height {
+        let start = (y / down) * plane_width * bytes_per_sample;
+        let row = &plane[start..start + plane_width * bytes_per_sample];
+        for x in 0..width {
+            let at = (x / across) * bytes_per_sample;
+            out.extend_from_slice(&row[at..at + bytes_per_sample]);
+        }
+    }
+    out
+}
+
+/// The range and matrix a colour description asks for.
+///
+/// A file that states nothing is read as full range BT.601, which is what HEIF
+/// readers conventionally assume.
+fn matrix_of(cicp: Option<Cicp>) -> Result<(YuvRange, YuvStandardMatrix)> {
+    let Some(cicp) = cicp else {
+        return Ok((YuvRange::Full, YuvStandardMatrix::Bt601));
+    };
+    let range = if cicp.full_range {
+        YuvRange::Full
+    } else {
+        YuvRange::Limited
+    };
+    let matrix = match cicp.matrix {
+        1 => YuvStandardMatrix::Bt709,
+        4 => YuvStandardMatrix::Fcc,
+        UNSPECIFIED | 5 | 6 => YuvStandardMatrix::Bt601,
+        7 => YuvStandardMatrix::Smpte240,
+        9 => YuvStandardMatrix::Bt2020,
+        other => {
+            return Err(ImgSeqError::new(format!(
+                "matrix coefficients {other} cannot be converted to RGB"
+            )));
+        }
+    };
+    Ok((range, matrix))
+}
+
+fn words(plane: &[u8]) -> Vec<u16> {
+    plane
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| u16::from_ne_bytes(*bytes))
+        .collect()
+}
+
+/// Converts three tightly packed YUV planes into interleaved RGB of the same
+/// depth: bytes at 8 bits, native endian words above that.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] for a format that is not 8, 10 or 12 bit YUV, for
+/// planes of the wrong size, or for a matrix with no conversion here.
+pub fn yuv_to_rgb(
+    planes: &[Vec<u8>],
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    cicp: Option<Cicp>,
+) -> Result<Vec<u8>> {
+    let [y, u, v] = planes else {
+        return Err(ImgSeqError::new("a YUV picture has three planes"));
+    };
+    if format.color_family() != ColorFamily::Yuv {
+        return Err(ImgSeqError::new("the picture is not YUV"));
+    }
+    let (w, h) = (width as usize, height as usize);
+    for (index, plane) in planes.iter().enumerate() {
+        if plane.len() != format.plane_bytes(index, w, h) {
+            return Err(ImgSeqError::new("a YUV plane has the wrong size"));
+        }
+    }
+    let (range, matrix) = matrix_of(cicp)?;
+    let chroma_width = format.plane_dimensions(1, w, h).0 as u32;
+    let row = width
+        .checked_mul(3)
+        .ok_or_else(|| ImgSeqError::new("image row is too large"))?;
+    let samples = (row as usize)
+        .checked_mul(h)
+        .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+    let sub = format.sub_sampling();
+
+    if format.bytes_per_sample() == 1 {
+        let image = YuvPlanarImage {
+            y_plane: y,
+            y_stride: width,
+            u_plane: u,
+            u_stride: chroma_width,
+            v_plane: v,
+            v_stride: chroma_width,
+            width,
+            height,
+        };
+        let convert = match sub {
+            (1, 1) => yuv::yuv420_to_rgb,
+            (1, 0) => yuv::yuv422_to_rgb,
+            _ => yuv::yuv444_to_rgb,
+        };
+        let mut rgb = vec![0u8; samples];
+        convert(&image, &mut rgb, row, range, matrix).map_err(ImgSeqError::from_display)?;
+        return Ok(rgb);
+    }
+
+    let (y, u, v) = (words(y), words(u), words(v));
+    let image = YuvPlanarImage {
+        y_plane: &y,
+        y_stride: width,
+        u_plane: &u,
+        u_stride: chroma_width,
+        v_plane: &v,
+        v_stride: chroma_width,
+        width,
+        height,
+    };
+    let convert = match (format.bits_per_sample(), sub) {
+        (10, (1, 1)) => yuv::i010_to_rgb10,
+        (10, (1, 0)) => yuv::i210_to_rgb10,
+        (10, _) => yuv::i410_to_rgb10,
+        (12, (1, 1)) => yuv::i012_to_rgb12,
+        (12, (1, 0)) => yuv::i212_to_rgb12,
+        (12, _) => yuv::i412_to_rgb12,
+        (bits, _) => {
+            return Err(ImgSeqError::new(format!(
+                "{bits} bit YUV cannot be converted to RGB"
+            )));
+        }
+    };
+    let mut rgb = vec![0u16; samples];
+    convert(&image, &mut rgb, row, range, matrix).map_err(ImgSeqError::from_display)?;
+    Ok(rgb.iter().flat_map(|sample| sample.to_ne_bytes()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsampling_repeats_samples_and_clips_the_odd_edge() {
+        let out = upsample_plane(&[1, 2, 3, 4], (2, 2), (3, 3), 1);
+        assert_eq!(out, [1, 1, 2, 1, 1, 2, 3, 3, 4]);
+    }
+
+    #[test]
+    fn neutral_chroma_converts_to_gray_at_every_depth() {
+        let planes = [vec![200u8; 4], vec![128], vec![128]];
+        let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv420P8, 2, 2, None).unwrap();
+        assert_eq!(rgb, [200u8; 12]);
+
+        let plane = |value: u16| value.to_ne_bytes().repeat(4);
+        let planes = [plane(600), plane(512), plane(512)];
+        let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv444P10, 2, 2, None).unwrap();
+        // fixed point math is allowed to be one code off
+        assert!(words(&rgb).iter().all(|sample| sample.abs_diff(600) <= 1));
+    }
+
+    #[test]
+    fn an_unknown_matrix_is_refused() {
+        let planes = [vec![0u8; 1], vec![0], vec![0]];
+        let cicp = Cicp {
+            primaries: 1,
+            transfer: 1,
+            matrix: 14,
+            full_range: true,
+        };
+        assert!(yuv_to_rgb(&planes, PixelFormat::Yuv444P8, 1, 1, Some(cicp)).is_err());
+    }
+}
