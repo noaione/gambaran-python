@@ -58,6 +58,8 @@ pub struct Target {
     pub sub: Option<(i32, i32)>,
     pub matrix: Option<u8>,
     pub full_range: Option<bool>,
+    /// What red, green and blue count for in gray; BT.601 when `None`.
+    pub weights: Option<[f32; 3]>,
 }
 
 pub(crate) fn white(depth: u8) -> f32 {
@@ -267,7 +269,10 @@ fn direct(
     space: Space,
     keep: bool,
     depth: u8,
+    weights: Option<[f32; 3]>,
 ) -> Result<Raster> {
+    // Pillow's weights.
+    let [red, green, blue] = weights.unwrap_or([0.299, 0.587, 0.114]);
     let gray_in = raster.channels < 3;
     let gray_out = space == Space::Gray;
     let channels = if gray_out { 1 } else { 3 } + usize::from(keep);
@@ -290,11 +295,10 @@ fn direct(
     }
     remap(&raster, channels, depth, |from, to| {
         if gray_out {
-            // Pillow's weights.
             to[0] = if gray_in {
                 from[0]
             } else {
-                0.299 * from[0] + 0.587 * from[1] + 0.114 * from[2]
+                red * from[0] + green * from[1] + blue * from[2]
             };
         } else if gray_in {
             to[..3].fill(from[0]);
@@ -533,7 +537,14 @@ fn requantize(layout: Layout, planes: &[&Raster], out: Layout) -> Result<Vec<Ras
     }
     if out.alpha {
         result.push(match planes.get(3) {
-            Some(alpha) => direct(Cow::Borrowed(alpha), false, Space::Gray, false, out.depth)?,
+            Some(alpha) => direct(
+                Cow::Borrowed(alpha),
+                false,
+                Space::Gray,
+                false,
+                out.depth,
+                None,
+            )?,
             None => opaque(width, height, out.depth)?,
         });
     }
@@ -677,7 +688,7 @@ pub fn convert(
                 }
             })?
         } else {
-            direct(source, layout.alpha, space, alpha, depth)?
+            direct(source, layout.alpha, space, alpha, depth, target.weights)?
         };
         return Ok((out, vec![raster]));
     }
@@ -743,6 +754,7 @@ pub fn convert(
         Space::Rgb,
         false,
         depth,
+        None,
     )?;
     let (width, height) = (rgb.width, rgb.height);
     let [y, u, v] = encode(&rgb, cicp)?;
@@ -858,10 +870,10 @@ mod tests {
     #[test]
     fn channels_are_shuffled_without_touching_samples() {
         let gray = raster(2, 1, 2, vec![7, 100, 9, 200]);
-        let rgba = direct(Cow::Borrowed(&gray), true, Space::Rgb, true, 8).unwrap();
+        let rgba = direct(Cow::Borrowed(&gray), true, Space::Rgb, true, 8, None).unwrap();
         assert_eq!(rgba.data, [7, 7, 7, 100, 9, 9, 9, 200]);
         let ten = raster_of(1, 1, 1, 10, 5u16.to_ne_bytes().to_vec());
-        let opaque = direct(Cow::Borrowed(&ten), false, Space::Gray, true, 10).unwrap();
+        let opaque = direct(Cow::Borrowed(&ten), false, Space::Gray, true, 10, None).unwrap();
         assert_eq!(load(&opaque), [5.0, 1023.0]);
     }
 

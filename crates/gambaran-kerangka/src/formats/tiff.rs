@@ -934,6 +934,7 @@ pub fn image_info(
     let dpi = tiff_dpi(&mut decoder);
 
     Ok(Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),

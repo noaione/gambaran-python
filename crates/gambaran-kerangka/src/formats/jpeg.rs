@@ -242,6 +242,7 @@ fn too_wide(path: &Path) -> ImgSeqError {
 /// The [`ImageInfo`] one probed header describes.
 fn info(source: &crate::decoder::Source, header: &Header, apply_rotation: bool) -> ImageInfo {
     ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),

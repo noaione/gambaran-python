@@ -133,10 +133,27 @@ levels = page.convert("L").lut([min(255, v * 5 // 4) for v in range(256)])
 | `flatten(background=None)` | alpha laid over a colour, white by default. |
 | `paste(other, position, mask=None)` | `other` over this image, in this image's mode. |
 | `embed(x, y, width, height, extend=...)` | a larger canvas, as in vips: `"mirror"`, `"copy"`, `"repeat"` and more. |
+| `median(size=3)` | edges repeated, as Pillow's `MedianFilter`. |
+| `quantize(palette=None, colors=None)` | a `"P"` image, Floyd-Steinberg unless `dither=None`. |
+| `convert("L", weights=(r, g, b))` | other luma weights than Pillow's BT.601. |
 
 `crop`, `rot`, `flip`, `histogram` and `extrema` work on pixels as they are, so
 YUV stays YUV and a palette stays indices. the rest expand those to RGB first. a
 crop between chroma samples makes the picture 4:4:4.
+
+### levels and posterize
+
+[`genga-panel`](https://github.com/noaione/genga-python) does the manga page
+work: auto levels, gray shades, posterize and deblur. images and YUV planes go
+straight in, and `from_array` takes what comes back.
+
+```python
+from genga_panel import levels, peaks, posterize
+
+page = gambaran.open("page.png").convert("L")
+leveled = levels.apply(page, stats=peaks.analyze(page), auto_gamma=True)
+reduced = gambaran.from_array(posterize.apply(leveled, bits=4))
+```
 
 ## colour management
 

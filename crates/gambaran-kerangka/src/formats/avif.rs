@@ -136,6 +136,7 @@ pub fn image_info(
     let format = output_format(&header, cicp)?;
     let color_type = header.color_type(has_alpha);
     Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),
@@ -1815,6 +1816,7 @@ mod tests {
 
     fn info(path: &str, format: PixelFormat, color_type: ColorType) -> ImageInfo {
         ImageInfo {
+            extra: Default::default(),
             route: None,
             subimage: None,
             source: Source::from_path(path),

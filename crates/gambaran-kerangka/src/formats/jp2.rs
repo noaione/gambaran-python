@@ -130,6 +130,7 @@ pub fn image_info(
     let (color_type, format) = output_format(&header, label)?;
 
     Ok(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),

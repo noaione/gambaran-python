@@ -1233,6 +1233,13 @@ pub fn image_info_headed(
         )
     });
     Ok(Some(ImageInfo {
+        extra: gambaran_dasar::decoder::Extra {
+            palette_bits: matches!(
+                header.image_type,
+                ImageType::Palette | ImageType::Rle4 | ImageType::Rle8
+            )
+            .then_some(header.bit_count as u8),
+        },
         route: None,
         subimage: None,
         source: source.clone(),

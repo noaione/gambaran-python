@@ -197,9 +197,18 @@ impl Default for ProbeOptions {
     }
 }
 
+/// Header facts that most formats do not have. A reader sets what it finds.
+#[derive(Clone, Debug, Default)]
+pub struct Extra {
+    /// Bits per index of a palette file, which its indices outgrow once read.
+    pub palette_bits: Option<u8>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ImageInfo {
     pub source: Source,
+    /// What only some formats carry.
+    pub extra: Extra,
     pub width: u32,
     pub height: u32,
     pub color_type: ColorType,

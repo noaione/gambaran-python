@@ -21,7 +21,7 @@ use pyo3::{
 use crate::{
     Image, check_size,
     convert::{self, Layout, Space, Target, raster_of},
-    error, family, icc, interleaved,
+    error, family, filter, icc, interleaved,
     ops::{self, Extend, opaque},
     profile::Profile,
     thread_count,
@@ -441,6 +441,50 @@ fn join(
     first.derived(py, wanted, vec![canvas], icc)
 }
 
+/// The colours a `palette` argument names, and how many channels they have: a
+/// palette image, an array of shape `(entries, 3 or 4)`, gray levels, or colours
+/// listed one by one.
+fn palette_colours(
+    py: Python<'_>,
+    palette: &Bound<'_, PyAny>,
+) -> PyResult<(Vec<filter::Colour>, usize)> {
+    let bad =
+        || invalid("a palette has 1 to 256 colours of 3 or 4 values, or gray levels, all 8-bit");
+    let colours: Vec<Vec<u8>> = if let Ok(image) = palette.cast::<Image>() {
+        let (layout, _, table) = image.get().pixels(py)?;
+        let table = table
+            .filter(|table| layout.space == Space::Palette && table.bit_depth == 8)
+            .ok_or_else(bad)?;
+        table
+            .data
+            .chunks_exact(table.width as usize)
+            .map(<[u8]>::to_vec)
+            .collect()
+    } else if let Ok((Samples::U8(values), shape)) = Samples::of(palette) {
+        match shape[..] {
+            [_] => values.iter().map(|&v| vec![v; 3]).collect(),
+            [_, wide] if wide > 0 => values.chunks_exact(wide).map(<[u8]>::to_vec).collect(),
+            _ => return Err(bad()),
+        }
+    } else if let Ok(grays) = palette.extract::<Vec<u8>>() {
+        grays.into_iter().map(|v| vec![v; 3]).collect()
+    } else {
+        palette.extract().map_err(|_| bad())?
+    };
+    let channels = colours.first().map_or(0, Vec::len);
+    if !(1..=256).contains(&colours.len())
+        || !matches!(channels, 3 | 4)
+        || colours.iter().any(|colour| colour.len() != channels)
+    {
+        return Err(bad());
+    }
+    let colours = colours
+        .iter()
+        .map(|c| std::array::from_fn(|n| c.get(n).copied().unwrap_or(0)))
+        .collect();
+    Ok((colours, channels))
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(from_array, module)?)?;
     module.add_function(wrap_pyfunction!(new_image, module)?)?;
@@ -668,6 +712,99 @@ impl Image {
             [one] => Ok(one.clone_ref(py)),
             _ => PyTuple::new(py, pairs)?.into_py_any(py),
         }
+    }
+
+    /// The median of every `size` x `size` neighbourhood, channel by channel.
+    #[pyo3(signature = (size = 3))]
+    fn median(&self, py: Python<'_>, size: usize) -> PyResult<Self> {
+        if size.is_multiple_of(2) || size > filter::MAX_MEDIAN {
+            return Err(invalid(format!(
+                "size is an odd number up to {}",
+                filter::MAX_MEDIAN
+            )));
+        }
+        let (layout, raster) = raster(py, self)?;
+        let threads = self.threads.get();
+        let made = py
+            .detach(|| filter::median(&raster, size, threads))
+            .map_err(error)?;
+        self.derived(py, layout, vec![made], self.icc.clone())
+    }
+
+    /// A palette ("P") image of an 8-bit gray or RGB(A) one.
+    ///
+    /// With `palette`, every pixel takes the nearest of its colours: a palette
+    /// image, an array of shape `(entries, 3 or 4)`, a list of gray levels or a
+    /// list of colours. Without it, up to `colors` are picked by median cut.
+    /// `dither` is "floyd-steinberg" or None.
+    #[pyo3(signature = (palette = None, *, colors = None, dither = Some("floyd-steinberg")))]
+    fn quantize(
+        &self,
+        py: Python<'_>,
+        palette: Option<&Bound<'_, PyAny>>,
+        colors: Option<usize>,
+        dither: Option<&str>,
+    ) -> PyResult<Self> {
+        let dither = match dither {
+            Some("floyd-steinberg") => true,
+            None => false,
+            Some(other) => return Err(invalid(format!("unknown dither {other:?}"))),
+        };
+        if palette.is_some() && colors.is_some() {
+            return Err(invalid("give a palette or a number of colors, not both"));
+        }
+        let count = colors.unwrap_or(256);
+        if !(1..=256).contains(&count) {
+            return Err(invalid("colors is 1 to 256"));
+        }
+        let (layout, raster) = raster(py, self)?;
+        if layout.depth != 8 || !matches!(layout.space, Space::Gray | Space::Rgb) {
+            return Err(invalid(
+                "quantize() takes 8-bit gray or RGB; convert() first",
+            ));
+        }
+        let given = palette.map(|p| palette_colours(py, p)).transpose()?;
+        if layout.alpha && given.as_ref().is_some_and(|(_, channels)| *channels == 3) {
+            return Err(invalid("the palette has no alpha: flatten() first"));
+        }
+        let alpha = layout.alpha || given.as_ref().is_some_and(|(_, channels)| *channels == 4);
+        let (table, indices) = py.detach(|| {
+            let gray = layout.space == Space::Gray;
+            // Without alpha in the picture or the palette, the fourth stays 0.
+            let pixels: Vec<filter::Colour> = raster
+                .data
+                .chunks_exact(raster.channels)
+                .map(|p| {
+                    let [r, g, b] = if gray { [p[0]; 3] } else { [p[0], p[1], p[2]] };
+                    let a = match (layout.alpha, alpha) {
+                        (true, _) => p[p.len() - 1],
+                        (false, true) => 255,
+                        (false, false) => 0,
+                    };
+                    [r, g, b, a]
+                })
+                .collect();
+            // Pillow matches a given palette on colours cut to 6 bits.
+            let coarse = if given.is_some() && !alpha { 2 } else { 0 };
+            let table = match given {
+                Some((colours, _)) => colours,
+                None => filter::palette_of(&pixels, count),
+            };
+            let width = raster.width as usize;
+            let indices = filter::map(&pixels, width, &table, dither, coarse);
+            (table, indices)
+        });
+        let wide = 3 + usize::from(alpha);
+        let entries: Vec<u8> = table.iter().flat_map(|c| c[..wide].to_vec()).collect();
+        let table = raster_of(wide as u32, table.len() as u32, 1, 8, entries);
+        let indices = raster_of(raster.width, raster.height, 1, 8, indices);
+        // A gray profile says nothing true about a table of RGB colours.
+        let icc = self
+            .icc
+            .clone()
+            .filter(|_| family(layout.space) == Space::Rgb);
+        let layout = plain(Space::Palette, alpha, 8);
+        self.derived_with(py, layout, vec![indices], Some(table), icc)
     }
 
     /// One channel as a gray image: an index, or "A" for alpha, or a letter of

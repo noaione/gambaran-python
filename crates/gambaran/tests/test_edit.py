@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageFilter
 
 import gambaran
 
@@ -311,3 +311,113 @@ def test_made_images_work_like_opened_ones():
     assert image.convert("L").mode == "L"
     assert image.load().frame(0) is not None
     assert image.tobytes() == pixels(image).tobytes()
+
+
+@pytest.mark.parametrize("shape", [(23, 31), (23, 31, 3), (23, 31, 4)])
+def test_median_matches_pillow(shape: tuple[int, ...]):
+    array = noise(*shape)
+    expected = np.asarray(Image.fromarray(array).filter(ImageFilter.MedianFilter(3)))
+    np.testing.assert_array_equal(pixels(gambaran.from_array(array).median()), expected)
+    expected = np.asarray(Image.fromarray(array).filter(ImageFilter.MedianFilter(5)))
+    np.testing.assert_array_equal(pixels(gambaran.from_array(array).median(5)), expected)
+
+
+def test_median_of_deep_images_and_bad_sizes():
+    deep = noise(9, 9, dtype=np.uint16, top=65536)
+    out = pixels(gambaran.from_array(deep).median())
+    assert out[4, 4] == np.median(deep[3:6, 3:6])
+    with pytest.raises(ValueError, match="odd"):
+        gambaran.from_array(deep).median(4)
+
+
+def pillow_palette(colours: list[tuple[int, int, int]]) -> Image.Image:
+    image = Image.new("P", (1, 1))
+    image.putpalette([value for colour in colours for value in colour])
+    return image
+
+
+@pytest.mark.parametrize("entries", [2, 5, 16, 256])
+@pytest.mark.parametrize("dither", ["floyd-steinberg", None])
+@pytest.mark.parametrize("width", [1, 2, 61])
+def test_quantize_to_a_palette_matches_pillow(entries: int, dither: Any, width: int):
+    array = noise(40, width, 3)
+    colours = noise(entries, 3)
+    reference = Image.fromarray(array).quantize(
+        palette=pillow_palette(colours.tolist()),
+        dither=Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE,
+    )
+    ours = gambaran.from_array(array).quantize(colours, dither=dither)
+    assert ours.mode == "P"
+    np.testing.assert_array_equal(pixels(ours), np.asarray(reference))
+
+
+@pytest.mark.parametrize("dither", ["floyd-steinberg", None])
+def test_quantize_gray_levels(dither: Any):
+    ramp = np.tile(np.arange(256, dtype=np.uint8), (16, 1))
+    shades = [0, 64, 128, 192, 255]
+    ours = gambaran.from_array(ramp).quantize(shades, dither=dither)
+    shown = pixels(ours.convert("L")).astype(int)
+    assert set(np.unique(shown)) <= set(shades)
+    # Pillow only does this right for RGB input: gray is the same picture.
+    reference = (
+        Image
+        .fromarray(ramp)
+        .convert("RGB")
+        .quantize(
+            palette=pillow_palette([(v, v, v) for v in shades]),
+            dither=Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE,
+        )
+    )
+    np.testing.assert_array_equal(pixels(ours), np.asarray(reference))
+    assert np.abs(shown.mean(axis=0) - ramp[0]).mean() < (6 if dither else 20)
+
+
+def test_quantize_picks_colours():
+    array = np.array([[(10, 20, 30), (200, 0, 0)], [(0, 200, 0), (10, 20, 30)]], np.uint8)
+    out = gambaran.from_array(array).quantize(colors=8)
+    assert out.palette is not None
+    assert len(np.asarray(out.palette)) == 3
+    np.testing.assert_array_equal(pixels(out.convert("RGB")), array)
+
+    many = gambaran.from_array(noise(64, 64, 3)).quantize(colors=16)
+    assert many.palette is not None
+    assert len(np.asarray(many.palette)) == 16
+
+    again = gambaran.from_array(noise(64, 64, 3)).quantize(many, dither=None)
+    assert again.palette is not None
+    np.testing.assert_array_equal(np.asarray(again.palette), np.asarray(many.palette))
+
+
+def test_quantize_with_alpha_and_refusals():
+    rgba = noise(8, 8, 4)
+    out = gambaran.from_array(rgba).quantize(colors=64)
+    assert out.hasalpha()
+    np.testing.assert_array_equal(pixels(out.convert("RGBA")), rgba)
+    with pytest.raises(ValueError, match="flatten"):
+        gambaran.from_array(rgba).quantize([0, 255])
+    with pytest.raises(ValueError, match="not both"):
+        gambaran.from_array(rgba).quantize([0, 255], colors=2)
+    with pytest.raises(ValueError, match="8-bit"):
+        gambaran.new("L", (2, 2), bit_depth=16).quantize(colors=2)
+    with pytest.raises(ValueError, match="1 to 256"):
+        gambaran.new("L", (2, 2)).quantize([(0, 0)])
+
+
+@pytest.mark.parametrize("bits", [1, 2, 4, 8])
+def test_palette_bit_depth_is_the_files(bits: int):
+    image = Image.new("P", (8, 8))
+    image.putpalette([value for entry in range(2**bits) for value in (entry, entry, entry)])
+    data = BytesIO()
+    image.save(data, "png", bits=bits)
+    opened_image = gambaran.open(data.getvalue())
+    assert (opened_image.palette_bit_depth, opened_image.crop((0, 0, 4, 4)).palette_bit_depth) == (bits, bits)
+    assert opened_image.convert("RGB").palette_bit_depth is None
+
+
+def test_convert_with_weights():
+    array = noise(8, 8, 3)
+    out = gambaran.from_array(array).convert("L", weights=(0.2126, 0.7152, 0.0722))
+    expected = array @ [0.2126, 0.7152, 0.0722]
+    assert np.abs(pixels(out) - expected).max() <= 0.51
+    with pytest.raises(ValueError, match="weights"):
+        gambaran.from_array(array).convert("RGB", weights=(1, 0, 0))

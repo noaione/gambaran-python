@@ -16,6 +16,8 @@
 - `from_array`, `new`, `merge` and `join`; `Image.crop`, `rot`, `flip`, `lut`,
   `histogram`, `extrema`, `channel`, `flatten`, `paste` and `embed`.
 - the `area` kernel is now the exact area average.
+- `Image.median`, `Image.quantize`, `Image.palette_bit_depth` and
+  `convert(weights=)`.
 - decodes use every core; `open(..., threads=)` limits them.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.

@@ -388,6 +388,7 @@ pub fn image_info(
         .and_then(orientation_of)
         .unwrap_or(Orientation::NoTransforms);
     Ok(Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),
@@ -1077,6 +1078,7 @@ mod tests {
 
     fn info(path: &Path, color_type: ColorType, width: u32, height: u32) -> ImageInfo {
         ImageInfo {
+            extra: Default::default(),
             route: None,
             subimage: None,
             source: Source::from_path(path),

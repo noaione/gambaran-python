@@ -318,6 +318,7 @@ pub fn image_info(
     }
 
     Ok(Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: Some(index),
         source: source.clone(),

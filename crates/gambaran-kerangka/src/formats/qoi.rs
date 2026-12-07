@@ -142,6 +142,7 @@ pub fn image_info_headed(
     }
     let header = Header::read(data, label)?;
     Ok(Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),

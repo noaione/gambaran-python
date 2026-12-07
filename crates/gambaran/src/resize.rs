@@ -512,6 +512,7 @@ fn linear_yuv(
         // Zero says the planes are already RGB, which has no matrix to restore.
         matrix: layout.cicp.map(|c| c.matrix).filter(|&matrix| matrix != 0),
         full_range: layout.cicp.map(|c| c.full_range),
+        weights: None,
     };
     convert(rgb, &resized, None, back)
 }

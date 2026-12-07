@@ -157,7 +157,17 @@ pub fn image_info(
     // out of it before the `cICP` walk below wants the same handle again. A png
     // probe spent three opens -- one for the input, one for this reader and one
     // for the walk -- and it now spends the one the router already made.
-    let (width, height, color_type, has_icc_profile, icc_profile, dpi, exif, orientation, indexed) = {
+    let (
+        width,
+        height,
+        color_type,
+        has_icc_profile,
+        icc_profile,
+        dpi,
+        exif,
+        orientation,
+        palette_bits,
+    ) = {
         let mut decoder = png::Decoder::new(&mut *file);
         // The one transformation `image`'s own png decoder sets, so the layout this
         // probe reports is the layout that decoder produces. It is what widens a
@@ -198,11 +208,12 @@ pub fn image_info(
             dpi,
             exif,
             orientation,
-            header.color_type == png::ColorType::Indexed,
+            (header.color_type == png::ColorType::Indexed).then_some(header.bit_depth as u8),
         )
     };
 
     Ok(Some(ImageInfo {
+        extra: gambaran_dasar::decoder::Extra { palette_bits },
         route: None,
         subimage: None,
         source: source.clone(),
@@ -212,7 +223,7 @@ pub fn image_info(
         // The `image` png decoder does not override this, so the label a png
         // reports is the name of the layout its samples decode to, except for a
         // palette page, whose indices can be handed out as they are.
-        original_color_type: if indexed {
+        original_color_type: if palette_bits.is_some() {
             SourceColorType::Palette
         } else {
             SourceColorType::from(color_type)

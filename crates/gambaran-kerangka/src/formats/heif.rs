@@ -68,6 +68,7 @@ pub fn image_info(
         crate::formats::avif::container_orientation(file).unwrap_or(Orientation::NoTransforms);
     let icc_profile: Option<Arc<[u8]>> = header.color.icc.map(Arc::from);
     Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),

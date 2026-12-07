@@ -83,6 +83,7 @@ fn description(
         .chroma_sample_position;
 
     Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),

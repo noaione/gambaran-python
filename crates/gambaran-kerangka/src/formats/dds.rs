@@ -539,6 +539,7 @@ pub fn image_info_headed(
     }
     let header = header(data).map_err(|error| image_error("identify", label, error))?;
     Ok(Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),

@@ -669,6 +669,7 @@ mod tests {
     /// A segment record without a decoder, for the timeline tests.
     fn info(name: &str) -> ImageInfo {
         ImageInfo {
+            extra: Default::default(),
             route: None,
             subimage: None,
             source: Source::from_path(name),

@@ -2,6 +2,7 @@
 
 mod convert;
 mod edit;
+mod filter;
 mod icc;
 mod ops;
 mod profile;
@@ -591,6 +592,7 @@ fn target_of(
         sub,
         matrix,
         full_range,
+        weights: None,
     })
 }
 
@@ -793,8 +795,13 @@ impl Image {
     /// What is not given is kept from this image. `bit_depth=32` is float.
     /// `subsampling` ("4:2:0", "4:2:2", "4:4:4"), `matrix` ("bt601", "bt709",
     /// "bt2020") and `full_range` are for "YUV" and "YUVA"; an odd size stays
-    /// 4:4:4. CMYK is converted without a profile.
-    #[pyo3(signature = (mode = None, *, bit_depth = None, subsampling = None, matrix = None, full_range = None))]
+    /// 4:4:4. CMYK is converted without a profile. `weights` is what red, green
+    /// and blue count for in gray, `(0.299, 0.587, 0.114)` unless given.
+    #[pyo3(signature = (
+        mode = None, *, bit_depth = None, subsampling = None, matrix = None, full_range = None,
+        weights = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn convert(
         &self,
         py: Python<'_>,
@@ -803,8 +810,19 @@ impl Image {
         subsampling: Option<&str>,
         matrix: Option<&str>,
         full_range: Option<bool>,
+        weights: Option<(f32, f32, f32)>,
     ) -> PyResult<Self> {
-        let target = target_of(mode, bit_depth, subsampling, matrix, full_range)?;
+        let mut target = target_of(mode, bit_depth, subsampling, matrix, full_range)?;
+        if let Some((red, green, blue)) = weights {
+            if target.space != Some(Space::Gray)
+                || ![red, green, blue].iter().all(|w| w.is_finite())
+            {
+                return Err(PyValueError::new_err(
+                    "weights are three numbers, for converting to \"L\", \"LA\" or \"F\"",
+                ));
+            }
+            target.weights = Some([red, green, blue]);
+        }
         let (layout, planes, palette) = self.pixels(py)?;
         let (layout, planes) = py
             .detach(|| convert::convert(layout, &planes, palette, target))
@@ -976,6 +994,16 @@ impl Image {
     #[getter]
     fn planes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, self.loaded(py)?.planes.iter().map(|p| p.clone_ref(py)))
+    }
+
+    /// Bits per index the palette file stored: 1, 2, 4 or 8. None otherwise.
+    #[getter]
+    fn palette_bit_depth(&self) -> Option<u8> {
+        if self.layout().space != Space::Palette {
+            return None;
+        }
+        let bits = |origin: &Origin| origin.segment.info.extra.palette_bits;
+        Some(self.origin.as_ref().and_then(bits).unwrap_or(8))
     }
 
     /// The `(entries, 3 or 4)` colour table of a "P" image.

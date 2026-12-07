@@ -60,6 +60,7 @@ pub fn image_info(
     let (width, height, icc_profile, indexable) = composite::screen(file, label)?;
     let profile = icc_profile.map(Arc::<[u8]>::from);
     Ok(Some(ImageInfo {
+        extra: Default::default(),
         route: None,
         subimage: None,
         source: source.clone(),
