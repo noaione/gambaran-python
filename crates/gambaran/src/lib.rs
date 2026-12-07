@@ -812,11 +812,15 @@ impl Image {
             .map_or(1, |o| o.segment.info.orientation.to_exif())
     }
 
-    /// An image made from another is the one frame it was made from.
+    /// Frames of an animation, or pages of a TIFF. An image made from another is
+    /// the one it was made from.
     #[getter]
     fn n_frames(&self) -> usize {
         match (&self.converted, &self.origin) {
-            (None, Some(origin)) => origin.segment.presentations.len(),
+            (None, Some(origin)) => match origin.segment.info.extra.pages {
+                0 => origin.segment.presentations.len(),
+                pages => pages,
+            },
             _ => 1,
         }
     }
@@ -841,13 +845,30 @@ impl Image {
         Some(ticks as f64 * rate.den as f64 / rate.num as f64)
     }
 
-    /// Frame `index` of the image, as an image of its own.
+    /// Frame or page `index` of the image, as an image of its own.
     fn frame(slf: Bound<'_, Self>, index: usize) -> PyResult<Bound<'_, Self>> {
         let image = slf.get();
         if index >= image.n_frames() {
             return Err(PyIndexError::new_err("frame index out of range"));
         }
         match &image.origin {
+            Some(origin) if image.converted.is_none() && origin.segment.info.extra.pages > 0 => {
+                let info = slf
+                    .py()
+                    .detach(|| {
+                        gambaran_kerangka::formats::tiff::page_info(
+                            &origin.segment.info,
+                            index,
+                            origin.upright,
+                        )
+                    })
+                    .map_err(error)?;
+                check_pixels(info.width, info.height, info.extra.max_pixels)?;
+                Bound::new(
+                    slf.py(),
+                    Self::new(Segment::still(info), 0, origin.upright, image.threads),
+                )
+            }
             Some(origin) if image.converted.is_none() => Bound::new(
                 slf.py(),
                 Self::new(origin.segment.clone(), index, origin.upright, image.threads),
@@ -1280,6 +1301,15 @@ fn source_of(source: &Bound<'_, PyAny>) -> PyResult<Source> {
     Ok(Source::from_bytes(buffer.to_vec(source.py())?))
 }
 
+fn check_pixels(width: u32, height: u32, max_pixels: Option<u64>) -> PyResult<()> {
+    if max_pixels.is_some_and(|limit| u64::from(width) * u64::from(height) > limit) {
+        return Err(DecodeError::new_err(format!(
+            "{width}x{height} is more pixels than max_pixels allows"
+        )));
+    }
+    Ok(())
+}
+
 /// Slope, power, saturation and offset of a custom AgX look.
 fn agx_look(look: &Bound<'_, PyDict>) -> PyResult<[[f32; 3]; 4]> {
     let mut values = [[1.0; 3], [1.0; 3], [1.0; 3], [0.0; 3]];
@@ -1362,13 +1392,9 @@ fn open(
             )
         })
         .map_err(error)?;
-    let (width, height) = (segment.info.width, segment.info.height);
     // Only headers have been read, so nothing the size of the picture exists yet.
-    if max_pixels.is_some_and(|limit| u64::from(width) * u64::from(height) > limit) {
-        return Err(DecodeError::new_err(format!(
-            "{width}x{height} is more pixels than max_pixels allows"
-        )));
-    }
+    check_pixels(segment.info.width, segment.info.height, max_pixels)?;
+    segment.info.extra.max_pixels = max_pixels;
     segment.info.extra.allow_truncated = allow_truncated;
     Ok(Image::new(segment, 0, apply_orientation, threads))
 }

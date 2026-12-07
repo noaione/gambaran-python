@@ -13,6 +13,7 @@
   black point compensation and moxcms's options.
 - `LAB` and `XYZ` modes from `icc_transform`.
 - `Image.hasalpha`.
+- every page of a multi-page TIFF, by `Image.n_frames` and `Image.frame`.
 - `from_array`, `new`, `merge` and `join`; `Image.crop`, `rot`, `flip`, `lut`,
   `histogram`, `extrema`, `channel`, `flatten`, `paste` and `embed`.
 - the `area` kernel is now the exact area average.

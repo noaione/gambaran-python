@@ -27,6 +27,9 @@ for index in range(image.n_frames):
     print(frame.duration, len(frame.tobytes()))
 ```
 
+the pages of a multi-page TIFF are counted and read the same way. each page has
+its own size and mode, no `duration`, and `is_animated` stays false.
+
 ## modes
 
 pixels come out the way the file holds them until you ask for something else.

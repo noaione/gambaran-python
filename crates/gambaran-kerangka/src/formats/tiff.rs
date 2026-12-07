@@ -893,10 +893,55 @@ pub fn image_info(
 
     let mut decoder = tiff::decoder::Decoder::new(&mut *file)
         .map_err(|error| image_error("identify", label, error))?;
+    let mut info = describe(&mut decoder, source, apply_rotation)?;
+    info.extra.pages = pages(&mut decoder);
+    Ok(Some(info))
+}
+
+/// How many directories the chain holds. Zero when there is only one.
+fn pages<R: std::io::Read + std::io::Seek>(decoder: &mut tiff::decoder::Decoder<R>) -> usize {
+    // The crate refuses a chain that loops; the limit bounds a very long one.
+    let mut count = 1;
+    while count < 65_536 && decoder.more_images() && decoder.next_image().is_ok() {
+        count += 1;
+    }
+    if count > 1 { count } else { 0 }
+}
+
+/// What page `index` of the file `first` describes states. Pages are pictures of
+/// their own, with their own size and layout.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the page cannot be read.
+pub fn page_info(first: &ImageInfo, index: usize, apply_rotation: bool) -> Result<ImageInfo> {
+    let label = first.label_path();
+    let mut file = first.source.open_reader()?;
+    let mut decoder = tiff::decoder::Decoder::new(&mut file)
+        .map_err(|error| image_error("identify", label, error))?;
+    decoder
+        .seek_to_image(index)
+        .map_err(|error| image_error("identify", label, error))?;
+    let mut info = describe(&mut decoder, &first.source, apply_rotation)?;
+    info.route = first.route;
+    info.subimage = Some(index);
+    info.extra.pages = first.extra.pages;
+    info.extra.max_pixels = first.extra.max_pixels;
+    info.extra.allow_truncated = first.extra.allow_truncated;
+    Ok(info)
+}
+
+/// What the directory the decoder is at states.
+fn describe<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+    source: &Source,
+    apply_rotation: bool,
+) -> Result<ImageInfo> {
+    let label = source.label_path();
     let (width, height) = decoder
         .dimensions()
         .map_err(|error| image_error("identify", label, error))?;
-    let layout = layout_of(&mut decoder, label, "identify")?;
+    let layout = layout_of(decoder, label, "identify")?;
     if width == 0 || height == 0 {
         return Err(ImgSeqError::new("the header states no pixels"));
     }
@@ -931,9 +976,9 @@ pub fn image_info(
         .filter(|bytes| !bytes.is_empty())
         .map(std::sync::Arc::from);
 
-    let dpi = tiff_dpi(&mut decoder);
+    let dpi = tiff_dpi(decoder);
 
-    Ok(Some(ImageInfo {
+    Ok(ImageInfo {
         extra: Default::default(),
         route: None,
         subimage: None,
@@ -967,7 +1012,7 @@ pub fn image_info(
             Transform::IDENTITY
         },
         format: format(&layout),
-    }))
+    })
 }
 
 /// Reads horizontal and vertical DPI from TIFF IFD tags 282, 283, and 296.
@@ -1032,6 +1077,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 
     let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&*data))
         .map_err(|error| image_error("decode", label, error))?;
+    if let Some(page) = info.subimage {
+        decoder
+            .seek_to_image(page)
+            .map_err(|error| image_error("decode", label, error))?;
+    }
     let (width, height) = decoder
         .dimensions()
         .map_err(|error| image_error("decode", label, error))?;

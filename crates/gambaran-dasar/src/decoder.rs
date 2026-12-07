@@ -206,6 +206,11 @@ pub struct Extra {
     pub allow_truncated: bool,
     /// The brightest the picture gets, in cd/m², as an HDR file states it.
     pub content_peak: Option<f32>,
+    /// Pages of a file that holds several unrelated pictures, such as a TIFF.
+    /// Zero for everything else.
+    pub pages: usize,
+    /// The most pixels the caller accepts, kept for the pages read later.
+    pub max_pixels: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
