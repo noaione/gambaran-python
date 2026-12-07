@@ -91,6 +91,7 @@ use wpd::image::Format as WpdFormat;
 use crate::layout::{ColorType, Orientation, SourceColorType};
 
 use crate::{
+    color::Cicp,
     decoder::{
         DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, RowSink, RowStream, Source,
         image_error,
@@ -133,19 +134,20 @@ struct BitstreamHeader {
 /// orientation applies does not matter here, because exchanging the two axes
 /// leaves the parity of each of them where it was.
 pub fn output_format(path: &Path, color_type: ColorType) -> Option<PixelFormat> {
-    if !has_webp_extension(path) || color_type != ColorType::Rgb8 {
+    if !has_webp_extension(path) {
         return None;
     }
     output_format_source(&Source::from_path(path), color_type)
 }
 
 fn output_format_source(source: &Source, color_type: ColorType) -> Option<PixelFormat> {
-    if !source.as_path().is_none_or(has_webp_extension) || color_type != ColorType::Rgb8 {
+    if !source.as_path().is_none_or(has_webp_extension)
+        || !matches!(color_type, ColorType::Rgb8 | ColorType::Rgba8)
+    {
         return None;
     }
     let header = bitstream_header(source)?;
-    let planes = !header.lossless && !header.has_alpha;
-    planes.then_some(PixelFormat::Yuv420P8)
+    (!header.lossless).then_some(PixelFormat::Yuv420P8)
 }
 
 /// The byte a webp container's chunk walk ends at, from its `RIFF` header.
@@ -397,9 +399,14 @@ pub fn image_info(
         dpi,
         has_exif: exif.is_some(),
         exif,
-        // A webp states no colour code of its own: a lossy one is bt.601 yuv,
-        // which the frame's format says rather than a container field.
-        cicp: None,
+        // A webp states no colour code of its own, but a lossy one is defined as
+        // limited range bt.601 yuv, and planes read as full range wash out.
+        cicp: output_format_source(source, color_type).map(|_| Cicp {
+            primaries: 2,
+            transfer: 2,
+            matrix: 6,
+            full_range: false,
+        }),
         chroma_location: None,
         orientation,
         transform: if apply_rotation {
@@ -690,14 +697,13 @@ const fn channels_of(color_type: ColorType) -> Option<usize> {
 
 /// The layout wpd is asked to decode a still in.
 ///
-/// An opaque lossy file is yuv 4:2:0 in the bitstream, so it is decoded as the
-/// planes the frame already holds; everything else is packed, because lossless
-/// webp is rgb by definition and a file with an alpha channel needs the fourth
-/// sample the alpha clip is read from. wpd has no planar rgb output, which is
-/// why a packed picture is deinterleaved on the way into the frames.
+/// A lossy file is yuv 4:2:0 in the bitstream, with a separate alpha plane if it
+/// has one, so it is decoded as those planes. Lossless webp is rgb by
+/// definition; wpd has no planar rgb output, so it is packed.
 fn wpd_format(pixel_format: PixelFormat, color_type: ColorType) -> Result<WpdFormat> {
     match (pixel_format, color_type) {
         (PixelFormat::Yuv420P8, ColorType::Rgb8) => Ok(WpdFormat::Yuv420p),
+        (PixelFormat::Yuv420P8, ColorType::Rgba8) => Ok(WpdFormat::Yuva420p),
         (PixelFormat::Rgb8, ColorType::Rgb8) => Ok(WpdFormat::Rgb),
         (PixelFormat::Rgb8, ColorType::Rgba8) => Ok(WpdFormat::Rgba),
         (pixel_format, color_type) => Err(ImgSeqError::new(format!(
@@ -836,7 +842,8 @@ fn write_rows(
 /// extra samples have nowhere to go. The decoder rounds a half size plane up,
 /// so the frame's own shape is always the smaller of the two.
 fn write_planes(picture: &WpdPicture<'_>, sink: &mut RowSink<'_>, path: &Path) -> Result<()> {
-    if sink.colour.len() != picture.planes() {
+    let alpha = sink.alpha.iter_mut().flatten().map(|target| (3, target));
+    if picture.planes() < sink.colour.len() {
         return Err(ImgSeqError::new(format!(
             "image '{}' decoded to {} planes, which is not the {} a yuv frame holds",
             path.display(),
@@ -844,7 +851,7 @@ fn write_planes(picture: &WpdPicture<'_>, sink: &mut RowSink<'_>, path: &Path) -
             sink.colour.len(),
         )));
     }
-    for (plane, target) in sink.colour.iter_mut().enumerate() {
+    for (plane, target) in sink.colour.iter_mut().enumerate().chain(alpha) {
         let rows = target.rows();
         for (row, source) in picture.rows_of(plane).take(rows).enumerate() {
             let len = target.row_bytes.min(source.len());
@@ -956,12 +963,14 @@ impl Still {
             .map_err(|_| ImgSeqError::new("image height does not fit in memory"))?;
         if self.format == PixelFormat::Yuv420P8 {
             let mut planes = Vec::with_capacity(self.format.plane_count());
-            for plane in 0..self.format.plane_count() {
+            // A fourth, full size plane for the alpha of a file that has one.
+            let count = self.format.plane_count() + usize::from(self.color_type.has_alpha());
+            for plane in 0..count {
                 // The decoder's own plane size, which rounds a half size plane
                 // up: the writer checks a tightly packed plane against exactly
                 // this before it reads it.
                 let (plane_width, plane_height) =
-                    self.format.plane_dimensions(plane, width, height);
+                    self.format.plane_dimensions(plane % 3, width, height);
                 planes.push(vec![0; plane_width * plane_height]);
             }
             return Ok(Buffers::Planes(planes));
@@ -1014,17 +1023,15 @@ impl Buffers {
             Self::Planes(mut planes) => {
                 for (plane, buffer) in planes.iter_mut().enumerate() {
                     let (plane_width, plane_height) =
-                        still.format.plane_dimensions(plane, width, height);
+                        still.format.plane_dimensions(plane % 3, width, height);
                     for (row, source) in picture.rows_of(plane).take(plane_height).enumerate() {
                         let start = row * plane_width;
                         let len = plane_width.min(source.len());
                         buffer[start..start + len].copy_from_slice(&source[..len]);
                     }
                 }
-                Ok(Pixels::Planar {
-                    planes,
-                    alpha: None,
-                })
+                let alpha = (planes.len() > 3).then(|| planes.pop()).flatten();
+                Ok(Pixels::Planar { planes, alpha })
             }
             Self::Packed {
                 mut buffer,
@@ -1387,7 +1394,10 @@ mod tests {
         // A lossless file is rgb by definition and an alpha channel needs its
         // fourth sample, so neither can be asked for as yuv.
         assert!(wpd_format(PixelFormat::Rgb8, ColorType::L8).is_err());
-        assert!(wpd_format(PixelFormat::Yuv420P8, ColorType::Rgba8).is_err());
+        assert_eq!(
+            wpd_format(PixelFormat::Yuv420P8, ColorType::Rgba8).expect("yuva"),
+            WpdFormat::Yuva420p
+        );
     }
 
     #[test]
@@ -1487,16 +1497,18 @@ mod tests {
     }
 
     #[test]
-    fn only_lossy_files_without_alpha_decode_to_yuv() {
+    fn only_lossy_files_decode_to_yuv() {
         let lossy = riff(&[(b"VP8 ", vec![0; 8])]);
         let path = write_temp("format-lossy.webp", &lossy);
         assert_eq!(
             output_format(&path, ColorType::Rgb8),
             Some(PixelFormat::Yuv420P8)
         );
-        // The probe reports `Rgba8` for a file with an alpha channel, and an
-        // alpha plane needs the interleaved buffer this module writes for rgb.
-        assert_eq!(output_format(&path, ColorType::Rgba8), None);
+        // A lossy file with alpha is the same planes beside an alpha one.
+        assert_eq!(
+            output_format(&path, ColorType::Rgba8),
+            Some(PixelFormat::Yuv420P8)
+        );
         let _ = std::fs::remove_file(&path);
 
         // The extension decides which module decodes the file, so a copy under
@@ -1513,7 +1525,10 @@ mod tests {
             "format-alpha.webp",
             &riff(&[(b"VP8X", vp8x(0x10)), (b"VP8 ", vec![0; 8])]),
         );
-        assert_eq!(output_format(&path, ColorType::Rgb8), None);
+        assert_eq!(
+            output_format(&path, ColorType::Rgba8),
+            Some(PixelFormat::Yuv420P8)
+        );
         let _ = std::fs::remove_file(&path);
     }
 
