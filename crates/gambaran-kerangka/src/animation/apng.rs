@@ -564,10 +564,7 @@ impl PngSource {
             height: self.height,
             format: self.format,
             transform: self.transform,
-            pixels: Pixels::Interleaved {
-                color_type,
-                buffer: buffer.into(),
-            },
+            pixels: Pixels::Interleaved { color_type, buffer },
             timings: DecodeTimings {
                 open: std::time::Duration::ZERO,
                 metadata: std::time::Duration::ZERO,

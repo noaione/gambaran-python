@@ -1069,7 +1069,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             transform: info.transform,
             pixels: Pixels::Interleaved {
                 color_type: ColorType::Rgb8,
-                buffer: buffer.into(),
+                buffer,
             },
             timings: DecodeTimings {
                 open,
@@ -1219,10 +1219,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         height,
         format: info.format,
         transform: info.transform,
-        pixels: Pixels::Interleaved {
-            color_type,
-            buffer: buffer.into(),
-        },
+        pixels: Pixels::Interleaved { color_type, buffer },
         timings: DecodeTimings {
             open,
             metadata: std::time::Duration::ZERO,
@@ -1478,10 +1475,7 @@ fn palette_indexed<R: std::io::Read + std::io::Seek>(
         }
     }
     let palette = Palette::new(format, table)?;
-    Ok(Pixels::Indexed {
-        palette,
-        indices: indices.into(),
-    })
+    Ok(Pixels::Indexed { palette, indices })
 }
 
 fn palette_buffer<R: std::io::Read + std::io::Seek>(

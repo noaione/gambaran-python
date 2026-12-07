@@ -289,7 +289,7 @@ impl JxlSource {
             transform: crate::pixel::Transform::IDENTITY,
             pixels: Pixels::Interleaved {
                 color_type: header.color_type,
-                buffer: pixels.into(),
+                buffer: pixels,
             },
             timings: DecodeTimings {
                 open: std::time::Duration::ZERO,

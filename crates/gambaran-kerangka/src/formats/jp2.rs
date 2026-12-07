@@ -754,10 +754,7 @@ fn palette_indexed(
         _ => PaletteFormat::Rgba16,
     };
     let palette = IndexedPalette::new(format, entries)?;
-    Ok(Pixels::Indexed {
-        palette,
-        indices: indices.into(),
-    })
+    Ok(Pixels::Indexed { palette, indices })
 }
 
 fn palette_buffer(
@@ -813,10 +810,7 @@ fn palette_buffer(
         (4, false) => ColorType::Rgba8,
         _ => ColorType::Rgba16,
     };
-    Ok(Pixels::Interleaved {
-        color_type,
-        buffer: buffer.into(),
-    })
+    Ok(Pixels::Interleaved { color_type, buffer })
 }
 
 /// The channels one pixel of a layout holds.
@@ -908,10 +902,7 @@ fn decode_interleaved(
     if !wide {
         let buffer = decoded.data_u8();
         if buffer.len() == samples.saturating_mul(channels) {
-            return Ok(Pixels::Interleaved {
-                color_type,
-                buffer: buffer.into(),
-            });
+            return Ok(Pixels::Interleaved { color_type, buffer });
         }
     }
     let mut buffer = Vec::with_capacity(samples.saturating_mul(channels).saturating_mul(if wide {
@@ -925,10 +916,7 @@ fn decode_interleaved(
             push_word(&mut buffer, word, wide);
         }
     }
-    Ok(Pixels::Interleaved {
-        color_type,
-        buffer: buffer.into(),
-    })
+    Ok(Pixels::Interleaved { color_type, buffer })
 }
 
 /// Convert an sYCC page to RGB when its SIZ sampling or depth is not one this
@@ -985,10 +973,7 @@ fn decode_sycc_rgb(
             push_word(&mut buffer, word, wide);
         }
     }
-    Ok(Pixels::Interleaved {
-        color_type,
-        buffer: buffer.into(),
-    })
+    Ok(Pixels::Interleaved { color_type, buffer })
 }
 
 /// One component's sample at `index`, normalized to `[0, 1]`.

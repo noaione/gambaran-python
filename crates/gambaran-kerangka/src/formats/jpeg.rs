@@ -375,7 +375,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         transform: info.transform,
         pixels: Pixels::Interleaved {
             color_type,
-            buffer: pixels.into(),
+            buffer: pixels,
         },
         timings: DecodeTimings {
             open,

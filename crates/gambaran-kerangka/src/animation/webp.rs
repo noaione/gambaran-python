@@ -438,7 +438,7 @@ impl Source {
                     transform: self.transform,
                     pixels: Pixels::Interleaved {
                         color_type: ColorType::Rgba8,
-                        buffer: composed.into(),
+                        buffer: composed,
                     },
                     timings: DecodeTimings::default(),
                     cicp: None,

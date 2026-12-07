@@ -416,7 +416,7 @@ fn indexed(map: &ColorMap, indices: Vec<u8>) -> Result<Pixels> {
     };
     Ok(Pixels::Indexed {
         palette: Palette::new(format, entries)?,
-        indices: indices.into(),
+        indices,
     })
 }
 
@@ -886,7 +886,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         transform: info.transform,
         pixels: Pixels::Interleaved {
             color_type: header.color_type(),
-            buffer: buffer.into(),
+            buffer,
         },
         timings: DecodeTimings {
             open,

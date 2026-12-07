@@ -232,7 +232,7 @@ pub fn indexed(
         transform,
         pixels: Pixels::Indexed {
             palette,
-            indices: frame.buffer.to_vec().into(),
+            indices: frame.buffer.to_vec(),
         },
         timings: DecodeTimings::default(),
         cicp: None,
@@ -295,7 +295,7 @@ pub fn still(
         transform: source.transform,
         pixels: Pixels::Interleaved {
             color_type: ColorType::Rgba8,
-            buffer: buffer.into(),
+            buffer,
         },
         timings: DecodeTimings::default(),
         cicp: None,
@@ -639,7 +639,7 @@ impl Source {
                     transform: self.transform,
                     pixels: Pixels::Interleaved {
                         color_type: ColorType::Rgba8,
-                        buffer: composed.into(),
+                        buffer: composed,
                     },
                     timings: DecodeTimings::default(),
                     cicp: None,

@@ -1326,15 +1326,12 @@ pub(crate) fn decode_dib(
         ) {
         let (palette, indices) =
             palette_pixels(&header, data).map_err(|error| image_error("decode", label, error))?;
-        Pixels::Indexed {
-            palette,
-            indices: indices.into(),
-        }
+        Pixels::Indexed { palette, indices }
     } else {
         let buffer = pixels(&header, data).map_err(|error| image_error("decode", label, error))?;
         Pixels::Interleaved {
             color_type: header.color_type(),
-            buffer: buffer.into(),
+            buffer,
         }
     };
     let read = read_started.elapsed();

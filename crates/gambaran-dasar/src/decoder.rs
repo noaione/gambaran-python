@@ -486,7 +486,7 @@ pub enum Pixels {
     /// One buffer holding every channel of `color_type`, interleaved.
     Interleaved {
         color_type: ColorType,
-        buffer: Arc<[u8]>,
+        buffer: Vec<u8>,
     },
     /// One tightly packed buffer per plane of the frame format.
     Planar {
@@ -506,10 +506,7 @@ pub enum Pixels {
     Stream(Box<dyn RowStream>),
     /// An indexed palette image: one `u8` index per pixel and a [`Palette`]
     /// color lookup table.
-    Indexed {
-        palette: Palette,
-        indices: Arc<[u8]>,
-    },
+    Indexed { palette: Palette, indices: Vec<u8> },
 }
 
 impl Clone for Pixels {

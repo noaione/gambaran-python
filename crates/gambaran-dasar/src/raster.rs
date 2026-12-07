@@ -100,15 +100,12 @@ impl Picture {
                     depth,
                     table_entries,
                 )?);
-                vec![raster(width, height, 1, 8, indices.to_vec())?.transformed(transform)?]
+                vec![raster(width, height, 1, 8, indices)?.transformed(transform)?]
             }
             Pixels::Interleaved { color_type, buffer } if color_type.is_cmyk() => {
                 let depth = (color_type.bytes_per_sample() * 8) as u8;
                 let channels = color_type.channels();
-                vec![
-                    raster(width, height, channels, depth, buffer.to_vec())?
-                        .transformed(transform)?,
-                ]
+                vec![raster(width, height, channels, depth, buffer)?.transformed(transform)?]
             }
             pixels if format.color_family() == ColorFamily::Yuv => {
                 let (mut colour, alpha) = planes(pixels, format, width, height)?;
@@ -214,7 +211,7 @@ impl Raster {
             _ => None,
         };
         let (channels, data) = match (packed, pixels) {
-            (Some(channels), Pixels::Interleaved { buffer, .. }) => (channels, buffer.to_vec()),
+            (Some(channels), Pixels::Interleaved { buffer, .. }) => (channels, buffer),
             (_, pixels) => interleave(pixels, format, width, height, cicp, location)?,
         };
         if data.len() != width as usize * height as usize * channels * bytes {

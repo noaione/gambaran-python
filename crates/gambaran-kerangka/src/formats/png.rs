@@ -635,10 +635,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
         height: info.height,
         format: info.format,
         transform: info.transform,
-        pixels: Pixels::Interleaved {
-            color_type,
-            buffer: buffer.into(),
-        },
+        pixels: Pixels::Interleaved { color_type, buffer },
         timings: DecodeTimings {
             open,
             metadata: Duration::ZERO,
@@ -752,10 +749,7 @@ fn decode_indexed_png<R: BufRead + Seek>(
         height,
         format: info.format,
         transform: info.transform,
-        pixels: Pixels::Indexed {
-            palette,
-            indices: indices.into(),
-        },
+        pixels: Pixels::Indexed { palette, indices },
         timings: DecodeTimings {
             open,
             metadata: Duration::ZERO,

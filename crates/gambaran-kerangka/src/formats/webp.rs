@@ -1045,7 +1045,7 @@ impl Buffers {
                 }
                 Ok(Pixels::Interleaved {
                     color_type: still.color_type,
-                    buffer: buffer.into(),
+                    buffer,
                 })
             }
         }
@@ -1198,7 +1198,7 @@ mod tests {
     fn interleaved(color_type: ColorType, buffer: &[u8]) -> Pixels {
         Pixels::Interleaved {
             color_type,
-            buffer: buffer.to_vec().into(),
+            buffer: buffer.to_vec(),
         }
     }
 
@@ -1414,7 +1414,7 @@ mod tests {
             interleaved(ColorType::Rgb8, &RGB),
             Pixels::Interleaved {
                 color_type: ColorType::Rgb8,
-                buffer: RGB.to_vec().into(),
+                buffer: RGB.to_vec(),
             }
         );
     }
