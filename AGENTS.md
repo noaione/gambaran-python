@@ -1,0 +1,51 @@
+# agents
+
+## project
+
+`gambaran` is a Pillow-like (or vips-like) image library for Python, built to be
+fast. today it opens and decodes. resizing and ICC/CMS application are planned
+and not started.
+
+- `crates/gambaran-dasar`: core types, pixel layouts, plane writers, colour
+  conversion (`convert.rs`), the interleaved `Raster` (`raster.rs`) and, behind
+  the `python` feature, what other extension modules need (`python.rs`).
+- `crates/gambaran-kerangka`: one module per format in `src/formats/`, animations
+  in `src/animation/`.
+- `crates/gambaran`: the pyo3 module. python sources in `src-maturin/gambaran`,
+  tests in `tests/`.
+- `tests/fixtures`: sample files shared by the Rust and Python suites. the crates
+  came from `vs-imageseqs`, whose `tests/make-*-fixtures.py` generated them.
+
+python 3.12 or newer, stable-ABI (`abi3-py312`) plus `abi3t-py315`.
+
+## rules
+
+- **commit as you go, never push.** one topic per commit.
+- **no conventional commits.** the subject is `stuff: changed thing` or
+  `stuff/specific: changed thing`, lowercase words. no body unless the change
+  needs an explanation.
+- **no co-author.**
+- **format with the project tools.** `cargo fmt --all`, `cargo clippy
+  --all-targets --all-features -- -D warnings`, `ruff check`, `ruff format` and
+  `pyrefly`, installed into `.venv` at the repository root.
+- **licences.** this project is MPL-2.0.
+
+## testing
+
+```console
+cargo test
+cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python -m pytest -q
+```
+
+## pitfalls
+
+- decoders hand pictures out in their own layout (YUV planes stay YUV). convert
+  only in `convert.rs`/`raster.rs`.
+- what the probe states (size, format, alpha) must be what the decode produces.
+- do not set `panic = "abort"`: young decoders (`hpvcd`) have to be able to
+  unwind into a Python exception.
+- `hpvcd` does not apply the clean aperture or orientation on its planar path;
+  `formats/heif.rs` does the first and the caller's transform the second.
+- the sandbox may block uv's default cache. set `UV_CACHE_DIR` inside the
+  workspace when a command fails on cache permissions.
+- writing style: lowercase headings, direct sentences, comments explain why.
