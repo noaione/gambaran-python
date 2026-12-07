@@ -22,24 +22,22 @@ is. report it upstream.
 
 ### tone mapping
 
-`gainforge` 0.5.2 offers more than we pass on:
+notes for updating `gainforge` (0.5.2 here), all worth reporting upstream:
 
 - its Yrg working space tints neutral gray and its JzAzBz one puts curves made
-  for light onto a perceptual lightness. both are worth reporting; until then
-  mapping is in linear RGB only, with no `space` argument.
+  for light onto a perceptual lightness. only its curves and its linear RGB path
+  are used; `yrg` and `jzazbz` are ours, in `tone.rs`.
 - its 8-bit mappers come out far darker than the others, so 8-bit pictures are
   mapped at 16 bits.
 - its BT.2408 curve reads 1.0 as the content peak while its PQ and HLG tables do
-  not scale to that. `tone.rs` corrects with the exposure: check this when
-  updating.
-- custom AgX looks and filmic spline parameters have no arguments here.
+  not scale to that. `tone.rs` corrects with the exposure.
+
+filmic spline runs on its default parameters.
 
 ### gain maps
 
-- Apple's own HEIC gain map, from before ISO 21496-1, is not read.
-- the alternate ICC profile of a JPEG XL `jhgm` box is not decoded, so a map made
-  in alternate colours applies in the picture's.
-- there is no way to make one; `lukisan` writes `jhgm`.
+only ISO 21496-1 and the Ultra HDR XMP are read, not Apple's earlier HEIC gain
+map. making one is `lukisan`'s side.
 
 ### smaller
 

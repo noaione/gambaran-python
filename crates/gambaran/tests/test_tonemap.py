@@ -172,3 +172,60 @@ def test_refusals():
         hdr.tonemap(input_profile="bt2020-pq", content_peak=0)
     with pytest.raises(ValueError, match="RGB"):
         hdr.tonemap("gray", input_profile="bt2020-pq")
+
+
+@pytest.mark.parametrize("space", ["rgb", "yrg", "jzazbz"])
+@pytest.mark.parametrize("depth", [8, 10, 16])
+def test_every_space_maps_gray_the_same(space: Any, depth: int):
+    out = gray_row(pq(NITS), depth).tonemap(input_profile="bt2020-pq", space=space)
+    assert out.bit_depth == depth
+    result = eight_bit(out)[0]
+    assert np.ptp(result, axis=1).max() <= 1
+    stored = pq_nits(np.round(pq(NITS) * ((1 << depth) - 1)) / ((1 << depth) - 1))
+    assert np.abs(result[:, 1] - bt2408(stored, 1000)).max() <= 1
+
+
+def test_spaces_treat_colour_differently():
+    nits = np.array([[(300.0, 60.0, 20.0)]])
+    image = gambaran.from_array(np.round(pq(nits) * 65535).astype(np.uint16))
+
+    def light(space: Any) -> Any:
+        out = image.tonemap("bt2020", input_profile="bt2020-pq", method="reinhard", space=space)
+        coded = np.asarray(out)[0, 0] / 65535
+        # The BT.2020 curve.
+        return np.where(coded < 0.0812, coded / 4.5, ((coded + 0.099) / 1.099) ** (1 / 0.45))
+
+    # Mapping luminance alone keeps the ratios between the channels.
+    np.testing.assert_allclose(light("yrg") / light("yrg")[0], [1, 0.2, 1 / 15], rtol=0.02)
+    # Mapping each channel pulls them together.
+    assert light("rgb")[1] / light("rgb")[0] > 0.25
+    perceived = light("jzazbz")
+    assert perceived[0] > perceived[1] > perceived[2]
+
+
+def test_custom_agx_look():
+    colour = np.round(pq([[(300.0, 60.0, 20.0), (20.0, 90.0, 500.0)]]) * 65535)
+    image = gambaran.from_array(colour.astype(np.uint16))
+
+    def mapped(method: Any, **options: Any) -> Any:
+        out = image.tonemap(input_profile="bt2020-pq", method=method, **options)
+        return np.asarray(out).astype(int)
+
+    punchy = mapped("agx-punchy")
+    np.testing.assert_allclose(mapped("agx-custom", look={"saturation": 1.4}), punchy, atol=2)
+    dim = mapped("agx-custom", look={"slope": (0.5, 0.5, 0.5)})
+    assert np.all(dim <= mapped("agx-custom", look={}))
+    assert not np.array_equal(dim, punchy)
+
+
+def test_space_and_look_refusals():
+    image = gray_row(pq(NITS), 16)
+
+    def refused(match: str, **options: Any):
+        with pytest.raises((ValueError, gambaran.DecodeError), match=match):
+            image.tonemap(input_profile="bt2020-pq", **options)
+
+    refused("unknown space", space="lab")
+    refused("look is for", look={"slope": 2})
+    refused("needs a look", method="agx-custom")
+    refused("unknown look key", method="agx-custom", look={"hue": 1})

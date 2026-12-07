@@ -1005,12 +1005,16 @@ impl Image {
     ///
     /// `method` is "bt2408", "reinhard", "reinhard-tuned", "reinhard-extended",
     /// "reinhard-jodie", "filmic", "filmic-spline", "aces", "agx", "agx-punchy",
-    /// "agx-golden" or "clamp", applied to linear RGB. The peaks are in cd/m²; `content_peak` defaults to what the file states, else 1000.
+    /// "agx-golden", "agx-custom" or "clamp". `space` is where it applies: "rgb"
+    /// maps each channel's light, "yrg" only the luminance, "jzazbz" only the
+    /// perceived lightness. `look` is for "agx-custom": a dict of "slope",
+    /// "power", "saturation" and "offset", each a number or one per channel.
+    /// The peaks are in cd/m²; `content_peak` defaults to what the file states, else 1000.
     /// The pixels are read as `input_profile`, else the file's PQ or HLG colour
     /// codes, else its profile. The depth stays, except that float becomes 16.
     #[pyo3(signature = (
         profile = None, *, method = "bt2408", content_peak = None, display_peak = 203.0,
-        exposure = 1.0, input_profile = None
+        space = "rgb", exposure = 1.0, look = None, input_profile = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn tonemap(
@@ -1020,7 +1024,9 @@ impl Image {
         method: &str,
         content_peak: Option<f32>,
         display_peak: f32,
+        space: &str,
         exposure: f32,
+        look: Option<&Bound<'_, PyDict>>,
         input_profile: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let target = match profile {
@@ -1045,8 +1051,18 @@ impl Image {
                 "content_peak, display_peak and exposure are positive numbers",
             ));
         }
+        if !matches!(space, "rgb" | "yrg" | "jzazbz") {
+            return Err(PyValueError::new_err(format!("unknown space {space:?}")));
+        }
+        if look.is_some() && method != "agx-custom" {
+            return Err(PyValueError::new_err("look is for \"agx-custom\""));
+        }
+        let look = look.map(agx_look).transpose()?;
+        let options = profile::options("relative", false, "tetrahedral", true, false, true, false)?;
         let settings = tone::Settings {
             method,
+            space,
+            look,
             content_peak,
             display_peak,
             exposure,
@@ -1091,7 +1107,32 @@ impl Image {
                     raster = tone::pq_from_light(&raster, &mut source)?;
                     layout.depth = 16;
                 }
-                let mut mapped = tone::tonemap(&raster, &source, &target.inner, settings, threads)?;
+                let mut mapped = if settings.space == "rgb" {
+                    tone::tonemap(&raster, &source, &target.inner, settings, threads)?
+                } else {
+                    let light =
+                        tone::by_lightness(&raster, &source, &target.inner, settings, threads)?;
+                    let coded = tone::encode_light(
+                        &light,
+                        &source,
+                        &target.inner,
+                        options,
+                        layout.alpha,
+                        threads,
+                    )?;
+                    let wanted = Target {
+                        depth: Some(layout.depth),
+                        ..Target::default()
+                    };
+                    let floats = Layout {
+                        depth: 32,
+                        cicp: None,
+                        ..layout
+                    };
+                    convert::convert(floats, &[&coded], None, wanted)?
+                        .1
+                        .remove(0)
+                };
                 let mut layout = Layout {
                     cicp: None,
                     ..layout
@@ -1272,6 +1313,28 @@ fn source_of(source: &Bound<'_, PyAny>) -> PyResult<Source> {
     let buffer = PyBuffer::<u8>::get(source)
         .map_err(|_| PyTypeError::new_err("source must be a path or a bytes-like object"))?;
     Ok(Source::from_bytes(buffer.to_vec(source.py())?))
+}
+
+/// Slope, power, saturation and offset of a custom AgX look.
+fn agx_look(look: &Bound<'_, PyDict>) -> PyResult<[[f32; 3]; 4]> {
+    let mut values = [[1.0; 3], [1.0; 3], [1.0; 3], [0.0; 3]];
+    for (key, value) in look.iter() {
+        let at = match key.extract::<String>()?.as_str() {
+            "slope" => 0,
+            "power" => 1,
+            "saturation" => 2,
+            "offset" => 3,
+            other => return Err(PyValueError::new_err(format!("unknown look key {other:?}"))),
+        };
+        values[at] = match value.extract::<f32>() {
+            Ok(all) => [all; 3],
+            Err(_) => value.extract::<(f32, f32, f32)>()?.into(),
+        };
+    }
+    if !values.iter().flatten().all(|v| v.is_finite()) {
+        return Err(PyValueError::new_err("a look is made of numbers"));
+    }
+    Ok(values)
 }
 
 /// -1 is every core; otherwise the count itself.

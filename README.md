@@ -283,6 +283,11 @@ sdr = image.tonemap("display-p3", method="aces", exposure=1.2)
 else 1000. float samples are light with 1.0 at SDR white, 203 cd/m², and come
 out at 16 bits.
 
+`space` is what the curve acts on: `"rgb"` (the default) each channel's light,
+`"yrg"` only the luminance, so hues and saturation stay, and `"jzazbz"` only the
+perceived lightness. `method="agx-custom"` takes `look={"slope": ..., "power":
+..., "saturation": ..., "offset": ...}`.
+
 ### gain maps
 
 Ultra HDR JPEG, and AVIF, HEIC and JPEG XL with an ISO 21496-1 gain map, open as

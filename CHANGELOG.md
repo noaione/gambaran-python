@@ -18,7 +18,8 @@
 - the `area` kernel is now the exact area average.
 - `Image.median`, `Image.quantize`, `Image.palette_bit_depth` and
   `convert(weights=)`.
-- `Image.tonemap` for HDR, and `Image.content_peak`.
+- `Image.tonemap` for HDR, in `rgb`, `yrg` or `jzazbz`, and
+  `Image.content_peak`.
 - gain maps of JPEG, AVIF, HEIC and JPEG XL: `Image.gain_map` and
   `Image.apply_gain_map`.
 - `open(max_pixels=)` and `open(allow_truncated=)`.

@@ -314,11 +314,14 @@ class Image(Buffer):
             "agx",
             "agx-punchy",
             "agx-golden",
+            "agx-custom",
             "clamp",
         ] = "bt2408",
         content_peak: float | None = None,
         display_peak: float = 203.0,
+        space: Literal["rgb", "yrg", "jzazbz"] = "rgb",
         exposure: float = 1.0,
+        look: dict[str, float | tuple[float, float, float]] | None = None,
         input_profile: Profile | str | Buffer | None = None,
     ) -> Image: ...
     @property
