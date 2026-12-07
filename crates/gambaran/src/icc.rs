@@ -7,8 +7,8 @@ use gambaran_dasar::{
 };
 use moxcms::{
     CicpColorPrimaries, CicpProfile, ColorProfile, DataColorSpace, Layout as Channels,
-    MatrixCoefficients, RenderingIntent, TransferCharacteristics, TransformExecutor,
-    TransformOptions,
+    LocalizableString, MatrixCoefficients, ProfileText, RenderingIntent, TransferCharacteristics,
+    TransformExecutor, TransformOptions,
 };
 
 use crate::convert::{Space, raster_of, reserve, sample_bytes, shuffle};
@@ -41,6 +41,11 @@ pub fn builtin(name: &str) -> Option<ColorProfile> {
 fn gray() -> ColorProfile {
     let mut profile = ColorProfile::new_gray_with_gamma(2.2);
     profile.gray_trc = ColorProfile::new_srgb().red_trc;
+    profile.description = Some(ProfileText::Localizable(vec![LocalizableString::new(
+        "en".to_owned(),
+        "US".to_owned(),
+        "Gray (sRGB curve)".to_owned(),
+    )]));
     profile
 }
 

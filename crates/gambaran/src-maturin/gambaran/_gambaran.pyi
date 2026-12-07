@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Buffer
+from collections.abc import Buffer, Sequence
 from typing import Literal, final
 
 Kernel = Literal[
@@ -65,6 +65,56 @@ ProfileName = Literal["srgb", "display-p3", "adobe-rgb", "prophoto", "bt2020", "
 
 __version__: str
 
+WhitePoint = Literal["d65", "d50"] | tuple[float, float]
+Primaries = (
+    Literal["srgb", "bt709", "display-p3", "adobe-rgb", "prophoto", "bt2020"]
+    | tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+)
+Transfer = Literal["srgb", "linear", "bt709", "pq", "hlg"] | float | Sequence[float]
+
+class Profile:
+    def __new__(cls, source: ProfileName | Buffer | Profile) -> Profile: ...
+    @staticmethod
+    def rgb(
+        primaries: Primaries,
+        *,
+        white_point: WhitePoint | None = None,
+        transfer: Transfer | None = None,
+        description: str | None = None,
+        copyright: str | None = None,
+    ) -> Profile: ...
+    @staticmethod
+    def gray(
+        transfer: Transfer | None = None,
+        *,
+        white_point: WhitePoint | None = None,
+        description: str | None = None,
+        copyright: str | None = None,
+    ) -> Profile: ...
+    def replace(
+        self,
+        *,
+        primaries: Primaries | None = None,
+        white_point: WhitePoint | None = None,
+        transfer: Transfer | None = None,
+        description: str | None = None,
+        copyright: str | None = None,
+    ) -> Profile: ...
+    @property
+    def color_space(self) -> str: ...
+    @property
+    def description(self) -> str | None: ...
+    @property
+    def copyright(self) -> str | None: ...
+    @property
+    def primaries(self) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]] | None: ...
+    @property
+    def white_point(self) -> tuple[float, float] | None: ...
+    @property
+    def transfer(self) -> str | float | tuple[float, ...] | list[float] | None: ...
+    def tobytes(self) -> bytes: ...
+    def __bytes__(self) -> bytes: ...
+
 class DecodeError(Exception):
     """Raised when an image cannot be read or decoded."""
 
@@ -102,6 +152,9 @@ class Image(Buffer):
     @property
     def icc_profile(self) -> bytes | None: ...
     @property
+    def profile(self) -> Profile | None: ...
+    def with_profile(self, profile: ProfileName | Buffer | Profile | None) -> Image: ...
+    @property
     def exif(self) -> bytes | None: ...
     @property
     def dpi(self) -> tuple[float, float] | None: ...
@@ -138,10 +191,10 @@ class Image(Buffer):
     ) -> Image: ...
     def icc_transform(
         self,
-        profile: ProfileName | Buffer,
+        profile: ProfileName | Buffer | Profile,
         *,
         intent: Literal["perceptual", "relative", "saturation", "absolute"] = "relative",
-        input_profile: ProfileName | Buffer | None = None,
+        input_profile: ProfileName | Buffer | Profile | None = None,
     ) -> Image: ...
     def convert(
         self,

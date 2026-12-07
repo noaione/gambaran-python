@@ -2,6 +2,7 @@
 
 mod convert;
 mod icc;
+mod profile;
 mod resize;
 
 use std::{
@@ -24,8 +25,11 @@ use gambaran_dasar::{
     threads,
 };
 
-use crate::convert::{Layout, Space, Target};
-use moxcms::{ColorProfile, RenderingIntent};
+use crate::{
+    convert::{Layout, Space, Target},
+    profile::Profile,
+};
+use moxcms::RenderingIntent;
 use pyo3::{
     buffer::PyBuffer,
     create_exception,
@@ -361,22 +365,6 @@ fn check_size((width, height): (u32, u32)) -> PyResult<()> {
     }
 }
 
-/// A built-in name or the bytes of a profile, parsed and ready to embed.
-fn profile_of(value: &Bound<'_, PyAny>) -> PyResult<(ColorProfile, Arc<[u8]>)> {
-    if let Ok(name) = value.extract::<String>() {
-        let profile = icc::builtin(&name)
-            .ok_or_else(|| PyValueError::new_err(format!("unknown profile {name:?}")))?;
-        let bytes = icc::encode(&profile).map_err(error)?;
-        return Ok((profile, bytes.into()));
-    }
-    let bytes = PyBuffer::<u8>::get(value)
-        .map_err(|_| PyTypeError::new_err("a profile is a name or bytes"))?
-        .to_vec(value.py())?;
-    let profile =
-        icc::parse(&bytes).map_err(|problem| PyValueError::new_err(problem.to_string()))?;
-    Ok((profile, bytes.into()))
-}
-
 /// One interleaved raster: YUV and palettes become RGB, the rest is as it is.
 fn interleaved<'a>(
     layout: Layout,
@@ -618,6 +606,41 @@ impl Image {
         self.icc.as_ref().map(|profile| PyBytes::new(py, profile))
     }
 
+    /// `icc_profile`, parsed. Raises `ValueError` if it cannot be read.
+    #[getter]
+    fn profile(&self) -> PyResult<Option<Profile>> {
+        self.icc.clone().map(Profile::read).transpose()
+    }
+
+    /// The same pixels, now said to be in `profile` (or in none). Nothing is
+    /// converted; use `icc_transform` for that.
+    fn with_profile(&self, py: Python<'_>, profile: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let profile = profile.map(Profile::of).transpose()?;
+        if let Some(profile) = &profile {
+            let space = icc::space_of(&profile.inner).map_err(error)?;
+            if family(space) != family(self.layout().space) {
+                return Err(PyValueError::new_err(
+                    "the profile is for another kind of pixels than the image holds",
+                ));
+            }
+        }
+        // Pixels already read are shared; the rest are still read on first use.
+        let loaded = self.loaded.get().map_or_else(OnceLock::new, |loaded| {
+            OnceLock::from(Loaded {
+                planes: loaded.planes.iter().map(|p| p.clone_ref(py)).collect(),
+                palette: loaded.palette.as_ref().map(|p| p.clone_ref(py)),
+                cicp: loaded.cicp,
+                site: loaded.site,
+            })
+        });
+        Ok(Self {
+            segment: self.segment.clone(),
+            icc: profile.map(|profile| profile.bytes),
+            loaded,
+            ..*self
+        })
+    }
+
     /// EXIF, with the orientation tag reset when the pixels are already upright.
     #[getter]
     fn exif<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
@@ -802,8 +825,8 @@ impl Image {
         self.derived(py, layout, vec![raster], icc)
     }
 
-    /// A new image with these pixels moved into another ICC `profile`: bytes,
-    /// or "srgb", "display-p3", "adobe-rgb", "prophoto", "bt2020" or "gray".
+    /// A new image with these pixels moved into another ICC `profile`: a
+    /// `Profile`, bytes, or "srgb", "display-p3", "adobe-rgb", "prophoto", "bt2020" or "gray".
     ///
     /// The pixels are read as `input_profile`, else the embedded one, else what
     /// the file's colour codes say, else sRGB (linear for float). The mode
@@ -824,8 +847,11 @@ impl Image {
             "absolute" => RenderingIntent::AbsoluteColorimetric,
             other => return Err(PyValueError::new_err(format!("unknown intent {other:?}"))),
         };
-        let (target, bytes) = profile_of(profile)?;
-        let given = input_profile.map(profile_of).transpose()?;
+        let Profile {
+            inner: target,
+            bytes,
+        } = Profile::of(profile)?;
+        let given = input_profile.map(Profile::of).transpose()?;
         let (layout, planes, palette) = self.pixels(py)?;
         let embedded = self.icc.as_deref();
         let threads = self.threads.get();
@@ -833,7 +859,7 @@ impl Image {
             .detach(|| {
                 let (layout, raster) = interleaved(layout, &planes, palette)?;
                 let source = match given {
-                    Some((source, _)) => source,
+                    Some(source) => source.inner,
                     None => match embedded {
                         Some(bytes) => icc::parse(bytes)?,
                         None => icc::assumed(layout.space, layout.cicp, layout.depth == 32)?,
@@ -1012,6 +1038,7 @@ fn _gambaran(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("DecodeError", module.py().get_type::<DecodeError>())?;
     module.add_class::<Plane>()?;
     module.add_class::<Image>()?;
+    module.add_class::<Profile>()?;
     module.add_function(wrap_pyfunction!(open, module)?)?;
     Ok(())
 }

@@ -114,6 +114,7 @@ image.icc_transform(Path("printer.icc").read_bytes())
 cmyk.icc_transform("srgb", input_profile=Path("coated.icc").read_bytes())
 ```
 
+- a profile is a name, the bytes of an ICC file or a `gambaran.Profile`.
 - built in: `srgb`, `display-p3`, `adobe-rgb`, `prophoto`, `bt2020` and `gray`.
 - pixels are read as `input_profile`, else the embedded profile, else what the
   file's CICP codes say, else sRGB (linear for float). CMYK needs a profile.
@@ -123,6 +124,30 @@ cmyk.icc_transform("srgb", input_profile=Path("coated.icc").read_bytes())
   no black point compensation and no HDR tone mapping.
 - [moxcms](https://github.com/awxkee/moxcms) does the maths, resizing is
   [pic-scale](https://github.com/awxkee/pic-scale).
+
+### profiles
+
+```python
+profile = image.profile or gambaran.Profile("srgb")
+profile.primaries, profile.white_point, profile.transfer  # xy pairs and the curve
+mine = gambaran.Profile.rgb(
+    ((0.68, 0.32), (0.265, 0.69), (0.15, 0.06)), white_point="d65", transfer=2.2
+)
+gambaran.Profile.gray(1.8)
+brighter = profile.replace(transfer=2.0, description="mine")
+
+image.icc_transform(mine)  # convert the pixels into it
+image.with_profile(mine)  # say the pixels already are in it
+Path("mine.icc").write_bytes(mine.tobytes())
+```
+
+- primaries are three xy pairs or a built-in name, a white point is an xy pair,
+  `"d65"` or `"d50"`.
+- a transfer is `"srgb"`, `"linear"`, `"bt709"`, `"pq"`, `"hlg"`, a gamma, the
+  1, 3, 4, 5 or 7 terms of an ICC parametric curve, or a table of 8 or more
+  linear values from 0 to 1.
+- profiles built from lookup tables (CMYK printers, for example) can be read and
+  applied but not changed: rewriting them would not keep the tables intact.
 
 ## saving with lukisan
 

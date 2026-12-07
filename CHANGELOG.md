@@ -7,6 +7,8 @@
 - `Image.convert(mode, bit_depth=, subsampling=, matrix=, full_range=)` converts
   between gray, RGB, CMYK and YUV; float gray is mode `F`.
 - `Image.resize`, `Image.thumbnail` and `Image.icc_transform`.
+- `Profile`, to read, build and change ICC profiles; `Image.profile` and
+  `Image.with_profile`.
 - decodes use every core; `open(..., threads=)` limits them.
 - chroma is upsampled with spline36: in `convert()`, and in the planes of
   odd-sized pictures.

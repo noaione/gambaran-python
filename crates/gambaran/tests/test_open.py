@@ -517,6 +517,93 @@ def test_operations_that_are_refused(call: Any, message: str):
         call(rgb_image())
 
 
+def against_lcms(source: gambaran.Image, profile: gambaran.Profile, mode: str = "RGB") -> int:
+    """The furthest our transform from sRGB is from LittleCMS's, in 8-bit steps."""
+    transform = ImageCms.buildTransform(
+        ImageCms.createProfile("sRGB"),
+        lcms(profile.tobytes()),
+        "RGB",
+        mode,
+        renderingIntent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
+    )
+    theirs = ImageCms.applyTransform(Image.fromarray(np.asarray(source)), transform)
+    return int(np.abs(np.asarray(source.icc_transform(profile)).astype(int) - np.asarray(theirs)).max())
+
+
+def test_profiles_can_be_read():
+    p3 = gambaran.Profile("display-p3")
+    assert (p3.color_space, p3.transfer, p3.description) == ("RGB", "srgb", "Display P3")
+    assert p3.primaries == ((0.68, 0.32), (0.265, 0.69), (0.15, 0.06))
+    assert p3.white_point == pytest.approx((0.3127, 0.329), abs=2e-4)
+    assert gambaran.Profile("prophoto").white_point == pytest.approx((0.3457, 0.3585), abs=2e-4)
+    assert gambaran.Profile("gray").color_space == "GRAY"
+    assert gambaran.Profile(bytes(p3)).primaries == p3.primaries
+    assert gambaran.Profile(p3).tobytes() == p3.tobytes()
+
+
+@pytest.mark.parametrize("transfer", [1.0, 2.2, "linear", "bt709", [2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045]])
+def test_a_profile_built_from_its_parts_follows_lcms(transfer: Any):
+    primaries = ((0.68, 0.32), (0.265, 0.69), (0.15, 0.06))
+    profile = gambaran.Profile.rgb(primaries, transfer=transfer, description="mine")
+    assert (profile.description, profile.primaries) == ("mine", primaries)
+    assert profile.white_point == pytest.approx((0.3127, 0.329), abs=2e-4)
+    assert against_lcms(rgb_image(64, 64), profile) <= 4
+
+
+def test_replacing_a_part_changes_the_pixels():
+    source = rgb_image(64, 64)
+    srgb = gambaran.Profile("srgb")
+    flat = srgb.replace(transfer=1.0)
+    assert (flat.transfer, flat.primaries) == (1.0, srgb.primaries)
+    # linear light is darker than sRGB code values
+    assert np.asarray(source.icc_transform(flat)).mean() < np.asarray(source).mean() - 20
+    wide = srgb.replace(primaries="bt2020")
+    assert wide.primaries == gambaran.Profile("bt2020").primaries and wide.transfer == "srgb"
+    warm = srgb.replace(white_point="d50")
+    assert warm.white_point == pytest.approx((0.3457, 0.3585), abs=2e-4)
+    assert warm.primaries == srgb.primaries
+    assert against_lcms(source, warm) <= 4
+    table = srgb.replace(transfer=[(v / 255) ** 2 for v in range(256)])
+    assert len(table.transfer) == 256  # pyrefly: ignore[bad-argument-type]
+    assert against_lcms(source, table) <= 4
+
+
+def test_gray_profiles_from_parts():
+    profile = gambaran.Profile.gray(1.8)
+    assert (profile.color_space, profile.transfer, profile.primaries) == ("GRAY", 1.8, None)
+    assert rgb_image().icc_transform(profile).mode == "L"
+    assert against_lcms(rgb_image(64, 64), gambaran.Profile.gray(), "L") <= 4
+
+
+def test_a_profile_can_be_assigned_without_converting():
+    source = rgb_image()
+    tagged = source.with_profile(gambaran.Profile("display-p3"))
+    assert np.array_equal(np.asarray(tagged), np.asarray(source))
+    assert tagged.profile is not None and tagged.profile.description == "Display P3"
+    assert not np.array_equal(np.asarray(tagged.icc_transform("srgb")), np.asarray(source))
+    assert tagged.with_profile(None).profile is None
+    palette = gambaran.open(FIXTURES / "png-palette256.png").with_profile("srgb")
+    assert palette.mode == "P" and palette.load().icc_profile is not None
+    with pytest.raises(ValueError, match="another kind"):
+        source.with_profile("gray")
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        (lambda: gambaran.Profile.rgb("rec601"), "primaries"),  # pyrefly: ignore[bad-argument-type]
+        (lambda: gambaran.Profile.rgb(((2.0, 1.0), (0.3, 0.6), (0.15, 0.06))), "chromaticity"),
+        (lambda: gambaran.Profile("srgb").replace(transfer=-1.0), "gamma"),
+        (lambda: gambaran.Profile("srgb").replace(transfer=[1.0, 2.0]), "parametric terms"),
+        (lambda: gambaran.Profile("srgb").replace(white_point="d55"), "white point"),  # pyrefly: ignore[bad-argument-type]
+        (lambda: gambaran.Profile("gray").replace(primaries="srgb"), "no primaries"),
+    ],
+)
+def test_profiles_that_are_refused(call: Any, message: str):
+    with pytest.raises(ValueError, match=message):
+        call()
+
+
 def test_cmyk_without_a_profile_needs_one_named():
     with pytest.raises(gambaran.DecodeError, match="input_profile"):
         gambaran.open(FIXTURES / "tiff-cmyk8.tiff").icc_transform("srgb")
