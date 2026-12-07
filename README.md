@@ -283,9 +283,10 @@ sdr = image.tonemap("display-p3", method="aces", exposure=1.2)
 else 1000. float samples are light with 1.0 at SDR white, 203 cd/m², and come
 out at 16 bits.
 
-`space` is what the curve acts on: `"rgb"` (the default) each channel's light,
-`"yrg"` only the luminance, so hues and saturation stay, and `"jzazbz"` only the
-perceived lightness. `method="agx-custom"` takes `look={"slope": ..., "power":
+`space` is what the curve is given: `"rgb"` (the default) the linear channels,
+`"yrg"` only the luminance, so the ratios between channels stay, and `"jzazbz"`
+only the perceived lightness. some curves, `bt2408` among them, already work from
+luminance, so `rgb` and `yrg` agree for those. `method="agx-custom"` takes `look={"slope": ..., "power":
 ..., "saturation": ..., "offset": ...}`.
 
 ### gain maps
