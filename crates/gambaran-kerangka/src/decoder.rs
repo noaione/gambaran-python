@@ -57,7 +57,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         Some(Format::Ico) => formats::ico::decode(info),
         Some(Format::Tga) => formats::tga::stream(info).and_then(|streamed| match streamed {
             Some(ready) => Ok(ready),
-            None => formats::tga::decode(info),
+            None => formats::tga::decode(info, demand),
         }),
         Some(Format::Dds) => formats::dds::decode(info),
         Some(Format::Pnm) => formats::pnm::stream(info).and_then(|streamed| match streamed {

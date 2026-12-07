@@ -38,13 +38,13 @@ use std::{
 
 use crate::{
     decoder::{
-        DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, RowSink, RowStream, Source,
-        image_error,
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, RowSink, RowStream,
+        Source, image_error,
     },
     error::{ImgSeqError, Result},
     formats::bmp,
     layout::{ColorType, Orientation, SourceColorType},
-    pixel::{PixelFormat, Transform},
+    pixel::{Palette, PaletteFormat, PixelFormat, Transform},
 };
 
 #[cfg(test)]
@@ -377,6 +377,49 @@ pub fn header(data: &[u8]) -> Result<Header> {
     })
 }
 
+/// The colour map as a palette, when one byte indices can name all of it.
+///
+/// A wider map, or one starting past what a byte reaches, is expanded instead.
+fn indexable(header: &Header) -> Option<&ColorMap> {
+    header.color_map.as_ref().filter(|map| {
+        header.raw_bytes_per_pixel == 1
+            && matches!(map.entry_channels, 3 | 4)
+            && map.start + map.bytes.len() / map.entry_size <= 256
+    })
+}
+
+/// Hands the stored indices out beside their table.
+fn indexed(map: &ColorMap, indices: Vec<u8>) -> Result<Pixels> {
+    let end = map.start + map.bytes.len() / map.entry_size;
+    // The same refusal the expanding path makes for a file naming no entry.
+    if indices
+        .iter()
+        .any(|&index| !(map.start..end).contains(&usize::from(index)))
+    {
+        return Err(ImgSeqError::new(
+            "the targa states a colour map index out of range",
+        ));
+    }
+    // Indices count from zero, so entries below the map's start are padding.
+    let mut entries = vec![0; end * map.entry_channels];
+    for (index, entry) in entries
+        .chunks_exact_mut(map.entry_channels)
+        .enumerate()
+        .skip(map.start)
+    {
+        map.expand(index, entry)?;
+    }
+    let format = if map.entry_channels == 4 {
+        PaletteFormat::Rgba8
+    } else {
+        PaletteFormat::Rgb8
+    };
+    Ok(Pixels::Indexed {
+        palette: Palette::new(format, entries)?,
+        indices: indices.into(),
+    })
+}
+
 /// Reads the stored pixels, which is either a copy or a run-length expansion.
 fn stored_pixels(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
     let count = (header.width as usize)
@@ -582,7 +625,11 @@ pub fn image_info_headed(
         width: header.width,
         height: header.height,
         color_type: header.color_type(),
-        original_color_type: header.source(),
+        original_color_type: if indexable(&header).is_some() {
+            SourceColorType::Palette
+        } else {
+            header.source()
+        },
         has_icc_profile: false,
         icc_profile: None,
         dpi: None,
@@ -765,7 +812,7 @@ pub fn stream(info: &ImageInfo) -> Result<Option<DecodedImage>> {
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
-pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let label = info.label_path();
     let open_started = std::time::Instant::now();
     let data = info.source.read_all()?;
@@ -784,6 +831,27 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     }
 
     let read_started = std::time::Instant::now();
+    if demand.preserve_palette
+        && let Some(map) = indexable(&header)
+    {
+        let mut stored =
+            stored_pixels(&header, &data).map_err(|e| image_error("decode", label, e))?;
+        fix_orientation(&header, &mut stored);
+        let pixels = indexed(map, stored).map_err(|e| image_error("decode", label, e))?;
+        return Ok(DecodedImage {
+            width: header.width,
+            height: header.height,
+            format: info.format,
+            transform: info.transform,
+            pixels,
+            timings: DecodeTimings {
+                open,
+                read: read_started.elapsed(),
+                ..DecodeTimings::default()
+            },
+            cicp: None,
+        });
+    }
     // An uncompressed targa's bytes are already what `expand` reads, so the copy
     // into a `stored` buffer is one the picture does not need: it was 0.70 ms of
     // 3.95 on a 3.24 MB file, and `expand` copies the same bytes again straight
@@ -904,28 +972,28 @@ mod tests {
                 37,
                 23,
                 ColorType::Rgb8,
-                SourceColorType::Rgb8,
+                SourceColorType::Palette,
             ),
             (
                 "tga-mapped8-555.tga",
                 37,
                 23,
                 ColorType::Rgba8,
-                SourceColorType::Rgb5x1,
+                SourceColorType::Palette,
             ),
             (
                 "tga-mapped8-555-opaque.tga",
                 37,
                 23,
                 ColorType::Rgb8,
-                SourceColorType::Rgb5x1,
+                SourceColorType::Palette,
             ),
             (
                 "tga-mapped8-555-widened.tga",
                 37,
                 23,
                 ColorType::Rgb8,
-                SourceColorType::Rgb8,
+                SourceColorType::Palette,
             ),
             (
                 "tga-rgb24-rle.tga",
@@ -946,7 +1014,7 @@ mod tests {
                 37,
                 23,
                 ColorType::Rgb8,
-                SourceColorType::Rgb8,
+                SourceColorType::Palette,
             ),
             (
                 "tga-rgb24-topdown.tga",
@@ -981,7 +1049,7 @@ mod tests {
             .expect("read")
             .expect("taken over");
         assert_eq!(info.color_type, ColorType::Rgba8);
-        let decoded = decode(&info).expect("the file decodes");
+        let decoded = decode(&info, Demand::ALL).expect("the file decodes");
         let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
             panic!("a targa hands out one interleaved buffer");
         };
@@ -999,7 +1067,7 @@ mod tests {
         let info = image_info(&fixture(name), true, None)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .unwrap_or_else(|| panic!("{name} is taken over"));
-        let decoded = decode(&info).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let decoded = decode(&info, Demand::ALL).unwrap_or_else(|error| panic!("{name}: {error}"));
         let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
             panic!("a targa hands out one interleaved buffer");
         };
@@ -1054,12 +1122,14 @@ mod tests {
                 &image_info(&fixture(raw), true, None)
                     .expect("read")
                     .expect("taken over"),
+                Demand::ALL,
             )
             .expect("decodes");
             let packed = decode(
                 &image_info(&fixture(encoded), true, None)
                     .expect("read")
                     .expect("taken over"),
+                Demand::ALL,
             )
             .expect("decodes");
             let (Pixels::Interleaved { buffer: a, .. }, Pixels::Interleaved { buffer: b, .. }) =
@@ -1079,6 +1149,7 @@ mod tests {
             &image_info(&fixture("tga-rgb24.tga"), true, None)
                 .expect("read")
                 .expect("taken over"),
+            Demand::ALL,
         )
         .expect("decodes");
         let Pixels::Interleaved { buffer: a, .. } = plain.pixels else {
@@ -1090,6 +1161,7 @@ mod tests {
                 &image_info(&fixture(name), true, None)
                     .expect("read")
                     .expect("taken over"),
+                Demand::ALL,
             )
             .expect("decodes");
             let Pixels::Interleaved { buffer: b, .. } = turned.pixels else {
