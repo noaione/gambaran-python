@@ -139,13 +139,13 @@ struct Image {
     index: usize,
     /// Whether the file's orientation was asked for.
     upright: bool,
-    /// Whether this is the gray or RGB view [`Image::convert`] asked for.
-    converted: bool,
+    /// What [`Image::convert`] asked for: gray or RGB, as `float32` if true.
+    converted: Option<bool>,
     loaded: OnceLock<Loaded>,
 }
 
 impl Image {
-    fn new(segment: Segment, index: usize, upright: bool, converted: bool) -> Self {
+    fn new(segment: Segment, index: usize, upright: bool, converted: Option<bool>) -> Self {
         Self {
             segment,
             index,
@@ -157,7 +157,7 @@ impl Image {
 
     fn kind(&self) -> Kind {
         let info = &self.segment.info;
-        if self.converted {
+        if self.converted.is_some() {
             Kind::Direct
         } else if matches!(
             info.original_color_type,
@@ -203,9 +203,13 @@ impl Image {
             Some(decoder) => decoder.presentation(self.index)?,
             None => gambaran_kerangka::decode(info, demand)?,
         };
-        let picture = if self.converted {
+        let picture = if let Some(float32) = self.converted {
+            let mut raster = Raster::from_decoded(decoded, info.cicp)?;
+            if float32 {
+                raster = raster.into_float()?;
+            }
             Picture {
-                planes: vec![Raster::from_decoded(decoded, info.cicp)?],
+                planes: vec![raster],
                 palette: None,
                 cicp: None,
             }
@@ -321,6 +325,9 @@ impl Image {
     /// Bits per sample; above 8 the samples are 16-bit with the value low.
     #[getter]
     fn bit_depth(&self) -> u8 {
+        if self.converted == Some(true) {
+            return 32;
+        }
         match self.kind() {
             Kind::Palette => 8,
             _ => self.segment.info.format.bits_per_sample() as u8,
@@ -329,7 +336,7 @@ impl Image {
 
     #[getter]
     fn is_float(&self) -> bool {
-        self.segment.info.format.sample_type() == SampleType::Float
+        self.converted == Some(true) || self.segment.info.format.sample_type() == SampleType::Float
     }
 
     /// The embedded ICC profile, if it describes these pixels. Not applied.
@@ -337,7 +344,7 @@ impl Image {
     fn icc_profile<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         let info = &self.segment.info;
         // A CMYK profile says nothing true about the RGB made from those inks.
-        let converted_inks = self.converted
+        let converted_inks = self.converted.is_some()
             && matches!(
                 info.original_color_type,
                 SourceColorType::Cmyk8 | SourceColorType::Cmyk16
@@ -406,11 +413,18 @@ impl Image {
 
     /// This frame as interleaved "L", "LA", "RGB" or "RGBA".
     ///
-    /// CMYK is converted without its profile.
-    fn convert(&self) -> Self {
+    /// With `float32` the samples are floats and integer white is 1.0. CMYK is
+    /// converted without its profile.
+    #[pyo3(signature = (*, float32 = false))]
+    fn convert(&self, float32: bool) -> Self {
         // shortcut: decodes again rather than converting what is loaded, add
         // that when convert() after load() shows up in a profile.
-        Self::new(self.segment.clone(), self.index, self.upright, true)
+        Self::new(
+            self.segment.clone(),
+            self.index,
+            self.upright,
+            Some(float32),
+        )
     }
 
     /// Decodes the pixels now instead of on first use.
@@ -530,7 +544,7 @@ fn open(py: Python<'_>, source: &Bound<'_, PyAny>, apply_orientation: bool) -> P
             )
         })
         .map_err(error)?;
-    Ok(Image::new(segment, 0, apply_orientation, false))
+    Ok(Image::new(segment, 0, apply_orientation, None))
 }
 
 #[pymodule(gil_used = false)]

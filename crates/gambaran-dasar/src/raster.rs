@@ -220,6 +220,38 @@ impl Raster {
         raster.transformed(transform)
     }
 
+    /// The same picture as `f32`, integer white becoming 1.0. A float picture is
+    /// returned as it is, values outside 0 to 1 included.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImgSeqError`] when the wider samples do not fit in memory.
+    pub fn into_float(self) -> Result<Self> {
+        if self.float {
+            return Ok(self);
+        }
+        // shortcut: scales the converted integers, so YUV and CMYK carry that
+        // conversion's rounding; convert in float if resizing needs better.
+        let white = ((1u32 << self.bit_depth) - 1) as f32;
+        let wide = self.bit_depth > 8;
+        let samples = self.data.len() / if wide { 2 } else { 1 };
+        let mut data = buffer(samples.saturating_mul(4))?;
+        for (index, out) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let value = if wide {
+                u16::from_ne_bytes([self.data[index * 2], self.data[index * 2 + 1]])
+            } else {
+                u16::from(self.data[index])
+            };
+            *out = (f32::from(value) / white).to_ne_bytes();
+        }
+        Ok(Self {
+            bit_depth: 32,
+            float: true,
+            data,
+            ..self
+        })
+    }
+
     fn transformed(self, transform: Transform) -> Result<Self> {
         if transform == Transform::IDENTITY {
             return Ok(self);

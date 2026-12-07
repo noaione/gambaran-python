@@ -79,14 +79,15 @@ def test_every_fixture_decodes_as_its_header_says(path: Path):
         assert np.array_equal(looked_up[..., :channels][visible], pixels[..., :channels][visible])
 
 
-@pytest.mark.parametrize("name", ["png", "gif", "bmp", "tiff"])
-def test_palette_matches_pillow(name: str):
+@pytest.mark.parametrize("name", ["png", "gif", "bmp", "tiff", "tga"])
+def test_palette_matches_pillow(name: str, tmp_path: Path):
     source = Image.fromarray(np.arange(48, dtype=np.uint8).reshape(6, 8), "L").convert("P")
-    data = BytesIO()
-    source.save(data, name)
-    image = gambaran.open(data.getvalue())
+    # a path, because a targa has no signature to be recognised by from bytes
+    path = tmp_path / f"palette.{name}"
+    source.save(path)
+    image = gambaran.open(path)
     assert image.mode == "P"
-    expected = np.asarray(Image.open(data).convert("RGB"))
+    expected = np.asarray(Image.open(path).convert("RGB"))
     assert np.array_equal(np.asarray(image.palette)[np.asarray(image)][..., :3], expected)
 
 
@@ -129,6 +130,30 @@ def test_exif_does_not_ask_for_a_second_rotation():
     assert (stored.size, tag(stored)) == ((4, 2), 6)
 
 
+@pytest.mark.parametrize("name", ["alpha-la8.png", "av2-yuv420p10.avif", "tiff-gray32f-ramp.tiff"])
+def test_float_output(name: str):
+    path = FIXTURES / name
+    plain = gambaran.open(path).convert()
+    image = gambaran.open(path).convert(float32=True)
+    pixels = np.asarray(image)
+    assert (pixels.dtype, image.is_float, image.bit_depth) == (np.float32, True, 32)
+    white = 1 if plain.is_float else (1 << plain.bit_depth) - 1
+    assert np.allclose(pixels, np.asarray(plain, np.float32) / white)
+
+
+@pytest.mark.parametrize("alpha", [255, 90])
+def test_lossy_webp_stays_yuv_and_converts_to_the_right_colours(alpha: int):
+    data = BytesIO()
+    mode = "RGB" if alpha == 255 else "RGBA"
+    Image.new(mode, (16, 16), (255, 255, 255, alpha)[: len(mode)]).save(data, "webp", quality=100)
+    image = gambaran.open(data.getvalue())
+    assert (image.mode, image.cicp) == ("YUVA" if alpha < 255 else "YUV", (2, 2, 6, False))
+    # limited range: white is stored as 235 and has to come back as 255
+    assert np.asarray(image.planes[0])[0, 0] == 235
+    pixels = np.asarray(image.convert())[0, 0]
+    assert pixels.tolist() == [255, 255, 255, alpha][: len(mode)]
+
+
 def test_bytes_and_paths_give_the_same_pixels():
     path = FIXTURES / "avif-yuv420p.avif"
     assert gambaran.open(path.read_bytes()).tobytes() == gambaran.open(path).tobytes()
@@ -159,6 +184,16 @@ def test_orientation_can_be_left_alone():
     path = FIXTURES / "orientation-heic-rot-90.heic"
     assert gambaran.open(path).size == (3, 4)
     assert gambaran.open(path, apply_orientation=False).size == (4, 3)
+
+
+def test_rotated_lossy_webp_keeps_its_alpha_plane():
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    data = BytesIO()
+    Image.new("RGBA", (16, 8), (10, 200, 30, 90)).save(data, "webp", quality=100, exif=exif)
+    image = gambaran.open(data.getvalue())
+    assert (image.mode, image.size) == ("YUVA", (8, 16))
+    assert np.array_equal(np.asarray(image.planes[3]), np.full((16, 8), 90, np.uint8))
 
 
 def test_errors():
