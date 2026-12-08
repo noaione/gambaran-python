@@ -12,9 +12,10 @@ anything else speaking the buffer protocol can borrow them without a copy.
 
 > **serik.at image toolkit**
 >
-> this project is part of the `serik.at image toolkit` alongside:
-> - [goresan](https://github.com/noaione/goresan-python)
-> - [lukisan](https://github.com/noaione/lukisan-python)
+> part of the `serik.at image toolkit`:
+> - [gambaran](https://github.com/noaione/gambaran-python) *(this project)* — image decoding, conversion, resizing, colour management, and HDR mapping
+> - [goresan](https://github.com/noaione/goresan-python) — manga page analysis, filtering, and optional Vulkan acceleration
+> - [lukisan](https://github.com/noaione/lukisan-python) — still-image encoding, optimization, and SSIMULACRA2 scoring
 
 ## installation
 
