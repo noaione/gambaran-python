@@ -18,6 +18,7 @@
 - fixed: `Image.dpi` was None for a JPEG that states it only in its JFIF header.
 - `Image.with_planes`, to put processed samples back, YUV included, without
   losing the layout or metadata.
+- `Image.with_palette`, to change a palette's colours and keep its indices.
 - `Image.convert` changes the depth or alpha of `LAB` and `XYZ` images.
 - every page of a multi-page TIFF, by `Image.n_frames` and `Image.frame`.
 - HEIC image sequences.

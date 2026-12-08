@@ -470,6 +470,25 @@ def test_with_planes_keeps_metadata_and_palette():
         indexed.with_planes([np.full((4, 5), 2, np.uint8)])
 
 
+def test_with_palette_changes_only_the_colours():
+    buffer = BytesIO()
+    Image.new("P", (8, 6)).save(buffer, "PNG", dpi=(300, 300))
+    source = gambaran.open(buffer.getvalue())
+    assert source.palette is not None
+    colours = 255 - pixels(source.palette)
+    made = source.with_palette(colours)
+    assert described(made) == described(source)
+    assert made.palette is not None
+    np.testing.assert_array_equal(pixels(made.palette), colours)
+    np.testing.assert_array_equal(pixels(made), pixels(source))
+    with pytest.raises(ValueError, match="shape"):
+        source.with_palette(np.zeros((colours.shape[0] + 1, colours.shape[1]), np.uint8))
+    with pytest.raises(TypeError):
+        source.with_palette(colours.astype(np.uint16))
+    with pytest.raises(ValueError, match="palette"):
+        gambaran.new("L", (2, 2)).with_palette(colours)
+
+
 @pytest.mark.parametrize("mode", ["LAB", "LABA"])
 def test_lab_changes_depth_and_stays_lab(mode: Literal["LAB", "LABA"]):
     array = noise(4, 5, len(mode))

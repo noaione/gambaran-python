@@ -124,6 +124,7 @@ img = gambaran.from_array(model_output)  # uint8, uint16, or float32
 | --- | --- |
 | `from_array(array, mode=None)` / `new(mode, size, color=None)` | create from array (`palette` for `"P"`) or solid colour |
 | `with_planes(planes)` | replace sample planes while keeping layout and metadata |
+| `with_palette(palette)` | replace a `"P"` image's colours, keeping its indices |
 | `merge(images, mode)` / `join(images, direction="horizontal")` | combine channels or stack images |
 | `crop(box)`, `rot(angle)`, `flip(direction)` | zero-conversion on native pixels (mid-chroma crop becomes 4:4:4) |
 | `paste(other, pos, mask=None)`, `embed(...)`, `flatten(bg=None)` | composite, pad (`mirror`/`copy`/`repeat`), or remove alpha |

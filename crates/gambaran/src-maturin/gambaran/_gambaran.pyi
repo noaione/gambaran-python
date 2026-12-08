@@ -836,6 +836,32 @@ class Image(Buffer):
         YUV, keeping them in range is the caller's job.
         """
 
+    def with_palette(self, palette: Buffer) -> Image:
+        """Return a copy of this ``"P"`` image with other colours.
+
+        The indices, mode, size, ICC profile, EXIF and DPI are kept.
+
+        Parameters
+        ----------
+        palette: Buffer
+            ``uint8`` array with the shape of :attr:`palette`. The colours are
+            copied.
+
+        Returns
+        -------
+        :class:`Image`
+            New image with that colour table.
+
+        Raises
+        ------
+        ValueError
+            Not a palette image, or a different shape.
+        TypeError
+            An array that is not ``uint8``.
+        DecodeError
+            Decoding this image failed.
+        """
+
     @property
     def exif(self) -> bytes | None:
         """Raw EXIF bytes from the source file, if any (``None`` for :func:`new`/:func:`from_array`).

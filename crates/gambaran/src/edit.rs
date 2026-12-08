@@ -586,6 +586,28 @@ impl Image {
         self.derived_with(py, layout, made, palette.cloned(), self.icc.clone())
     }
 
+    /// This palette image with other colours: `palette` has the shape of the
+    /// one it replaces. The indices and everything else are kept.
+    fn with_palette(&self, py: Python<'_>, palette: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (layout, planes, old) = self.pixels(py)?;
+        let Some(old) = old else {
+            return Err(invalid("only a palette image has a palette"));
+        };
+        let (samples, shape) = Samples::of(palette)?;
+        let Samples::U8(entries) = samples else {
+            return Err(PyTypeError::new_err("a palette is uint8"));
+        };
+        let wanted = [old.height as usize, old.width as usize];
+        if shape != wanted {
+            return Err(invalid(format!(
+                "a palette of shape {wanted:?} cannot take one of {shape:?}"
+            )));
+        }
+        let table = raster_of(old.width, old.height, old.channels, old.bit_depth, entries);
+        let planes = planes.into_iter().cloned().collect();
+        self.derived_with(py, layout, planes, Some(table), self.icc.clone())
+    }
+
     /// The pixels inside `box` `(left, top, right, bottom)`.
     #[pyo3(signature = (r#box))]
     fn crop(&self, py: Python<'_>, r#box: (i64, i64, i64, i64)) -> PyResult<Self> {
