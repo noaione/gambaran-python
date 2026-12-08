@@ -1,57 +1,64 @@
 # changelog
 
+All notable changes to this project are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/), and the
+project adheres to [Semantic Versioning](https://semver.org/).
+
 ## [Unreleased]
+
+### Added
+
+- **JPEG:** enabled sequential and progressive arithmetic-coded JPEG decoding via
+  `zune-jpeg`'s `arith` feature.
 
 ## [0.0.2] - 2026-12-08
 
 ### Build
 
-- properly build for cp312 ABI3 minimum
+- **Wheels:** run separate `maturin` builds for `3.12`, `3.14t`, and `3.15` on
+  Linux, macOS, and Windows so `cp312-abi3` covers CPython 3.12+ instead of
+  falling back to `cp312-cp312`.
+- **CI:** validate release wheels on CPython 3.13 alongside `3.12`, `3.14t`, and
+  `3.15`, and cache `vcpkg` / pinned `dav1d` native builds.
 
 ## [0.0.1] - 2026-12-08
 
-- first version: `gambaran.open`, lazy decoding, animation frames and the buffer protocol.
-- pixels keep the file's layout (YUV planes, CMYK, palette).
-- `Image.convert(mode, bit_depth=, subsampling=, matrix=, full_range=)` converts
-  between gray, RGB, CMYK and YUV; float gray is mode `F`.
-- `Image.resize`, `Image.thumbnail` and `Image.icc_transform`.
-- `Profile`, to read, build and change ICC profiles; `Image.profile` and
-  `Image.with_profile`.
-- `Transform`, a colour transform made once and applied to many images, with
-  black point compensation and moxcms's options.
-- `LAB` and `XYZ` modes from `icc_transform`.
-- `Image.hasalpha`.
-- `Image.chroma_site`, and `YuvLayout` in `gambaran-dasar` for other extensions
-  to read YUV images.
-- fixed: `Image.dpi` was None for a JPEG that states it only in its JFIF header.
-- `Image.with_planes`, to put processed samples back, YUV included, without
-  losing the layout or metadata.
-- `Image.with_palette`, to change a palette's colours and keep its indices.
-- `Image.convert` changes the depth or alpha of `LAB` and `XYZ` images.
-- every page of a multi-page TIFF, by `Image.n_frames` and `Image.frame`.
-- HEIC image sequences.
-- compressed and tiled palette TIFFs.
-- TIFF with fax G3, Zstandard or LZMA, tiled LZW, planar tiles, and compressed
-  or tiled YCbCr.
-- fixed: TIFF with a reversed bit order (`FillOrder=2`) decoded to wrong pixels.
-- fixed: TIFF with associated alpha handed out premultiplied colour.
-- half float TIFF. signed and 32 bit integer pages are refused when opened.
-- `from_array`, `new`, `merge` and `join`; `Image.crop`, `rot`, `flip`, `lut`,
-  `histogram`, `extrema`, `channel`, `flatten`, `paste` and `embed`.
-- the `area` kernel is now the exact area average.
-- `Image.median`, `Image.quantize`, `Image.palette_bit_depth` and
-  `convert(weights=)`.
-- `Image.tonemap` for HDR, in `rgb`, `yrg` or `jzazbz`, and
-  `Image.content_peak`.
-- gain maps of JPEG, AVIF, HEIC and JPEG XL: `Image.gain_map` and
-  `Image.apply_gain_map`.
-- `open(max_pixels=)` and `open(allow_truncated=)`.
-- `thumbnail` of an unread JPEG, WebP or JPEG 2000 file decodes it at reduced
-  size, unless `linear=True`.
-- decodes use every core; `open(..., threads=)` limits them.
-- chroma is upsampled with spline36: in `convert()`, and in the planes of
-  odd-sized pictures.
-- the decoder crates moved here from `vs-imageseqs`. `libheif` is gone: HEIC is
-  decoded by `hpvcd` and every AVIF by `dav1d`.
-- no longer supported compared with `libheif`: AV1 inside HEIC and
-  HEIC above 12 bits.
+Initial release.
+
+### Added
+
+- **Core loading & buffers:** `gambaran.open` with lazy decoding, zero-copy
+  read-only buffer protocol output, `max_pixels` safety limit,
+  `allow_truncated` for partial PNGs, configurable decoder `threads`, native
+  layout preservation (YUV planes with `chroma_site`, CMYK, palette), and
+  `ImageLayout` / `YuvLayout` in `gambaran-dasar` for external Rust extensions.
+- **Formats & animations:** PNG/APNG, JPEG, JPEG XL, WebP, GIF, TIFF (multi-page
+  via `n_frames`/`frame`, half-float, fax G3, Zstandard, LZMA, tiled LZW,
+  planar tiles, compressed/tiled palettes, and compressed/tiled YCbCr), AVIF via
+  `dav1d`, HEIC stills and sequences via `hpvcd`, JPEG 2000, OpenEXR, Radiance
+  HDR, BMP, ICO, TGA, DDS, PNM, farbfeld, and QOI.
+- **Conversion, resizing & editing:** `Image.convert` (gray/`F`, RGB, CMYK,
+  YUV, `LAB`/`XYZ` depth and alpha, custom luma `weights`), `Image.resize` (with
+  exact `area` averaging), `Image.thumbnail` (reduced-size decoding for JPEG,
+  WebP, and JPEG 2000 unless `linear=True`), spline36 chroma upsampling,
+  `from_array`, `new`, `merge`, `join`, `crop`, `rot`, `flip`, `lut`,
+  `histogram`, `extrema`, `channel`, `hasalpha`, `flatten`, `paste`, `embed`,
+  `median`, `quantize`, `palette_bit_depth`, `with_planes`, and `with_palette`.
+- **Colour management & HDR:** `Image.icc_transform`, reusable `Transform`,
+  `Profile` (`Image.profile`, `Image.with_profile`), `LAB`/`XYZ` modes,
+  `Image.tonemap` (`rgb`, `yrg`, `jzazbz`) with `content_peak`, and ISO
+  21496-1 / Ultra HDR gain maps (`Image.gain_map`, `Image.apply_gain_map`) for
+  JPEG, AVIF, HEIC, and JPEG XL.
+
+### Fixed
+
+- Read `Image.dpi` when a JPEG only states density in its JFIF header.
+- Decode TIFFs with reversed bit order (`FillOrder=2`) accurately and divide
+  associated alpha out of colour channels.
+
+### Notes
+
+- Signed and 32-bit integer TIFF pages are refused on open.
+- Decoder crates migrated from `vs-imageseqs`, replacing `libheif` with `hpvcd`
+  for HEIC and `dav1d` for all AVIF decoding; AV1 inside HEIC and HEIC depths
+  above 12 bits are not supported.

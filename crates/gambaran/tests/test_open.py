@@ -92,6 +92,14 @@ def test_palette_matches_pillow(name: str, tmp_path: Path):
     assert np.array_equal(np.asarray(image.palette)[np.asarray(image)][..., :3], expected)
 
 
+@pytest.mark.parametrize("name", ["jpeg-arith.jpg", "jpeg-arith-progressive.jpg"])
+def test_arithmetic_jpeg_matches_huffman(name: str):
+    reference = gambaran.open(FIXTURES / "jpeg-arith-reference.jpg")
+    image = gambaran.open(FIXTURES / name)
+    assert (image.mode, image.size) == (reference.mode, reference.size)
+    np.testing.assert_array_equal(np.asarray(image), np.asarray(reference))
+
+
 @pytest.mark.parametrize("name", ["jpeg", "tiff"])
 def test_cmyk_stays_cmyk(name: str):
     inks = np.full((8, 8, 4), (10, 80, 160, 30), np.uint8)

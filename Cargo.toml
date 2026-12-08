@@ -85,6 +85,7 @@ zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "71ddd
     "std",
     "neon",
     "x86",
+    "arith"
 ] }
 gif = { version = "0.14.2", default-features = false, features = ["std"] }
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
