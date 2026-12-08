@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.0.1] - 2026-12-08
+
 - first version: `gambaran.open`, lazy decoding, animation frames and the buffer protocol.
 - pixels keep the file's layout (YUV planes, CMYK, palette).
 - `Image.convert(mode, bit_depth=, subsampling=, matrix=, full_range=)` converts
