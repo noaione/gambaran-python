@@ -9,7 +9,7 @@ rust-version.workspace = true
 description = "Image and animated sequence decoders for gambaran-dasar"
 
 [dependencies]
-gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.1" }
+gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.2" }
 tiff.workspace = true
 weezl.workspace = true
 flate2.workspace = true
@@ -30,4 +30,4 @@ qoi.workspace = true
 wpd.workspace = true
 
 [dev-dependencies]
-gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.1", features = ["test-counters"] }
+gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.2", features = ["test-counters"] }

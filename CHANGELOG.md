@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-08
+
+### Build
+
+- properly build for cp312 ABI3 minimum
+
 ## [0.0.1] - 2026-12-08
 
 - first version: `gambaran.open`, lazy decoding, animation frames and the buffer protocol.

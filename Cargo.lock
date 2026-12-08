@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "gambaran"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "gainforge",
  "gambaran-dasar",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "gambaran-dasar"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "pyo3",
  "thiserror",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "gambaran-kerangka"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "dav1d",
  "exr",
