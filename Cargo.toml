@@ -62,7 +62,7 @@ lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std", 
 hayro-ccitt = "0.6.0"
 exr = "1.74.3"
 # HEIC (HEVC) stills
-hpvcd = { git = "https://github.com/awxkee/hpvcd.git", rev = "01f3e740241275f2b7fb154d0f86672811bc9a40", default-features = false, features = [
+hpvcd = { version = "0.3.8", default-features = false, features = [
     "avx",
     "sse",
     "neon",

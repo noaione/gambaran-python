@@ -11,6 +11,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **JPEG:** enabled sequential and progressive arithmetic-coded JPEG decoding via
   `zune-jpeg`'s `arith` feature.
 
+### Build
+
+- **HEIC**: Bump hpvcd to `0.3.8` which contains the alpha bugfix
+
 ## [0.0.2] - 2026-12-08
 
 ### Build

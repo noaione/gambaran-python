@@ -396,8 +396,9 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hpvcd"
-version = "0.3.7"
-source = "git+https://github.com/awxkee/hpvcd.git?rev=01f3e740241275f2b7fb154d0f86672811bc9a40#01f3e740241275f2b7fb154d0f86672811bc9a40"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c6db2b91da1e7d094cdd265af99cb0c83194b32211b5557deb9aae9d909eb83"
 
 [[package]]
 name = "hybrid-array"
