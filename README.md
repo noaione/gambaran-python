@@ -1,352 +1,215 @@
 # gambaran
 
-fast image loading for Python. pixels come out as ordinary read-only buffers, so
-NumPy, `lukisan` and anything else that speaks the buffer protocol can use them
-without a copy.
+![rust powered](https://img.shields.io/badge/_-rust_powered-%23F74C00?logo=rust&labelColor=%23000)
+![python minimum](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fnoaione%2Fgambaran-python%2Frefs%2Fheads%2Fmaster%2Fcrates%2Fgambaran%2Fpyproject.toml)
+![version](https://img.shields.io/endpoint?url=https%3A%2F%2Fpypi.serik.at%2Fapi%2Fbadges%2Fversion%2Fgambaran)
+[![License](https://img.shields.io/github/license/noaione/gambaran-python)](https://github.com/noaione/gambaran-python/blob/master/LICENSE)
+[![CI](https://github.com/noaione/gambaran-python/actions/workflows/ci.yml/badge.svg)](https://github.com/noaione/gambaran-python/actions/workflows/ci.yml)
+
+fast image loading, conversion, resizing, and colour management for Python.
+pixels are exposed as read-only buffers, so NumPy, `goresan`, `lukisan`, and
+anything else speaking the buffer protocol can borrow them without a copy.
+
+> **serik.at image toolkit**
+>
+> this project is part of the `serik.at image toolkit` alongside:
+> - [goresan](https://github.com/noaione/goresan-python)
+> - [lukisan](https://github.com/noaione/lukisan-python)
+
+## installation
+
+`gambaran` requires Python 3.12 or newer (including free-threaded CPython 3.14t
+and 3.15+) and is published to the [serik.at package index](https://pypi.serik.at/simple/):
+
+```sh
+pip install --index-url https://pypi.serik.at/simple/ gambaran
+```
+
+prebuilt wheels are provided for Linux `x86_64` (glibc and musl), macOS `arm64`,
+and Windows `x64`.
 
 ## quickstart
 
 ```python
 import numpy as np
-
 import gambaran
 
-image = gambaran.open("page.png")  # a path or bytes; only the header is read
+image = gambaran.open("page.png")  # path or bytes; reads header only
 print(image.size, image.mode, image.bit_depth)
 
 if image.mode in ("YUV", "YUVA"):
-    planes = [np.asarray(plane) for plane in image.planes]  # Y, U, V and any alpha
+    planes = [np.asarray(p) for p in image.planes]  # Y, U, V (+ alpha)
 else:
-    pixels = np.asarray(image)  # decodes now; read-only
+    pixels = np.asarray(image)  # decodes on access; read-only
 
-rgb = np.asarray(image.convert())  # gray or RGB(A), whatever the file holds
-floats = np.asarray(image.convert(bit_depth=32))  # same, 0.0 to 1.0
+rgb = np.asarray(image.convert())  # gray or RGB(A), matching source
+floats = np.asarray(image.convert(bit_depth=32))  # 0.0 to 1.0
 
-for index in range(image.n_frames):
-    frame = image.frame(index)
+for i in range(image.n_frames):
+    frame = image.frame(i)
     print(frame.duration, len(frame.tobytes()))
 ```
 
-the pages of a multi-page TIFF are counted and read the same way. each page has
-its own size and mode, no `duration`, and `is_animated` stays false.
+multi-page TIFFs iterate through `n_frames` and `frame(i)` the same way, with
+per-page size and mode, no `duration`, and `is_animated=False`.
 
-## modes
+## formats and modes
 
-pixels come out the way the file holds them until you ask for something else.
+**formats:** PNG/APNG, JPEG, JPEG XL, WebP, GIF, TIFF, AVIF (AV1 and AV2), HEIC,
+JPEG 2000, OpenEXR, Radiance HDR, BMP, ICO, TGA, DDS, PNM, farbfeld, and QOI.
+animations: APNG, GIF, WebP, JPEG XL, AVIF, and HEIC sequences. HEIC uses
+[hpvcd](https://github.com/awxkee/hpvcd) (no AV1-in-HEIC or depths above 12 bits).
 
-| mode | what you get |
+**threads:** decoding uses all cores by default (`threads=-1`); pass `threads=1..256`
+to `open()` for JXL, AVIF, HEIC, and WebP (OpenEXR uses its own pool).
+
+pixels keep the file's layout until you call `convert()`:
+
+| mode | layout |
 | --- | --- |
-| `L`, `LA`, `RGB`, `RGBA` | one `(height, width, channels)` buffer |
+| `L`, `LA`, `RGB`, `RGBA` | `(height, width, channels)` buffer |
 | `F` | float gray, `(height, width)` |
-| `CMYK`, `CMYKA` | the inks, 0 meaning none (JPEG, TIFF) |
-| `P` | `(height, width)` indices and `image.palette` (PNG, GIF, BMP, TGA, TIFF, JPEG 2000) |
-| `YUV`, `YUVA` | `image.planes`, plus `image.subsampling` and `image.cicp` (AVIF, HEIC, lossy WebP, YCbCr TIFF, JPEG 2000) |
+| `CMYK`, `CMYKA` | inks, 0 meaning none (JPEG, TIFF) |
+| `P` | `(height, width)` indices and `image.palette` |
+| `YUV`, `YUVA` | `image.planes`, `image.subsampling`, and `image.cicp` |
 
-- `planes` stay subsampled, except that an odd size is upsampled to 4:4:4.
-  converting out of YUV upsamples any chroma. both use spline36.
-- JPEG is handed out as RGB, as is a TIFF whose YCbCr matrix has no standard
-  code. animation frames of palette and WebP files are composed into RGBA.
-- above 8 bits the samples are `uint16` with the value in the low bits
-  (a 10-bit white is 1023). float images are `float32`.
-- the file's orientation is applied unless you pass `apply_orientation=False`.
-  `exif` is adjusted to match, so saving it does not rotate twice.
-- `icc_profile`, `exif` and `dpi` are passed through. the profile is applied
-  only when you ask (`icc_transform`, `thumbnail`); `convert()` between gray,
-  RGB and CMYK drops it.
-- for anything more with metadata (XMP, JPEG XL and HEIF EXIF, writing,
-  stripping), use [prasasti-gambar](https://github.com/noaione/prasasti-gambar).
-- failures raise `gambaran.DecodeError`; file system errors raise `OSError`.
-- for input you do not trust, `open(source, max_pixels=100_000_000)` refuses a
-  larger picture before decoding it. `allow_truncated=True` loads what a cut-off
-  PNG still holds.
+- `planes` keep source subsampling (odd sizes upsample to 4:4:4); converting out
+  of YUV upsamples chroma via spline36.
+- JPEG and non-standard YCbCr TIFFs decode to RGB; animated palette and WebP
+  frames compose to RGBA.
+- >8-bit integers are `uint16` in the low bits (10-bit white = `1023`); floats
+  are `float32`.
+- orientation is applied by default (`apply_orientation=False` to skip), with
+  `exif` updated to match.
+- `icc_profile`, `exif`, and `dpi` pass through untouched; for full metadata
+  editing (XMP, writing, stripping), use [prasasti-gambar](https://github.com/noaione/prasasti-gambar).
+- failures raise `gambaran.DecodeError` (I/O raises `OSError`). pass
+  `max_pixels` to guard untrusted inputs, or `allow_truncated=True` for partial PNGs.
 
-## converting
-
-`convert()` returns a new image. what you leave out is kept from the source.
+## converting and resizing
 
 ```python
-image.convert()  # gray or RGB(A), whatever the file holds
+image.convert()  # gray or RGB(A), matching source
 image.convert("RGB", bit_depth=16)
 image.convert("F")  # float gray; bit_depth=32 makes any mode float
-image.convert("CMYK")
 image.convert("YUV", subsampling="4:2:0", bit_depth=10, matrix="bt709", full_range=False)
-```
 
-- modes: `L`, `LA`, `F`, `RGB`, `RGBA`, `CMYK`, `CMYKA`, `YUV`, `YUVA`. not `P`,
-  which needs a palette chosen first.
-- depths: 8, 10, 12, 16 and 32 (float, integer white at 1.0). YUV is 8, 10 or 12.
-- `matrix` is `bt601`, `bt709` or `bt2020`. YUV to YUV with the same matrix does
-  not go through RGB.
-- an odd width or height cannot be subsampled and stays 4:4:4.
-- CMYK is converted with a plain formula, without a profile.
-- chroma is upsampled with spline36 and downsampled by averaging.
-
-## resizing
-
-```python
 image.resize((800, 600))
-image.hasalpha()  # as in vips
-image.resize(scale=0.5, kernel="spline36")
-image.resize((800, 600), linear=True)  # filter light, not encoded values
-image.thumbnail((256, 256))  # fits inside, never enlarges
-image.thumbnail((256, 256), crop=True)  # fills the box
+image.resize(scale=0.5, kernel="spline36", linear=True)
+image.thumbnail((256, 256), crop=False)  # fits box without enlarging; outputs sRGB/gray
 ```
 
-- every mode and depth resizes, and keeps its layout: YUV planes stay planes and
-  CMYK stays CMYK. a palette is expanded to RGB(A) first.
-- kernels: every one `pic-scale` has, under its own name, `lanczos3` by default:
-  `bilinear`, `nearest`, `cubic`, `mitchell-netravalli`, `catmull-rom`,
-  `hermite`, `bspline`, `hann`, `bicubic`, `hamming`, `hanning`, `ewa-
-  hanning`, `blackman`, `ewa-blackman`, `welch`, `quadric`, `ewa-quadric`,
-  `gaussian`, `sphinx`, `bartlett`, `robidoux`, `ewa-robidoux`, `robidoux-
-  sharp`, `ewa-robidoux-sharp`, `spline16`, `spline36`, `spline64`, `kaiser`,
-  `bartlett-hann`, `box`, `bohman`, `lanczos2`, `lanczos3`, `lanczos4`,
-  `lanczos5`, `lanczos6`, `lanczos2-jinc`, `lanczos3-jinc`, `lanczos4-jinc`,
-  `lanczos5-jinc`, `lanczos6-jinc`, `ewa-lanczos3`, `ginseng`, `ewa-ginseng`,
-  `ewa-lanczos-sharp`, `ewa-lanczos4-sharpest`, `ewa-lanczos-soft`, `haasn-
-  soft`, `lagrange2`, `lagrange3`, `ewa-mitchell-netravalli`, `ewa-catmull-
-  rom`, `area`.
-  `linear` and `mitchell` also work.
-- `area` is the exact area average. `box` is `pic-scale`'s own, whose window
-  spans twice the scale, so it blurs more than Pillow's `BOX`.
-- alpha is premultiplied while filtering, except in YUV planes and CMYK.
-- `linear=True` uses the file's sRGB, PQ or HLG curve. it does nothing for CMYK.
-- `thumbnail` returns gray or RGB(A), converted to sRGB if the file is in
-  something else. it decodes the whole picture first.
+- **converting:** supports `L`, `LA`, `F`, `RGB`, `RGBA`, `CMYK`, `CMYKA`, `YUV`,
+  `YUVA` (for `P`, use `quantize()`). depths are `8`, `10`, `12`, `16`, and `32`
+  (float, white at `1.0`); YUV supports `8`, `10`, `12` with `bt601`/`bt709`/`bt2020`.
+  YUV-to-YUV with the same matrix skips RGB, odd dimensions stay 4:4:4, and CMYK
+  converts via plain formula without a profile.
+- **resizing:** preserves mode and layout (YUV stays planar, CMYK stays CMYK; `P`
+  expands to RGB(A)). exposes every [pic-scale](https://github.com/awxkee/pic-scale)
+  kernel (`lanczos3` default; `linear` and `mitchell` aliases work) plus exact
+  `area` averaging (`pic-scale`'s `box` spans 2x scale). premultiplies alpha
+  except in YUV and CMYKA; `linear=True` uses the file's sRGB, PQ, or HLG curve.
 
-## making and editing images
+## editing
 
-every operation returns a new image; none changes one.
+every operation returns a new immutable `Image`:
 
 ```python
-page = gambaran.open("page.png")
-canvas = gambaran.new("L", (page.width * 2, page.height), 255)
-canvas = canvas.paste(page, (page.width, 0))
-
-array = gambaran.from_array(model_output)  # uint8, uint16 or float32
-trimmed = page.crop((10, 10, page.width - 10, page.height - 10))
-levels = page.convert("L").lut([min(255, v * 5 // 4) for v in range(256)])
+canvas = gambaran.new("L", (page.width * 2, page.height), 255).paste(page, (page.width, 0))
+img = gambaran.from_array(model_output)  # uint8, uint16, or float32
 ```
 
-| call | what it does |
+| call | summary |
 | --- | --- |
-| `gambaran.from_array(array, mode=None)` | an image of an array's samples, copied. `"P"` takes a `palette`. |
-| `image.with_planes(planes)` | the same image with other samples, one array per plane; layout and metadata are kept. |
-| `gambaran.new(mode, size, color=None)` | one colour, black when not given. |
-| `gambaran.merge(images, mode)` | single channel images as the channels of one. |
-| `gambaran.join(images, direction="horizontal")` | side by side or stacked, gray widening to colour. |
-| `crop(box)`, `rot(angle)`, `flip(direction)` | `box` is `(left, top, right, bottom)`, angles are clockwise. |
-| `lut(table)` | levels, curves, posterize. one table skips alpha. |
-| `histogram()`, `extrema()` | as Pillow's `histogram` and `getextrema`. |
-| `channel(which)` | an index or a letter such as `"A"` or `"K"`. |
-| `flatten(background=None)` | alpha laid over a colour, white by default. |
-| `paste(other, position, mask=None)` | `other` over this image, in this image's mode. |
-| `embed(x, y, width, height, extend=...)` | a larger canvas, as in vips: `"mirror"`, `"copy"`, `"repeat"` and more. |
-| `median(size=3)` | edges repeated, as Pillow's `MedianFilter`. |
-| `quantize(palette=None, colors=None)` | a `"P"` image, Floyd-Steinberg unless `dither=None`. |
-| `convert("L", weights=(r, g, b))` | other luma weights than Pillow's BT.601. |
+| `from_array(array, mode=None)` / `new(mode, size, color=None)` | create from array (`palette` for `"P"`) or solid colour |
+| `with_planes(planes)` | replace sample planes while keeping layout and metadata |
+| `merge(images, mode)` / `join(images, direction="horizontal")` | combine channels or stack images |
+| `crop(box)`, `rot(angle)`, `flip(direction)` | zero-conversion on native pixels (mid-chroma crop becomes 4:4:4) |
+| `paste(other, pos, mask=None)`, `embed(...)`, `flatten(bg=None)` | composite, pad (`mirror`/`copy`/`repeat`), or remove alpha |
+| `lut(table)`, `median(size=3)`, `quantize(...)` | tone tables, median filter, palette quantization |
+| `channel(which)`, `histogram()`, `extrema()` | extract channel (`"A"`, `"K"`, index) and stats |
 
-`crop`, `rot`, `flip`, `histogram` and `extrema` work on pixels as they are, so
-YUV stays YUV and a palette stays indices. the rest expand those to RGB first. a
-crop between chroma samples makes the picture 4:4:4.
+## colour management and HDR
 
-### levels and posterize
-
-[`genga-panel`](https://github.com/noaione/genga-python) does the manga page
-work: auto levels, gray shades, posterize and deblur. images and YUV planes go
-straight in, and `from_array` takes what comes back.
+ICC transforms run via [moxcms](https://github.com/awxkee/moxcms) and HDR tone
+mapping via [gainforge](https://github.com/awxkee/gainforge). built-in profiles:
+`srgb`, `display-p3`, `display-p3-pq`, `dci-p3`, `adobe-rgb`, `prophoto`,
+`bt2020`, `bt2020-pq`, `bt2020-hlg`, `aces2065-1`, `acescg`, `lab`, and `gray`.
 
 ```python
-from genga_panel import levels, peaks, posterize
+image.icc_transform("display-p3", intent="perceptual", black_point_compensation=True)
+
+# reuse a transform across many images
+to_p3 = gambaran.Transform("srgb", "display-p3", intent="perceptual")
+results = [to_p3.apply(img) for img in images]
+
+# inspect, build, or attach profiles
+mine = gambaran.Profile.rgb("display-p3", white_point="d65", transfer=2.2)
+image.with_profile(mine)
+
+# HDR tone mapping and ISO 21496-1 / Ultra HDR gain maps
+sdr = gambaran.open("hdr.avif").tonemap("display-p3", method="aces", exposure=1.2)
+photo = gambaran.open("photo.jpg")
+if photo.gain_map is not None:
+    sdr = photo.apply_gain_map(headroom=2.0).tonemap()
+```
+
+- source profiles resolve from `input_profile` -> embedded `icc_profile` ->
+  CICP -> sRGB (linear for float files). CMYK, Lab, and XYZ require a profile.
+- `icc_transform` and `Transform` accept `intent`, `black_point_compensation`,
+  `interpolation`, `high_precision`, `fixed_point`, `use_cicp`, and `extended_range`.
+- LUT profiles (e.g. CMYK printers) can be read and applied, not modified or
+  rebuilt; 5+ ink profiles are unsupported.
+- `tonemap()` maps PQ, HLG, and linear float light (`1.0` = 203 cd/m²) to 16-bit
+  SDR using `space` `"rgb"`, `"yrg"`, or `"jzazbz"`.
+
+## using with `goresan` and `lukisan`
+
+`gambaran` images pass directly into `goresan` filters and `lukisan` encoders
+without copying pixel buffers:
+
+```python
+import gambaran
+from goresan import levels, peaks, posterize
+from lukisan import png
 
 page = gambaran.open("page.png").convert("L")
 leveled = levels.apply(page, stats=peaks.analyze(page), auto_gamma=True)
-reduced = gambaran.from_array(posterize.apply(leveled, bits=4))
-```
+reduced = posterize.apply(leveled, bits=4)
 
-## colour management
-
-```python
-image.icc_transform("srgb")
-image.icc_transform("display-p3", intent="perceptual")
-image.icc_transform(Path("printer.icc").read_bytes())
-cmyk.icc_transform("srgb", input_profile=Path("coated.icc").read_bytes())
-```
-
-- a profile is a name, the bytes of an ICC file or a `gambaran.Profile`.
-- built in: `srgb`, `display-p3`, `display-p3-pq`, `dci-p3`, `adobe-rgb`,
-  `prophoto`, `bt2020`, `bt2020-pq`, `bt2020-hlg`, `aces2065-1`, `acescg`,
-  `lab` and `gray`.
-- pixels are read as `input_profile`, else the embedded profile, else what the
-  file's CICP codes say, else sRGB (linear for float files). CMYK, Lab and XYZ
-  need a profile.
-- the mode follows the target profile, depth and alpha stay, and the new profile
-  is what `icc_profile` returns. Lab and XYZ profiles give `LAB(A)` and
-  `XYZ(A)`, which resize but only convert through `icc_transform`.
-- XYZ is linear, so keep it at 16 bits or float: 8 bits lose the shadows.
-- [moxcms](https://github.com/awxkee/moxcms) does the maths, resizing is
-  [pic-scale](https://github.com/awxkee/pic-scale).
-
-options, shared by `icc_transform` and `Transform`:
-
-| option | default | |
-| --- | --- | --- |
-| `intent` | `"relative"` | or `perceptual`, `saturation`, `absolute` |
-| `black_point_compensation` | `False` | as in LittleCMS; ignored for `absolute` |
-| `interpolation` | `"tetrahedral"` | or `linear`, `pyramid`, `prism`, for table profiles |
-| `high_precision` | `False` | finer table weights |
-| `fixed_point` | `True` | faster integer maths |
-| `use_cicp` | `True` | use a profile's colour codes for its curve |
-| `extended_range` | `False` | keep float values outside 0 to 1 between matrix profiles |
-
-for many images, build the transform once:
-
-```python
-to_p3 = gambaran.Transform("srgb", "display-p3", intent="perceptual")
-results = [to_p3.apply(image) for image in images]
-```
-
-`apply` reads every image as the source profile, whatever the image says. there
-is no HDR tone mapping, and no support for profiles of 5 or more inks, which
-`moxcms` cannot convert.
-
-### profiles
-
-```python
-profile = image.profile or gambaran.Profile("srgb")
-profile.primaries, profile.white_point, profile.transfer  # xy pairs and the curve
-mine = gambaran.Profile.rgb(
-    ((0.68, 0.32), (0.265, 0.69), (0.15, 0.06)), white_point="d65", transfer=2.2
-)
-gambaran.Profile.gray(1.8)
-brighter = profile.replace(transfer=2.0, description="mine")
-
-image.icc_transform(mine)  # convert the pixels into it
-image.with_profile(mine)  # say the pixels already are in it
-Path("mine.icc").write_bytes(mine.tobytes())
-```
-
-- primaries are three xy pairs or a name: `srgb`, `bt709`, `bt470m`, `bt470bg`,
-  `bt601`, `smpte240`, `film`, `bt2020`, `xyz`, `smpte431`, `dci-p3`,
-  `display-p3`, `smpte432`, `ebu3213`, `adobe-rgb`, `prophoto`, `aces2065-1`,
-  `acescg`. a white point is an xy pair, `"d65"` or `"d50"`.
-- a transfer is a name (`bt709`, `bt470m`, `bt470bg`, `bt601`, `smpte240`,
-  `linear`, `log100`, `log100-sqrt10`, `iec61966-2-4`, `bt1361`, `srgb`,
-  `bt2020-10`, `bt2020-12`, `pq`, `smpte428`, `hlg`), a gamma, the 1, 3, 4, 5 or
-  7 terms of an ICC parametric curve, or a table of 8 or more linear values from
-  0 to 1. `transfers=(red, green, blue)` gives each channel its own.
-- `Profile.from_cicp(9, 16)` makes one from H.273 codes, and `profile.cicp`
-  returns the codes a profile carries.
-- profiles built from lookup tables (CMYK printers, for example) can be read and
-  applied but not changed: rewriting them would not keep the tables intact.
-
-## saving with lukisan
-
-an interleaved image is a buffer `lukisan` can borrow without a copy:
-
-```python
-from lukisan import png
-
-picture = gambaran.open("page.avif").convert()
 data = png.encode(
-    picture,
-    picture.width,
-    picture.height,
-    format={"L": "gray", "LA": "graya", "RGB": "rgb", "RGBA": "rgba"}[picture.mode],
-    bit_depth=8 if picture.bit_depth == 8 else 16,
-    icc_profile=picture.icc_profile,
-    exif=picture.exif,
+    reduced,
+    reduced.width,
+    reduced.height,
+    format="gray",
+    bit_depth=8,
+    icc_profile=reduced.icc_profile,
 )
 ```
 
-samples of 10 and 12 bits keep their value, so pick an encoder format that says
-so (`lukisan.jxl` has `rgb10` and `rgb12`); a 16-bit PNG would look dark.
-
-a palette image goes in as its indices and its colours:
-
-```python
-page = gambaran.open("page.png").convert("L").quantize([0, 85, 170, 255])
-data = png.encode(
-    page, page.width, page.height,
-    format="indexed", bit_depth=2, palette=bytes(page.palette),
-)
-```
-
-## HDR
-
-`tonemap()` brings PQ, HLG and linear float pictures into an SDR profile, by
-[gainforge](https://github.com/awxkee/gainforge).
-
-```python
-image = gambaran.open("hdr.avif")
-sdr = image.tonemap()  # ITU-R BT.2408 into sRGB
-sdr = image.tonemap("display-p3", method="aces", exposure=1.2)
-```
-
-`content_peak` (cd/m²) defaults to what the file states (`image.content_peak`),
-else 1000. float samples are light with 1.0 at SDR white, 203 cd/m², and come
-out at 16 bits.
-
-`space` is what the curve is given: `"rgb"` (the default) the linear channels,
-`"yrg"` only the luminance, so the ratios between channels stay, and `"jzazbz"`
-only the perceived lightness. some curves, `bt2408` among them, already work from
-luminance, so `rgb` and `yrg` agree for those. `method="agx-custom"` takes `look={"slope": ..., "power":
-..., "saturation": ..., "offset": ...}`.
-
-### gain maps
-
-Ultra HDR JPEG, and AVIF, HEIC and JPEG XL with an ISO 21496-1 gain map, open as
-their base picture. the map is there when you ask.
-
-```python
-image = gambaran.open("photo.jpg")
-image.gain_map  # None, or the map picture and its numbers
-hdr = image.apply_gain_map()  # linear float, 1.0 is SDR white
-hdr = image.apply_gain_map(headroom=2.0)  # for a display twice as bright
-sdr = hdr.tonemap()
-```
-
-## threads
-
-a decode uses every core by default (`threads=-1`). `gambaran.open(path,
-threads=2)` limits it to a count from 1 to 256, which is worth doing when you
-decode many images at once from your own threads.
-
-JPEG XL, AVIF, HEIC and WebP follow it. OpenEXR uses its own pool and ignores
-it. everything else is single-threaded.
-
-## formats
-
-PNG/APNG, JPEG, JPEG XL, WebP, GIF, TIFF, AVIF (AV1 and AV2), HEIC, JPEG 2000,
-OpenEXR, Radiance HDR, BMP, ICO, TGA, DDS, PNM, farbfeld and QOI. animations:
-APNG, GIF, WebP, JPEG XL, AVIF and HEIC sequences.
-
-limits:
-
-- HEIC is decoded by [hpvcd](https://github.com/awxkee/hpvcd), which is young.
-  AV1 inside HEIC and depths above 12 bits are not supported.
+for 10- and 12-bit images, pick an encoder format that matches the bit depth
+(such as `lukisan.jxl` with `rgb10`/`rgb12`); a 16-bit PNG expects full 16-bit
+range.
 
 ## building from source
 
-needs Rust 1.95 or newer, Python 3.12 or newer, [dav1d](https://code.videolan.org/videolan/dav1d)
-discoverable through `pkg-config`, and `nasm` on x86-64. x86-64 builds require AVX2.
+requires Rust 1.95+, Python 3.12+, [dav1d](https://code.videolan.org/videolan/dav1d)
+discoverable via `pkg-config`, and `nasm` on x86-64 (x86-64 builds require AVX2).
+`tools/build-dav1d.sh` (Linux/macOS) and `tools/setup-windows.ps1` (Windows)
+provide the pinned `dav1d`.
 
-wheels bundle a pinned `dav1d`: `tools/build-dav1d.sh` builds it on Linux and
-macOS, and `tools/setup-windows.ps1` installs it with vcpkg.
-
-```console
-uv venv .venv
+```sh
+uv venv .venv --python 3.12
 uv pip install --python .venv maturin pytest numpy
 cd crates/gambaran
 ../../.venv/bin/maturin develop --release
 ../../.venv/bin/python -m pytest -q
 ```
 
-## using gambaran images from another extension
+## rust extension interop
 
-enable the `python` feature of `gambaran-dasar` and extract the layout, then
-borrow the pixels from the same object. palette and YUV images are refused with a
-message asking for `convert()`:
+enable the `python` feature on `gambaran-dasar` to extract `ImageLayout` and
+borrow pixels from a `gambaran.Image` (rejects `P` and `YUV`):
 
 ```rust
 use gambaran_dasar::python::ImageLayout;
@@ -357,4 +220,4 @@ let pixels = pyo3::buffer::PyBuffer::<u8>::get(&image)?;
 
 ## license
 
-MPL-2.0.
+licensed under [MPL-2.0](https://github.com/noaione/gambaran-python/blob/master/LICENSE).
