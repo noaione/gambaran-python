@@ -71,8 +71,8 @@ jobs:
   #   cp312-abi3        3.12+ with the GIL (stable ABI)
   #   cp314-cp314t      the free-threaded 3.14 build, which has no stable ABI
   #   cp315-abi3.abi3t  3.15+, GIL-enabled and free-threaded (PEP 803)
-  # maturin picks one stable ABI flavour per invocation, so each interpreter
-  # needs its own build call.
+  # maturin picks the flavour from the interpreter it is pointed at, so each one
+  # needs its own invocation.
   wheel-linux:
     name: wheel ${{ matrix.target.name }} (python ${{ matrix.python }})
     needs: tests
@@ -121,15 +121,16 @@ jobs:
           if-no-files-found: error
 
   wheel-native:
-    name: wheel ${{ matrix.target.name }}
+    name: wheel ${{ matrix.target.name }} (python ${{ matrix.python }})
     needs: tests
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
       matrix:
         target:
-          - { name: macos-arm64, runner: macos-26 }
-          - { name: windows-x64, runner: windows-2025 }
+          - { name: macos-arm64, runner: macos-26, triple: aarch64-apple-darwin }
+          - { name: windows-x64, runner: windows-2025, triple: x86_64-pc-windows-msvc }
+        python: ["3.12", "3.14t", "3.15"]
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
 
@@ -139,6 +140,8 @@ jobs:
 
       - name: set up rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target.triple }}
 
       - name: cache rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -151,25 +154,24 @@ jobs:
         with:
           pinned-dav1d: "true"
 
-      - name: build the wheels
+      - name: build the wheel
         shell: bash
         run: |
           # git bash has a unix `link` ahead of msvc's, which sits next to cl.
           if [ "$RUNNER_OS" = "Windows" ]; then PATH="$(dirname "$(which cl)"):$PATH"; fi
-          uv python install 3.12 3.14t 3.15
+          uv python install ${{ matrix.python }}
           cd crates/gambaran
-          # maturin picks one stable ABI flavour per invocation, so run each
-          # interpreter separately while reusing dav1d and compiled crates.
           # without repair, maturin leaves dav1d outside the wheel.
-          for py in 3.12 3.14t 3.15; do
-            uvx maturin build --release --locked --auditwheel repair --out ../../dist \
-              -i "$(uv python find "$py")"
-          done
+          uvx maturin build --release --locked \
+            --target ${{ matrix.target.triple }} \
+            --auditwheel repair \
+            --out ../../dist \
+            -i "$(uv python find ${{ matrix.python }})"
 
-      - name: upload the wheels
+      - name: upload the wheel
         uses: actions/upload-artifact@v7
         with:
-          name: wheel-${{ matrix.target.name }}
+          name: wheel-${{ matrix.target.name }}-py${{ matrix.python }}
           path: dist/*.whl
           if-no-files-found: error
 
