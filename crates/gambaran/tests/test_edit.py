@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -468,6 +468,18 @@ def test_with_planes_keeps_metadata_and_palette():
     np.testing.assert_array_equal(pixels(made.palette), pixels(indexed.palette))
     with pytest.raises(ValueError, match="palette"):
         indexed.with_planes([np.full((4, 5), 2, np.uint8)])
+
+
+@pytest.mark.parametrize("mode", ["LAB", "LABA"])
+def test_lab_changes_depth_and_stays_lab(mode: Literal["LAB", "LABA"]):
+    array = noise(4, 5, len(mode))
+    source = gambaran.from_array(array, mode)
+    wide = source.convert(mode, bit_depth=16)
+    assert (wide.mode, wide.bit_depth) == (mode, 16)
+    np.testing.assert_array_equal(pixels(wide), array.astype(np.uint16) * 257)
+    np.testing.assert_array_equal(pixels(wide.convert(mode, bit_depth=8)), array)
+    with pytest.raises(gambaran.DecodeError, match="icc_transform"):
+        gambaran.new("RGB", (2, 2)).convert(mode)
 
 
 def test_with_planes_refuses_what_does_not_fit():

@@ -616,6 +616,10 @@ fn target_of(
         Some("RGBA") => (Some(Space::Rgb), Some(true)),
         Some("CMYK") => (Some(Space::Cmyk), Some(false)),
         Some("CMYKA") => (Some(Space::Cmyk), Some(true)),
+        Some("LAB") => (Some(Space::Lab), Some(false)),
+        Some("LABA") => (Some(Space::Lab), Some(true)),
+        Some("XYZ") => (Some(Space::Xyz), Some(false)),
+        Some("XYZA") => (Some(Space::Xyz), Some(true)),
         Some("YUV") => (Some(Space::Yuv), Some(false)),
         Some("YUVA") => (Some(Space::Yuv), Some(true)),
         Some("P") => {

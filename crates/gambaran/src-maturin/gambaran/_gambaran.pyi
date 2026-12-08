@@ -1687,7 +1687,8 @@ class Image(Buffer):
 
     def convert(
         self,
-        mode: Literal["L", "LA", "F", "RGB", "RGBA", "CMYK", "CMYKA", "YUV", "YUVA"] | None = None,
+        mode: Literal["L", "LA", "F", "RGB", "RGBA", "CMYK", "CMYKA", "LAB", "LABA", "XYZ", "XYZA", "YUV", "YUVA"]
+        | None = None,
         *,
         bit_depth: Literal[8, 10, 12, 16, 32] | None = None,
         subsampling: Literal["4:2:0", "4:2:2", "4:4:4"] | None = None,
@@ -1705,7 +1706,9 @@ class Image(Buffer):
         ----------
         mode: Optional[str]
             Target mode: ``"L"``, ``"LA"``, ``"F"``, ``"RGB"``, ``"RGBA"``,
-            ``"CMYK"``, ``"CMYKA"``, ``"YUV"``, or ``"YUVA"``.
+            ``"CMYK"``, ``"CMYKA"``, ``"YUV"``, or ``"YUVA"``. ``"LAB(A)"`` and
+            ``"XYZ(A)"`` only change the depth or alpha of an image already in
+            that space.
         bit_depth: Optional[Literal[8, 10, 12, 16, 32]]
             Target bits per sample (``32`` is float).
         subsampling: Optional[str]

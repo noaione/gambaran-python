@@ -653,15 +653,21 @@ pub fn convert(
         site: layout.site,
     };
 
-    if space == Space::Cmyk && layout.space == Space::Cmyk {
-        let channels = 4 + usize::from(alpha);
-        let raster = remap(first, channels, depth, |from, to| {
-            to[..4].copy_from_slice(&from[..4]);
+    // Within these spaces only the depth and the alpha can change.
+    if space == layout.space && matches!(space, Space::Cmyk | Space::Lab | Space::Xyz) {
+        let colours = if space == Space::Cmyk { 4 } else { 3 };
+        let raster = remap(first, colours + usize::from(alpha), depth, |from, to| {
+            to[..colours].copy_from_slice(&from[..colours]);
             if alpha {
-                to[4] = if layout.alpha { from[4] } else { 1.0 };
+                to[colours] = if layout.alpha { from[colours] } else { 1.0 };
             }
         })?;
         return Ok((out, vec![raster]));
+    }
+    if matches!(space, Space::Lab | Space::Xyz) {
+        return Err(ImgSeqError::new(
+            "Lab and XYZ pixels are converted with icc_transform",
+        ));
     }
 
     if space != Space::Yuv {
