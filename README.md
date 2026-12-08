@@ -224,3 +224,7 @@ let pixels = pyo3::buffer::PyBuffer::<u8>::get(&image)?;
 ## license
 
 licensed under [MPL-2.0](https://github.com/noaione/gambaran-python/blob/master/LICENSE).
+
+wheels contain [dav1d](https://code.videolan.org/videolan/dav1d) (BSD-2-Clause)
+and Rust crates under permissive licences. their notices are in
+`crates/gambaran/licenses/`, and in every wheel's `.dist-info/licenses/`.

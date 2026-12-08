@@ -9,7 +9,10 @@ maintainers = [
     {name = "noaione", email = "noaione@n4o.xyz"},
 ]
 license = "MPL-2.0"
-license-files = ["LICENSE"]
+license-files = [
+    "LICENSE",
+    "licenses/*",
+]
 keywords = ["image", "decoder", "jxl", "avif", "heic"]
 classifiers = [
     "Development Status :: 4 - Beta",

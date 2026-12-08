@@ -32,7 +32,8 @@ python 3.12 or newer, stable-ABI (`abi3-py312`) plus `abi3t-py315`.
 - **format with the project tools.** `cargo fmt --all`, `cargo clippy
   --all-targets --all-features -- -D warnings`, `ruff check`, `ruff format` and
   `pyrefly`, installed into `.venv` at the repository root.
-- **licences.** this project is MPL-2.0.
+- **licences.** this project is MPL-2.0. after changing dependencies, run
+  `python3 scripts/collect_licenses.py`; CI fails when its output is stale.
 
 ## testing
 
