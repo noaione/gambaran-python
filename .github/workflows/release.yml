@@ -145,6 +145,8 @@ jobs:
 
       - name: cache rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: py${{ matrix.python }}
 
       - name: set up uv
         uses: astral-sh/setup-uv@v10.4.0

@@ -17,26 +17,46 @@ runs:
       shell: bash
       run: brew install dav1d
 
+    - name: cache pinned dav1d
+      if: runner.os == 'macOS' && inputs.pinned-dav1d == 'true'
+      uses: actions/cache@v5
+      with:
+        path: .cache/dav1d
+        key: dav1d-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-dav1d.sh') }}
+
     - name: build the pinned dav1d
       if: runner.os == 'macOS' && inputs.pinned-dav1d == 'true'
       shell: bash
       run: |
-        brew install meson ninja pkg-config
-        sh tools/build-dav1d.sh "$PWD/target/dav1d"
-        echo "PKG_CONFIG_PATH=$PWD/target/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
+        if [ ! -f "$PWD/.cache/dav1d/lib/pkgconfig/dav1d.pc" ]; then
+          brew install meson ninja pkg-config
+          sh tools/build-dav1d.sh "$PWD/.cache/dav1d"
+        else
+          command -v pkg-config > /dev/null || brew install pkg-config
+        fi
+        echo "PKG_CONFIG_PATH=$PWD/.cache/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
 
     - name: install nasm
       if: runner.os == 'Windows'
       shell: bash
       run: |
-        choco install nasm --no-progress -y
-        echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+        if ! command -v nasm > /dev/null; then
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+        fi
 
     - name: set up msvc
       if: runner.os == 'Windows'
       uses: TheMrMilchmann/setup-msvc-dev@v4
       with:
         arch: x64
+
+    - name: cache vcpkg dav1d
+      if: runner.os == 'Windows'
+      uses: actions/cache@v5
+      with:
+        path: vcpkg_installed
+        key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'tools/setup-windows.ps1') }}
 
     # always the pinned one: vcpkg has the only dav1d there is on Windows.
     - name: install dav1d with vcpkg

@@ -10,16 +10,21 @@ $installed = Join-Path $repo 'vcpkg_installed'
 $triplet = 'x64-windows-static-md'
 $vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
 
-# The runner's checkout can be older than the manifest's baseline.
-$baseline = (Get-Content (Join-Path $repo 'vcpkg.json') -Raw | ConvertFrom-Json).'builtin-baseline'
-git -C $vcpkgRoot fetch --no-tags --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+$dav1dPc = Join-Path $installed "$triplet\lib\pkgconfig\dav1d.pc"
+$pkgconfExe = Join-Path $installed 'x64-windows\tools\pkgconf\pkgconf.exe'
 
-& $vcpkg install --triplet $triplet "--x-manifest-root=$repo" "--x-install-root=$installed"
-# dav1d-sys finds the library with pkg-config.
-& $vcpkg install 'pkgconf:x64-windows' --classic "--x-install-root=$installed"
+if (-not ((Test-Path $dav1dPc) -and (Test-Path $pkgconfExe))) {
+    # The runner's checkout can be older than the manifest's baseline.
+    $baseline = (Get-Content (Join-Path $repo 'vcpkg.json') -Raw | ConvertFrom-Json).'builtin-baseline'
+    git -C $vcpkgRoot fetch --no-tags --depth=1 https://github.com/microsoft/vcpkg.git $baseline
+
+    & $vcpkg install --triplet $triplet "--x-manifest-root=$repo" "--x-install-root=$installed"
+    # dav1d-sys finds the library with pkg-config.
+    & $vcpkg install 'pkgconf:x64-windows' --classic "--x-install-root=$installed"
+}
 
 $variables = @{
-    PKG_CONFIG      = Join-Path $installed 'x64-windows\tools\pkgconf\pkgconf.exe'
+    PKG_CONFIG      = $pkgconfExe
     PKG_CONFIG_PATH = Join-Path $installed "$triplet\lib\pkgconfig"
 }
 foreach ($name in $variables.Keys) {
