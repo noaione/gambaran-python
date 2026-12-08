@@ -1,0 +1,45 @@
+name: native dependencies
+description: nasm, dav1d and, on Windows, the MSVC environment.
+inputs:
+  pinned-dav1d:
+    description: build the dav1d that wheels bundle instead of taking the system's
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: install the system dav1d and nasm
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libdav1d-dev nasm
+
+    - name: install the system dav1d
+      if: runner.os == 'macOS' && inputs.pinned-dav1d != 'true'
+      shell: bash
+      run: brew install dav1d
+
+    - name: build the pinned dav1d
+      if: runner.os == 'macOS' && inputs.pinned-dav1d == 'true'
+      shell: bash
+      run: |
+        brew install meson ninja pkg-config
+        sh tools/build-dav1d.sh "$PWD/target/dav1d"
+        echo "PKG_CONFIG_PATH=$PWD/target/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
+
+    - name: install nasm
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        choco install nasm --no-progress -y
+        echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+
+    - name: set up msvc
+      if: runner.os == 'Windows'
+      uses: TheMrMilchmann/setup-msvc-dev@v4
+      with:
+        arch: x64
+
+    # always the pinned one: vcpkg has the only dav1d there is on Windows.
+    - name: install dav1d with vcpkg
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: ./tools/setup-windows.ps1

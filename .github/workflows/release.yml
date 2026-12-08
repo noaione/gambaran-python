@@ -1,0 +1,297 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and validate only, without publishing or creating a release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Upload endpoint for the private index (the legacy API), unless the
+  # PYPI_REPOSITORY_URL repository variable overrides it. Publishing also
+  # needs the PYPI_PASSWORD secret (an upload token for the __token__ user)
+  # and the pypi environment. Installs use the simple index instead, see
+  # PYPI_INDEX_URL in the release job.
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    uses: ./.github/workflows/rust-tests.yml
+
+  preflight:
+    name: check the tag
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: compare the tag with the crate version
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            echo "not a tag build; skipping the version check"
+            exit 0
+          fi
+          tag="$(printf '%s' "$GITHUB_REF_NAME" | sed 's/^v//')"
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          echo "tag=$tag version=$version"
+          test "$tag" = "$version"
+          grep -q "^## \[$version\]" CHANGELOG.md
+
+      - name: set up rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: check the licence notices
+        run: python3 scripts/collect_licenses.py --check
+
+      - name: report the run mode
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "::notice title=dry run::wheels are built and validated, nothing is published and no release is created"
+          else
+            echo "::notice title=publish::wheels are published to the private index and a v* tag also creates a GitHub release"
+          fi
+
+  # Three wheels per platform cover every CPython from 3.12 on:
+  #   cp312-abi3        3.12+ with the GIL (stable ABI)
+  #   cp314-cp314t      the free-threaded 3.14 build, which has no stable ABI
+  #   cp315-abi3.abi3t  3.15+, GIL-enabled and free-threaded (PEP 803)
+  # One job builds all three, so dav1d is built once for each platform.
+  wheel-linux:
+    name: wheel ${{ matrix.target.name }}
+    needs: tests
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: linux-x86_64, triple: x86_64-unknown-linux-gnu, manylinux: manylinux_2_28, image: quay.io/pypa/manylinux_2_28_x86_64 }
+          - { name: musllinux-x86_64, triple: x86_64-unknown-linux-musl, manylinux: musllinux_1_2, image: quay.io/pypa/musllinux_1_2_x86_64 }
+
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: build the wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/gambaran
+          target: ${{ matrix.target.triple }}
+          manylinux: ${{ matrix.target.manylinux }}
+          # the pypa image, so that dav1d is built natively for its libc.
+          container: ${{ matrix.target.image }}
+          args: --release --locked --auditwheel repair --out ../../dist -i python3.12 python3.14t python3.15
+          before-script-linux: |
+            if command -v apk > /dev/null; then
+              apk add --no-cache nasm pkgconf
+              # a shared module cannot link musl statically.
+              export RUSTFLAGS="-C target-feature=-crt-static"
+            else
+              dnf install -y nasm
+            fi
+            /opt/python/cp312-cp312/bin/python -m pip install meson ninja
+            export PATH="$PATH:/opt/python/cp312-cp312/bin"
+            sh ../../tools/build-dav1d.sh /opt/dav1d
+            export PKG_CONFIG_PATH=/opt/dav1d/lib/pkgconfig
+            # where the wheel repair looks for the library to bundle.
+            export LD_LIBRARY_PATH=/opt/dav1d/lib
+
+      - name: upload the wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheel-native:
+    name: wheel ${{ matrix.target.name }}
+    needs: tests
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: macos-arm64, runner: macos-26 }
+          - { name: windows-x64, runner: windows-2025 }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: set up rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cache rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: install the native dependencies
+        uses: ./.github/actions/native
+        with:
+          pinned-dav1d: "true"
+
+      - name: build the wheels
+        shell: bash
+        run: |
+          # git bash has a unix `link` ahead of msvc's, which sits next to cl.
+          if [ "$RUNNER_OS" = "Windows" ]; then PATH="$(dirname "$(which cl)"):$PATH"; fi
+          uv python install 3.12 3.14t 3.15
+          cd crates/gambaran
+          # without repair, maturin leaves dav1d outside the wheel.
+          uvx maturin build --release --locked --auditwheel repair --out ../../dist \
+            -i "$(uv python find 3.12)" "$(uv python find 3.14t)" "$(uv python find 3.15)"
+
+      - name: upload the wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # The runners have no dav1d installed here, so a wheel that does not carry its
+  # own fails to import.
+  validate:
+    name: validate ${{ matrix.platform.name }} (python ${{ matrix.python }})
+    needs:
+      - wheel-linux
+      - wheel-native
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { name: linux-x86_64, runner: ubuntu-26.04 }
+          - { name: macos-arm64, runner: macos-26 }
+          - { name: windows-x64, runner: windows-2025 }
+        python: ["3.12", "3.14t", "3.15"]
+
+    steps:
+      - name: check out the tests
+        uses: actions/checkout@v7
+
+      - name: set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: download every wheel
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: install the wheel and run the test suite
+        shell: bash
+        run: |
+          uv python install ${{ matrix.python }}
+          uv venv .venv --python ${{ matrix.python }}
+          uv pip install --python .venv --no-index --find-links dist gambaran
+          uv pip install --python .venv pytest numpy pillow
+          uv run --no-project --python .venv python -c "import gambaran; print(gambaran.__version__)"
+          cd crates/gambaran
+          # the venv lives at the repository root; a bare .venv is read as an
+          # executable name once it is not in the current directory.
+          uv run --no-project --python ../../.venv python -m pytest -q
+
+      - name: import the musl wheel and decode AV1
+        if: matrix.platform.name == 'linux-x86_64' && matrix.python == '3.12'
+        run: |
+          avif="$(cd tests/fixtures && ls *.avif | head -1)"
+          docker run --rm -v "$PWD:/src:ro" -w /src python:3.12-alpine sh -c \
+            "pip install --no-index --find-links dist gambaran && python -c 'import gambaran; gambaran.open(\"tests/fixtures/$avif\").load()'"
+
+  publish:
+    name: publish to the private index
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+    needs:
+      - preflight
+      - wheel-linux
+      - wheel-native
+      - validate
+    runs-on: ubuntu-26.04
+    environment:
+      name: pypi
+      url: https://pypi.serik.at/simple/gambaran/
+
+    steps:
+      - name: download every wheel
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: list the distributions
+        run: ls -la dist
+
+      - name: publish the wheels
+        # The action's skip-existing only works on pypi.org; this index replaces
+        # files on its own, so re-running the publish is fine.
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ vars.PYPI_REPOSITORY_URL || 'https://pypi.serik.at/legacy' }}
+          # The private index takes an upload token under the fixed __token__ user.
+          user: __token__
+          password: ${{ secrets.PYPI_PASSWORD }}
+          attestations: false
+
+  release:
+    name: create the GitHub release
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+    needs:
+      - preflight
+      - wheel-linux
+      - wheel-native
+      - validate
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: check out the changelog
+        uses: actions/checkout@v7
+
+      - name: download every wheel
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: generate the release body
+        id: prepare-change
+        shell: bash
+        run: |
+          python3 scripts/create_changelog.py
+          subject="$(git tag -l --format='%(contents:subject)' "$GITHUB_REF")"
+          echo "version_subject=$subject" >> "$GITHUB_OUTPUT"
+        env:
+          VERSION: ${{ github.ref }}
+          PYPI_INDEX_URL: ${{ vars.PYPI_INDEX_URL || 'https://pypi.serik.at/simple/' }}
+
+      - name: create the release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ steps.prepare-change.outputs.version_subject || github.ref_name }}
+          body_path: CHANGELOG-GENERATED.md
+          files: dist/*.whl
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

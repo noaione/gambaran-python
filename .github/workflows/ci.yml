@@ -3,6 +3,11 @@ name: CI
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - README.md
+      - CHANGELOG.md
+      - docs/**
+      - .gitignore
   pull_request:
   workflow_dispatch:
 
@@ -17,8 +22,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: lint and test (${{ matrix.os }})
+  tests:
+    uses: ./.github/workflows/rust-tests.yml
+
+  lint:
+    name: ruff, pyrefly and licences
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: set up rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: install the python tooling
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv "ruff>=0.17.6" "pyrefly>=1.5.0" "pytest>=9" numpy pillow
+
+      - name: run ruff and pyrefly
+        working-directory: crates/gambaran
+        run: |
+          ../../.venv/bin/ruff check --config pyproject.toml src-maturin tests ../../scripts
+          ../../.venv/bin/ruff format --check --config pyproject.toml src-maturin tests ../../scripts
+          ../../.venv/bin/pyrefly check
+
+      - name: check the licence notices
+        run: python3 scripts/collect_licenses.py --check
+
+  python:
+    name: pytest (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,8 +68,6 @@ jobs:
 
       - name: set up rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
 
       - name: cache rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -40,58 +75,18 @@ jobs:
       - name: set up uv
         uses: astral-sh/setup-uv@v10.4.0
 
-      - name: install dav1d and nasm
-        if: runner.os != 'Windows'
-        run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            brew install dav1d
-          else
-            sudo apt-get update && sudo apt-get install -y libdav1d-dev nasm
-          fi
+      - name: install the native dependencies
+        uses: ./.github/actions/native
 
-      - name: install nasm
-        if: runner.os == 'Windows'
+      - name: build the extension and run the test suite
         shell: bash
-        run: |
-          choco install nasm --no-progress -y
-          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
-
-      - name: set up msvc
-        if: runner.os == 'Windows'
-        uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-
-      - name: install dav1d with vcpkg
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/setup-windows.ps1
-
-      - name: check the formatting
-        run: cargo fmt --all -- --check
-
-      - name: run clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-      - name: run the rust tests
-        run: cargo test --locked
-
-      - name: install the python tooling
-        run: |
-          uv venv .venv --python 3.12
-          uv pip install --python .venv maturin "ruff>=0.17.6" "pyrefly>=1.5.0" "pytest>=9" numpy pillow
-
-      - name: lint, build and test the python module
-        shell: bash
-        working-directory: crates/gambaran
-        # uv puts the venv in VIRTUAL_ENV, which maturin develop needs, and finds
-        # its programs on every platform.
         run: |
           # git bash has a unix `link` ahead of msvc's, which sits next to cl.
           if [ "$RUNNER_OS" = "Windows" ]; then PATH="$(dirname "$(which cl)"):$PATH"; fi
+          uv venv .venv --python 3.12
+          uv pip install --python .venv maturin "pytest>=9" numpy pillow
+          cd crates/gambaran
+          # uv puts the venv in VIRTUAL_ENV, which maturin develop needs.
           run="uv run --no-project --python ../../.venv"
-          $run ruff check src-maturin tests
-          $run ruff format --check src-maturin tests
           $run maturin develop --locked
-          $run pyrefly check
           $run python -m pytest -q

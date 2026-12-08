@@ -42,6 +42,12 @@ cargo test
 cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python -m pytest -q
 ```
 
+## releasing
+
+set the version in `Cargo.toml`, rename `[Unreleased]` in `CHANGELOG.md` to
+`[x.y.z] - date`, and push a `vx.y.z` tag. running `release.yml` by hand builds
+and tests the wheels without publishing.
+
 ## pitfalls
 
 - pictures stay in their file's layout (YUV, CMYK, palette) up to Python.

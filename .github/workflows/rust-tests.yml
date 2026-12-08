@@ -1,0 +1,48 @@
+name: rust tests
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: rust-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    name: cargo fmt, clippy and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26, windows-2025]
+
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: set up rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: cache rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: install the native dependencies
+        uses: ./.github/actions/native
+
+      - name: check the formatting
+        run: cargo fmt --all -- --check
+
+      - name: run clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: run the tests
+        run: cargo test --locked
