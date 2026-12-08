@@ -16,6 +16,7 @@ anything else speaking the buffer protocol can borrow them without a copy.
 > - [gambaran](https://github.com/noaione/gambaran-python) *(this project)* — image decoding, conversion, resizing, colour management, and HDR mapping
 > - [goresan](https://github.com/noaione/goresan-python) — manga page analysis, filtering, and optional Vulkan acceleration
 > - [lukisan](https://github.com/noaione/lukisan-python) — still-image encoding, optimization, and SSIMULACRA2 scoring
+> - [prasasti-gambar](https://github.com/noaione/prasasti-gambar) — (*experimental*) exiftool-like image metadata reader and writer in pure Rust
 
 ## installation
 
