@@ -149,6 +149,19 @@ def test_odd_sized_yuv_is_upsampled(size: tuple[int, int], subsampling: str):
     assert np.asarray(image.planes[1]).shape == chroma
 
 
+def test_chroma_site_follows_the_samples():
+    data = BytesIO()
+    Image.new("RGB", (16, 8)).save(data, "webp", quality=100)
+    image = gambaran.open(data.getvalue())
+    unread = image.chroma_site
+    assert unread == (0.5, 0.5)
+    assert len(image.planes) == 3
+    assert image.chroma_site == unread
+    assert image.convert("YUV", subsampling="4:2:2").chroma_site == (0.5, 0.0)
+    assert image.convert("YUV", subsampling="4:4:4").chroma_site is None
+    assert image.convert("RGB").chroma_site is None
+
+
 def test_exif_does_not_ask_for_a_second_rotation():
     exif = Image.Exif()
     exif[0x0112] = 6
@@ -261,6 +274,7 @@ def test_yuv_to_yuv_keeps_the_luma_and_changes_only_what_was_asked():
     assert (deeper.subsampling, deeper.cicp[2], deeper.bit_depth) == ("4:2:0", 1, 10)
     expected = np.rint(np.asarray(source.planes[0], np.float64) * 1023 / 255)
     assert np.array_equal(np.asarray(deeper.planes[0]), expected)
+    assert source.chroma_site == deeper.chroma_site == (0.5, 0.5)
     wider = source.convert("YUV", subsampling="4:4:4")
     assert np.array_equal(np.asarray(wider.planes[0]), np.asarray(source.planes[0]))
     assert shapes(wider) == [(8, 16)] * 3

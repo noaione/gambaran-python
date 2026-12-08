@@ -692,6 +692,21 @@ class Image(Buffer):
         """
 
     @property
+    def chroma_site(self) -> tuple[float, float] | None:
+        """``(across, down)`` position of chroma sample 0 on the luma grid.
+
+        Returns
+        -------
+        :class:`tuple[float, float]` | `None`
+            Each is ``0.0`` on the first luma sample, ``0.5`` between the first
+            two and ``1.0`` on the second. ``None`` unless chroma is subsampled.
+
+        Notes
+        -----
+        A file that states no position is read as ``(0.0, 0.5)`` for 4:2:0.
+        """
+
+    @property
     def cicp(self) -> tuple[int, int, int, bool] | None:
         """``(primaries, transfer, matrix, full_range)`` H.273 codes, if stated.
 

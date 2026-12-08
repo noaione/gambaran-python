@@ -72,7 +72,7 @@ pixels keep the file's layout until you call `convert()`:
 | `F` | float gray, `(height, width)` |
 | `CMYK`, `CMYKA` | inks, 0 meaning none (JPEG, TIFF) |
 | `P` | `(height, width)` indices and `image.palette` |
-| `YUV`, `YUVA` | `image.planes`, `image.subsampling`, and `image.cicp` |
+| `YUV`, `YUVA` | `image.planes`, `image.subsampling`, `image.chroma_site`, and `image.cicp` |
 
 - `planes` keep source subsampling (odd sizes upsample to 4:4:4); converting out
   of YUV upsamples chroma via spline36.
@@ -210,7 +210,8 @@ cd crates/gambaran
 ## rust extension interop
 
 enable the `python` feature on `gambaran-dasar` to extract `ImageLayout` and
-borrow pixels from a `gambaran.Image` (rejects `P` and `YUV`):
+borrow pixels from a `gambaran.Image` (rejects `P` and `YUV`). for `YUV`,
+extract `YuvLayout` and borrow each of `image.planes`:
 
 ```rust
 use gambaran_dasar::python::ImageLayout;

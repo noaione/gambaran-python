@@ -20,7 +20,7 @@ use std::{
 
 use gambaran_dasar::{
     animation::{Rate, Segment},
-    color::Cicp,
+    color::{ChromaLocation, Cicp},
     decoder::{Demand, ProbeOptions, Source, orientation_size},
     error::ImgSeqError,
     exif::reset_orientation,
@@ -28,6 +28,7 @@ use gambaran_dasar::{
     pixel::{ColorFamily, SampleType, alpha_channel},
     raster::{Picture, Raster, native_subsampling},
     threads,
+    upsample::site_of,
 };
 
 use crate::{
@@ -241,7 +242,9 @@ impl Image {
             depth,
             sub,
             cicp: info.cicp,
-            site: (0.0, 0.5),
+            site: info.transform.site(site_of(
+                info.chroma_location.unwrap_or(ChromaLocation::Left),
+            )),
         }
     }
 
@@ -720,6 +723,22 @@ impl Image {
             _ => "4:4:4",
         };
         (layout.space == Space::Yuv).then_some(name)
+    }
+
+    /// `(across, down)`: where chroma sample 0 sits on the luma grid, 0 on the
+    /// first sample, 0.5 between two, 1 on the second. None unless subsampled.
+    #[getter]
+    fn chroma_site(&self) -> Option<(f64, f64)> {
+        let layout = self.layout();
+        if layout.space != Space::Yuv || layout.sub == (0, 0) {
+            return None;
+        }
+        // An axis that is not subsampled has its samples on the luma ones.
+        let axis = |sub, site| if sub == 0 { 0.0 } else { site };
+        Some((
+            axis(layout.sub.0, layout.site.0),
+            axis(layout.sub.1, layout.site.1),
+        ))
     }
 
     /// `(primaries, transfer, matrix, full_range)` as H.273 codes, if stated.

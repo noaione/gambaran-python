@@ -13,6 +13,8 @@
   black point compensation and moxcms's options.
 - `LAB` and `XYZ` modes from `icc_transform`.
 - `Image.hasalpha`.
+- `Image.chroma_site`, and `YuvLayout` in `gambaran-dasar` for other extensions
+  to read YUV images.
 - fixed: `Image.dpi` was None for a JPEG that states it only in its JFIF header.
 - `Image.with_planes`, to put processed samples back, YUV included, without
   losing the layout or metadata.
