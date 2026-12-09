@@ -10,6 +10,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - **JPEG:** enabled sequential and progressive arithmetic-coded JPEG decoding via
   `zune-jpeg`'s `arith` feature.
+- `Image.drop_alpha`, to remove the alpha channel and keep everything else.
 
 ### Build
 

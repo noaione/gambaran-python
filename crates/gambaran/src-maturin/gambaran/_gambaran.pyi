@@ -1628,6 +1628,26 @@ class Image(Buffer):
         Expands ``"YUV"`` and ``"P"`` to RGB first.
         """
 
+    def drop_alpha(self) -> Image:
+        """Return a copy without an alpha channel, keeping mode and depth.
+
+        The colour channels keep their values: nothing is composited over a
+        background, unlike :meth:`flatten`. A ``"P"`` image keeps its indices
+        and its palette loses its alpha column. Float ``"LA"`` becomes ``"F"``.
+
+        Returns
+        -------
+        :class:`Image`
+            The same pixels without alpha, or a copy when there was none.
+
+        Raises
+        ------
+        DecodeError
+            Pixel decoding failed.
+        OSError
+            File read failed during lazy decode.
+        """
+
     def paste(self, other: Image, position: tuple[int, int] = (0, 0), *, mask: Image | None = None) -> Image:
         """Return a copy with ``other`` pasted at ``position`` ``(x, y)``, clipping outside bounds.
 

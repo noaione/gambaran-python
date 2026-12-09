@@ -958,6 +958,46 @@ impl Image {
         self.derived(py, flat, vec![made], self.icc.clone())
     }
 
+    /// Without alpha, keeping the mode, depth and colour channels as they are.
+    ///
+    /// Nothing is composited: the colours are not laid over anything, and their
+    /// values stay what the file or a conversion left. A palette image keeps
+    /// its indices and loses the alpha of its entries.
+    fn drop_alpha(&self, py: Python<'_>) -> PyResult<Self> {
+        let (layout, planes, palette) = self.pixels(py)?;
+        if !layout.alpha {
+            let planes = planes.into_iter().cloned().collect();
+            return self.derived_with(py, layout, planes, palette.cloned(), self.icc.clone());
+        }
+        if layout.space != Space::Palette {
+            let target = Target {
+                space: Some(layout.space),
+                alpha: Some(false),
+                depth: Some(layout.depth),
+                ..Target::default()
+            };
+            let (layout, planes) = py
+                .detach(|| convert::convert(layout, &planes, palette, target))
+                .map_err(error)?;
+            return self.derived(py, layout, planes, self.icc.clone());
+        }
+        let table = palette.ok_or_else(|| invalid("the palette is missing"))?;
+        let wide = table.width as usize;
+        let bytes = usize::from(table.bit_depth.div_ceil(8));
+        let kept = (wide - 1) * bytes;
+        let mut entries = Vec::with_capacity(table.height as usize * kept);
+        for entry in table.data.chunks_exact(wide * bytes) {
+            entries.extend_from_slice(&entry[..kept]);
+        }
+        let table = raster_of(table.width - 1, table.height, 1, table.bit_depth, entries);
+        let planes = planes.into_iter().cloned().collect();
+        let layout = Layout {
+            alpha: false,
+            ..layout
+        };
+        self.derived_with(py, layout, planes, Some(table), self.icc.clone())
+    }
+
     /// A copy with `other` placed at `position` `(x, y)`, converted to this
     /// image's mode. What falls outside is cut off.
     ///

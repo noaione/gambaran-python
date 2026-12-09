@@ -227,6 +227,42 @@ def test_flatten():
     assert np.abs(pixels(black) - rgba[..., :3] * cover).max() <= 0.51
 
 
+def test_drop_alpha_keeps_the_colour_channels():
+    rgba = noise(6, 5, 4)
+    out = gambaran.from_array(rgba).drop_alpha()
+    assert (out.mode, out.hasalpha()) == ("RGB", False)
+    np.testing.assert_array_equal(pixels(out), rgba[..., :3])
+
+    plain = gambaran.from_array(noise(4, 5, 3))
+    unchanged = plain.drop_alpha()
+    assert (unchanged.mode, unchanged.hasalpha()) == ("RGB", False)
+    np.testing.assert_array_equal(pixels(unchanged), pixels(plain))
+
+
+def test_drop_alpha_keeps_the_mode_and_depth():
+    gray = gambaran.from_array(noise(4, 5, 2)).drop_alpha()
+    assert (gray.mode, gray.bit_depth) == ("L", 8)
+    soft = gambaran.from_array(noise(4, 5, 2, dtype=np.float32)).drop_alpha()
+    assert (soft.mode, soft.bit_depth, soft.is_float) == ("F", 32, True)
+
+    inks = gambaran.from_array(noise(4, 5, 4)).convert("CMYKA")
+    assert inks.drop_alpha().mode == "CMYK"
+    yuv = gambaran.from_array(noise(4, 6, 4)).convert("YUVA", subsampling="4:2:2")
+    dropped = yuv.drop_alpha()
+    assert (dropped.mode, dropped.channels, dropped.subsampling) == ("YUV", 3, "4:2:2")
+
+
+def test_drop_alpha_keeps_a_palette_image():
+    indices = noise(4, 5, top=2)
+    table = np.array([[255, 0, 0, 255], [0, 0, 255, 128]], np.uint8)
+    image = gambaran.from_array(indices, "P", palette=table)
+    assert image.hasalpha()
+    dropped = image.drop_alpha()
+    assert (dropped.mode, dropped.hasalpha()) == ("P", False)
+    np.testing.assert_array_equal(pixels(dropped), indices)
+    np.testing.assert_array_equal(pixels(dropped.palette), table[:, :3])
+
+
 @pytest.mark.parametrize("position", [(0, 0), (3, 2), (-2, -1), (8, 5), (40, 40)])
 def test_paste_matches_pillow(position: tuple[int, int]):
     base, patch, mask = noise(8, 10, 3), noise(4, 5, 3) // 2, noise(4, 5) // 3 * 2
