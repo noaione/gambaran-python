@@ -260,6 +260,7 @@ def test_drop_alpha_keeps_a_palette_image():
     dropped = image.drop_alpha()
     assert (dropped.mode, dropped.hasalpha()) == ("P", False)
     np.testing.assert_array_equal(pixels(dropped), indices)
+    assert dropped.palette is not None
     np.testing.assert_array_equal(pixels(dropped.palette), table[:, :3])
 
 
