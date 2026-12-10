@@ -1893,7 +1893,8 @@ class Image(Buffer):
             than studio/limited range.
         weights: Optional[Tuple[float, float, float]]
             RGB-to-gray ``(red, green, blue)`` luma weights for ``"L"``,
-            ``"LA"``, or ``"F"``. Defaults to BT.601 ``(0.299, 0.587, 0.114)``.
+            ``"LA"``, or ``"F"``. Defaults to BT.709 ``(0.2126, 0.7152, 0.0722)``, the weights of
+            sRGB's primaries; Pillow uses BT.601 ``(0.299, 0.587, 0.114)``.
 
         Returns
         -------

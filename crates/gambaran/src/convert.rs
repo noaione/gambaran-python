@@ -58,7 +58,7 @@ pub struct Target {
     pub sub: Option<(i32, i32)>,
     pub matrix: Option<u8>,
     pub full_range: Option<bool>,
-    /// What red, green and blue count for in gray; BT.601 when `None`.
+    /// What red, green and blue count for in gray; BT.709 when `None`.
     pub weights: Option<[f32; 3]>,
 }
 
@@ -271,8 +271,8 @@ fn direct(
     depth: u8,
     weights: Option<[f32; 3]>,
 ) -> Result<Raster> {
-    // Pillow's weights.
-    let [red, green, blue] = weights.unwrap_or([0.299, 0.587, 0.114]);
+    // BT.709, the primaries of sRGB. Pillow uses BT.601's weights instead.
+    let [red, green, blue] = weights.unwrap_or([0.2126, 0.7152, 0.0722]);
     let gray_in = raster.channels < 3;
     let gray_out = space == Space::Gray;
     let channels = if gray_out { 1 } else { 3 } + usize::from(keep);

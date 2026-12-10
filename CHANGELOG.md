@@ -26,6 +26,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - `allow_truncated` also covers farbfeld, binary netpbm, and uncompressed BMP and
   TGA: the rows a cut-off file lacks read as zero.
 
+### Changed
+
+- **Convert:** RGB to gray defaults to BT.709 weights `(0.2126, 0.7152, 0.0722)`,
+  the primaries of sRGB, where it used Pillow's BT.601 ones. Pass
+  `weights=(0.299, 0.587, 0.114)` for the old values.
+
 ### Build
 
 - **HEIC**: Bump hpvcd to `0.3.8` which contains the alpha bugfix

@@ -908,7 +908,7 @@ impl Image {
     /// `subsampling` ("4:2:0", "4:2:2", "4:4:4"), `matrix` ("bt601", "bt709",
     /// "bt2020") and `full_range` are for "YUV" and "YUVA"; an odd size stays
     /// 4:4:4. CMYK is converted without a profile. `weights` is what red, green
-    /// and blue count for in gray, `(0.299, 0.587, 0.114)` unless given.
+    /// and blue count for in gray, `(0.2126, 0.7152, 0.0722)` (BT.709) unless given.
     #[pyo3(signature = (
         mode = None, *, bit_depth = None, subsampling = None, matrix = None, full_range = None,
         weights = None

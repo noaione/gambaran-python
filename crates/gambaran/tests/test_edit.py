@@ -454,6 +454,12 @@ def test_palette_bit_depth_is_the_files(bits: int):
     assert opened_image.convert("RGB").palette_bit_depth is None
 
 
+def test_gray_defaults_to_bt709_weights():
+    array = noise(8, 8, 3)
+    expected = array @ [0.2126, 0.7152, 0.0722]
+    assert np.abs(pixels(gambaran.from_array(array).convert("L")) - expected).max() <= 0.51
+
+
 def test_convert_with_weights():
     array = noise(8, 8, 3)
     out = gambaran.from_array(array).convert("L", weights=(0.2126, 0.7152, 0.0722))

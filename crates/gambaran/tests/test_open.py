@@ -298,9 +298,10 @@ def test_odd_sizes_are_not_subsampled():
 def test_gray_and_cmyk_follow_pillow():
     source = rgb_image()
     pillow = Image.fromarray(np.asarray(source), "RGB")
-    gray = np.asarray(source.convert("L"), np.int16)
+    bt601 = (0.299, 0.587, 0.114)
+    gray = np.asarray(source.convert("L", weights=bt601), np.int16)
     assert np.abs(gray - np.asarray(pillow.convert("L"), np.int16)).max() <= 1
-    floats = np.asarray(source.convert("F"))
+    floats = np.asarray(source.convert("F", weights=bt601))
     assert np.abs(floats * 255 - np.asarray(pillow.convert("F"))).max() <= 0.01
     assert np.array_equal(np.asarray(source.convert("CMYK")), np.asarray(pillow.convert("CMYK")))
 
