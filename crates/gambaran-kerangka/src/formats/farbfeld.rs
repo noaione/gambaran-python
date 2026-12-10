@@ -51,6 +51,12 @@ const HEADER: usize = 16;
 /// Channels per pixel, which the format fixes at four.
 const CHANNELS: usize = 4;
 
+/// How long the file is once every pixel is there.
+pub(crate) fn full_length(data: &[u8]) -> Option<usize> {
+    let (width, height) = dimensions(data)?;
+    pixel_bytes(width, height).ok()?.checked_add(HEADER)
+}
+
 /// Whether this module reads `path`.
 #[must_use]
 pub fn owns(path: &Path) -> bool {

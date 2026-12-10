@@ -1378,8 +1378,9 @@ fn thread_count(threads: i64) -> PyResult<NonZeroUsize> {
 /// `threads` is how many a decode of this image may use, -1 for every core.
 /// Some formats are always single-threaded. `max_pixels` refuses a larger
 /// picture before it is decoded, for input you do not trust. `allow_truncated`
-/// keeps what a cut-off or damaged PNG still holds and leaves the rest zero; a
-/// cut-off JPEG decodes either way.
+/// keeps what a cut-off or damaged PNG still holds and leaves the rest zero, as
+/// it does for the raw formats (farbfeld, binary netpbm, uncompressed BMP and
+/// TGA); a cut-off JPEG decodes either way.
 #[pyfunction]
 #[pyo3(signature = (
     source, *, apply_orientation = true, threads = -1, max_pixels = None, allow_truncated = false
@@ -1419,6 +1420,10 @@ fn open(
     check_pixels(segment.info.width, segment.info.height, max_pixels)?;
     segment.info.extra.max_pixels = max_pixels;
     segment.info.extra.allow_truncated = allow_truncated;
+    if allow_truncated {
+        py.detach(|| gambaran_kerangka::truncated::pad(&mut segment.info))
+            .map_err(error)?;
+    }
     Ok(Image::new(segment, 0, apply_orientation, threads))
 }
 

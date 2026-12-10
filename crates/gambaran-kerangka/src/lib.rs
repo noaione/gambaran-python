@@ -2,6 +2,7 @@ pub mod animation;
 pub mod decoder;
 pub mod formats;
 pub mod gainmap;
+pub mod truncated;
 
 pub use decoder::{decode, decode_reduced, probe, probe_segment, probe_segments};
 pub use gambaran_dasar as core;

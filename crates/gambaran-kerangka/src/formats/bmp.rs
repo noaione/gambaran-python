@@ -286,6 +286,23 @@ fn i32_at(data: &[u8], offset: usize) -> Option<i32> {
     u32_at(data, offset).map(|value| value as i32)
 }
 
+/// How long the file is once every row is there. `None` for run-length coding,
+/// whose length no header decides.
+pub(crate) fn full_length(data: &[u8]) -> Option<usize> {
+    let header = header(data, 0, true).ok()?;
+    if matches!(header.image_type, ImageType::Rle4 | ImageType::Rle8) {
+        return None;
+    }
+    // Every row is padded to a multiple of four bytes.
+    let row_bytes = (header.width as usize)
+        .checked_mul(usize::from(header.bit_count))?
+        .div_ceil(32)
+        .checked_mul(4)?;
+    row_bytes
+        .checked_mul(header.height as usize)?
+        .checked_add(header.data_offset)
+}
+
 /// Parses the header of a bitmap whose DIB starts at `start`.
 ///
 /// `file_header` says whether a fourteen byte `BM` header comes first, which is

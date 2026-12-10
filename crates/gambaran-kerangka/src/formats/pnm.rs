@@ -897,6 +897,24 @@ pub fn image_info_at(
     image_info(&source, apply_rotation, route, &mut reader)
 }
 
+/// How long the file is once its raster is whole, for a binary one. `None` for
+/// the ASCII kinds, whose length no header decides.
+pub(crate) fn full_length(data: &[u8]) -> Option<usize> {
+    let header = header(data).ok()?;
+    if header.ascii {
+        return None;
+    }
+    let (width, height) = (header.width as usize, header.height as usize);
+    let raster = if header.tuple == Tuple::PbmBit {
+        width.div_ceil(8).checked_mul(height)?
+    } else {
+        width
+            .checked_mul(height)?
+            .checked_mul(header.tuple.channels() * header.tuple.sample_bytes())?
+    };
+    header.data_offset.checked_add(raster)
+}
+
 /// Decodes a netpbm into one interleaved buffer.
 ///
 /// # Errors

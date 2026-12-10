@@ -47,7 +47,10 @@ map. making one is `lukisan`'s side.
 
 - reduced-size decoding is for JPEG, WebP and JPEG 2000. progressive JPEG gains
   much less than baseline.
-- `allow_truncated` is for PNG stills, not animations or other formats.
+- `allow_truncated` is for PNG stills and the raw formats (farbfeld, binary
+  netpbm, uncompressed BMP and TGA), not animations or other formats. QOI and
+  run-length coding have no length to pad to; GIF, APNG and TIFF would need to
+  keep the pages read before the cut instead.
 
 ## saving
 

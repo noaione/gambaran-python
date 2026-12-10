@@ -2001,8 +2001,10 @@ def open(
     - ``threads`` is honoured by JPEG XL, AVIF, HEIC, and WebP (OpenEXR uses its
       own pool; all other formats are single-threaded).
     - ``max_pixels`` is also checked per page on multi-page TIFF :meth:`Image.frame`.
-    - ``allow_truncated=True`` only affects still PNGs; truncated JPEGs decode
-      either way.
+    - ``allow_truncated=True`` affects still PNGs and the raw formats whose header
+      states their length (farbfeld, binary netpbm, uncompressed BMP and TGA):
+      rows that were cut off read as zero. Truncated JPEGs decode either way;
+      other formats, animations and run-length coding still raise.
     """
 
 def from_array(

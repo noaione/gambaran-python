@@ -228,6 +228,19 @@ pub fn owns(path: &Path) -> bool {
     crate::formats::identify::from_extension(path) == Some(crate::formats::identify::Format::Tga)
 }
 
+/// How long the file is once every pixel is there. `None` for run-length coding,
+/// whose length no header decides.
+pub(crate) fn full_length(data: &[u8]) -> Option<usize> {
+    let header = header(data).ok()?;
+    if header.encoded {
+        return None;
+    }
+    (header.width as usize)
+        .checked_mul(header.height as usize)?
+        .checked_mul(header.raw_bytes_per_pixel)?
+        .checked_add(header.data_offset)
+}
+
 /// Parses the header, the image id and the colour map.
 ///
 /// # Errors
