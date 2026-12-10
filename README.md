@@ -109,7 +109,9 @@ image.thumbnail((256, 256), crop=False)  # fits box without enlarging; outputs s
 - **resizing:** preserves mode and layout (YUV stays planar, CMYK stays CMYK; `P`
   expands to RGB(A)). exposes every [pic-scale](https://github.com/awxkee/pic-scale)
   kernel (`lanczos3` default; `linear` and `mitchell` aliases work) plus exact
-  `area` averaging (`pic-scale`'s `box` spans 2x scale). premultiplies alpha
+  `area` averaging (`pic-scale`'s `box` spans 2x scale) and `sinc`, `sincfast`,
+  `jinc`, `parzen`, `cosine`, `lanczossharp` and `mks2021` of our own, which
+  follow ImageMagick. premultiplies alpha
   except in YUV and CMYKA; `linear=True` uses the file's sRGB, PQ, or HLG curve.
 
 ## editing

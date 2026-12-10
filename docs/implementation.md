@@ -8,14 +8,37 @@ they need for reading and pixel work is in; the README says how to use it.
 
 ### resizing kernels
 
-not wanted for now. `nmanga` keeps `wand` for these.
+kernel parameters (`--param-a`, `--param-b`: support, blur, cubic B and C,
+Kaiser beta, lobes) are skipped: `pic-scale` has no public way to set them. keep
+it for the far future. our own kernels (`kernels.rs`) could take them, but
+`nmanga` keeps `wand` for that for now.
 
-- kernel parameters (`--param-a`, `--param-b`: support, blur, cubic B and C,
-  Kaiser beta, lobes). `pic-scale` has no public way to set them.
-- `sinc`, `sincfast`, plain `jinc`, `parzen`, `cosine`, `lanczossharp`.
-- `mks2021`, which `post-processor` uses for e-reader upscaling.
-- a shared kernel name is not a shared result: none were compared with
-  ImageMagick.
+`sinc`, `sincfast`, `jinc`, `parzen`, `cosine`, `lanczossharp` and `mks2021` are
+ours, in `kernels.rs`, run by the same separable pass as `area`. each was fitted
+to the table `magick -filter X -define filter:verbose=true` prints, to its six
+digits, and a whole picture agrees with ImageMagick 7.1.2 to one level at
+upscales and downscales, in 8-bit RGB and gray and 16-bit gray; alpha matches
+apart from colour under near-transparent pixels. `tests/test_kernels.py` holds
+fixed values and, when `magick` is installed, compares live.
+
+- `sincfast` is `sinc`: ImageMagick's polynomial agrees with it to a millionth.
+- `jinc` is the separable `J1(pi x) / x`, cut at its third zero, as
+  ImageMagick's plain `Jinc` is. the `ewa-*` and `lanczosN-jinc` kernels stay
+  `pic-scale`'s.
+- `J1` is its power series: no table of approximation constants.
+- taps past an edge are dropped and the rest renormalised, as ImageMagick and
+  Pillow do. `pic-scale` repeats the edge instead.
+- a same-size resize is returned as it is, for every kernel. ImageMagick filters
+  it, which only changes the result for kernels that do not pass through their
+  samples (`jinc`, `lanczossharp`, `parzen`, `mks2021`).
+- ours are scalar f32 on `threads` threads, with no SIMD: slower than
+  `pic-scale`'s. profile before optimising.
+- still not here: `lanczos2sharp`, `lanczosradius` and the other ImageMagick
+  names that are one of these with other parameters.
+
+a shared kernel name is still not a shared result for `pic-scale`'s: its
+`lanczos3` differs from ImageMagick's `Lanczos` by up to 29 levels (mean 0.3) on
+a noisy test picture at 2x, worst at the border. the cause was not looked for.
 
 `pic-scale`'s `box` spans twice the scale, so it is not an average; our `area`
 is. report it upstream.

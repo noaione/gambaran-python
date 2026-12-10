@@ -5,6 +5,7 @@ mod edit;
 mod filter;
 mod gain;
 mod icc;
+mod kernels;
 mod ops;
 mod profile;
 mod resize;
@@ -948,8 +949,9 @@ impl Image {
     /// one. `scale` is a number or `(across, down)`.
     ///
     /// `kernel` is any of pic-scale's, such as "nearest", "linear", "cubic",
-    /// "mitchell", "area", "spline36", "lanczos3" or "ewa-lanczos3"; the stubs
-    /// list them all. `linear=True` filters light instead of encoded values.
+    /// "mitchell", "spline36", "lanczos3" or "ewa-lanczos3", or one of ours:
+    /// "area", "sinc", "sincfast", "jinc", "parzen", "cosine", "lanczossharp"
+    /// and "mks2021"; the stubs list them all. `linear=True` filters light instead of encoded values.
     /// The layout is kept, except that a palette is expanded.
     #[pyo3(signature = (size = None, kernel = "lanczos3", *, scale = None, linear = false))]
     fn resize(

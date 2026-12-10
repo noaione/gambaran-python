@@ -6,8 +6,14 @@ import os
 from collections.abc import Buffer, Sequence
 from typing import Literal, final
 
-# Resampling kernels exposed from pic-scale, plus exact area averaging.
+# Resampling kernels exposed from pic-scale, plus exact area averaging and the
+# ones pic-scale lacks, which are ours and follow ImageMagick's definitions.
 # Notes:
+# - `"sinc"`, `"sincfast"`, `"jinc"`, `"parzen"`, `"cosine"`, `"lanczossharp"` and
+#   `"mks2021"` are ours, checked against ImageMagick 7.1.2. `"sincfast"` is
+#   `"sinc"`: ImageMagick's polynomial stand-in agrees to a millionth. Taps past
+#   an edge are dropped and the rest renormalised, as ImageMagick and Pillow do,
+#   not repeated as pic-scale does.
 # - `"area"` is our own exact premultiplied area average (pic-scale's `area`
 #   spans twice the scale).
 # - `"box"` is pic-scale's box filter, whose window spans twice the scale and
@@ -67,6 +73,13 @@ Kernel = Literal[
     "ewa-mitchell-netravalli",
     "ewa-catmull-rom",
     "area",
+    "sinc",
+    "sincfast",
+    "jinc",
+    "parzen",
+    "cosine",
+    "lanczossharp",
+    "mks2021",
     "linear",
     "mitchell",
 ]

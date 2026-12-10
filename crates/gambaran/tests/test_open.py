@@ -575,7 +575,7 @@ def test_converting_to_float_does_not_make_values_linear():
         (lambda image: image.resize((4, 4), scale=2), "size or scale"),
         (lambda image: image.resize((0, 4)), "side"),
         (lambda image: image.resize(scale=-1), "above zero"),
-        (lambda image: image.resize((4, 4), "sinc"), "kernel"),
+        (lambda image: image.resize((4, 4), "no-such-kernel"), "kernel"),
         (lambda image: image.icc_transform("rec601"), "unknown profile"),
         (lambda image: image.icc_transform(b"not a profile"), "colour transform"),
         (lambda image: image.icc_transform("srgb", intent="vivid"), "intent"),

@@ -10,16 +10,31 @@ use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, Resampling, ResamplingFunction, Scaler, ThreadingPolicy,
 };
 
-use crate::convert::{
-    Layout, Space, Target, convert, load_into, raster_of, reserve, sample_bytes, store_into, white,
+use crate::{
+    convert::{
+        Layout, Space, Target, convert, load_into, raster_of, reserve, sample_bytes, store_into,
+        white,
+    },
+    kernels::Filter,
 };
 
 /// The largest side a resize will make.
 pub const MAX_SIDE: u32 = 1 << 16;
 
+/// What does the resampling.
+#[derive(Clone, Copy, Debug)]
+pub enum Kernel {
+    /// One of pic-scale's.
+    Scaler(ResamplingFunction),
+    /// The exact area average, which pic-scale's `area` is not.
+    Area,
+    /// One pic-scale lacks, written out in [`crate::kernels`].
+    Filter(Filter),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    pub kernel: ResamplingFunction,
+    pub kernel: Kernel,
     /// Filter light rather than encoded values.
     pub linear: bool,
     /// The values already are light, as in float files. Converting an integer
@@ -28,9 +43,25 @@ pub struct Options {
     pub threads: usize,
 }
 
-/// The kernel a name means: every one pic-scale has, under its own name.
+/// The kernel a name means: every one pic-scale has, under its own name, and the
+/// ones written here.
 #[must_use]
-pub fn kernel(name: &str) -> Option<ResamplingFunction> {
+pub fn kernel(name: &str) -> Option<Kernel> {
+    let filter = |filter| Some(Kernel::Filter(filter));
+    match name {
+        "area" => Some(Kernel::Area),
+        "sinc" => filter(Filter::Sinc),
+        "sincfast" => filter(Filter::SincFast),
+        "jinc" => filter(Filter::Jinc),
+        "parzen" => filter(Filter::Parzen),
+        "cosine" => filter(Filter::Cosine),
+        "lanczossharp" => filter(Filter::LanczosSharp),
+        "mks2021" => filter(Filter::Mks2021),
+        _ => pic_scale_kernel(name).map(Kernel::Scaler),
+    }
+}
+
+fn pic_scale_kernel(name: &str) -> Option<ResamplingFunction> {
     use ResamplingFunction as F;
     Some(match name {
         "bilinear" => F::Bilinear,
@@ -85,7 +116,6 @@ pub fn kernel(name: &str) -> Option<ResamplingFunction> {
         "lagrange3" => F::Lagrange3,
         "ewa-mitchell-netravalli" => F::EwaMitchellNetravalli,
         "ewa-catmull-rom" => F::EwaCatmullRom,
-        "area" => F::Area,
         // The names vips and Pillow use.
         "linear" => F::Bilinear,
         "mitchell" => F::MitchellNetravalli,
@@ -121,9 +151,13 @@ where
     Ok(out)
 }
 
+/// For each output along an axis: the first sample it reads, and the weight of
+/// each sample from there on.
+type Taps = Vec<(usize, Vec<f32>)>;
+
 /// For each of `to` outputs along an axis of `from` samples: the first sample it
 /// covers, and the share of itself that each sample it covers makes up.
-fn coverage(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+fn coverage(from: usize, to: usize) -> Taps {
     let (from, to) = (from as u64, to as u64);
     (0..to)
         .map(|index| {
@@ -137,11 +171,78 @@ fn coverage(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
         .collect()
 }
 
-/// The exact area average, which pic-scale's `area` is not: its window spans
-/// twice the scale.
-// shortcut: single threaded; split the rows if it ever shows in a profile.
-fn area(raster: &Raster, to: (u32, u32), alpha: bool) -> Result<Raster> {
+/// The taps of `filter` along an axis, the way ImageMagick and Pillow lay them:
+/// shrinking stretches the kernel over the samples that land on one output, and
+/// a tap past the edge is dropped with the rest renormalised, not repeated.
+fn taps(filter: Filter, from: usize, to: usize) -> Taps {
+    let ratio = to as f64 / from as f64;
+    let stretch = ratio.recip().max(1.0);
+    let support = (filter.support() * stretch).max(0.5);
+    (0..to)
+        .map(|index| {
+            let centre = (index as f64 + 0.5) / ratio;
+            let start = (centre - support + 0.5).max(0.0) as usize;
+            let stop = ((centre + support + 0.5).min(from as f64) as usize).max(start + 1);
+            let mut weights: Vec<f64> = (start..stop)
+                .map(|at| filter.weight((at as f64 + 0.5 - centre) / stretch))
+                .collect();
+            let sum: f64 = weights.iter().sum();
+            if sum.abs() > 1e-12 {
+                weights.iter_mut().for_each(|weight| *weight /= sum);
+            } else {
+                // A kernel that sums to nothing here says nothing: take the nearest.
+                weights.fill(0.0);
+                weights[(centre as usize).min(from - 1) - start] = 1.0;
+            }
+            (
+                start,
+                weights.into_iter().map(|weight| weight as f32).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Fills `out`, lines `row` long, one line at a time on up to `threads` threads.
+fn fill_lines(
+    out: &mut [f32],
+    row: usize,
+    threads: usize,
+    fill: impl Fn(usize, &mut [f32]) + Sync,
+) {
+    let lines = out.len() / row;
+    let threads = threads.clamp(1, lines.max(1));
+    if threads == 1 {
+        for (y, line) in out.chunks_exact_mut(row).enumerate() {
+            fill(y, line);
+        }
+        return;
+    }
+    let share = lines.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (block, chunk) in out.chunks_mut(share * row).enumerate() {
+            let fill = &fill;
+            scope.spawn(move || {
+                for (y, line) in chunk.chunks_exact_mut(row).enumerate() {
+                    fill(block * share + y, line);
+                }
+            });
+        }
+    });
+}
+
+/// Resamples with the weights given along each axis, across and then down, in
+/// float. The area average and every kernel of ours are this and differ only in
+/// the weights.
+fn separable(
+    raster: &Raster,
+    to: (u32, u32),
+    alpha: bool,
+    wide: &Taps,
+    tall: &Taps,
+    threads: usize,
+) -> Result<Raster> {
     let channels = raster.channels;
+    let (width, height) = (raster.width as usize, raster.height as usize);
     let opaque = if raster.float {
         1.0
     } else {
@@ -156,15 +257,11 @@ fn area(raster: &Raster, to: (u32, u32), alpha: bool) -> Result<Raster> {
             pixel[..channels - 1].iter_mut().for_each(|v| *v *= covered);
         }
     }
-    let wide = coverage(raster.width as usize, to.0 as usize);
-    let tall = coverage(raster.height as usize, to.1 as usize);
     let row = to.0 as usize * channels;
-    let mut across = vec![0.0f32; row * raster.height as usize];
-    for (line, source) in across
-        .chunks_exact_mut(row)
-        .zip(values.chunks_exact(raster.width as usize * channels))
-    {
-        for (pixel, (start, shares)) in line.chunks_exact_mut(channels).zip(&wide) {
+    let mut across = vec![0.0f32; row * height];
+    fill_lines(&mut across, row, threads, |y, line| {
+        let source = &values[y * width * channels..][..width * channels];
+        for (pixel, (start, shares)) in line.chunks_exact_mut(channels).zip(wide) {
             for (from, share) in source[start * channels..]
                 .chunks_exact(channels)
                 .zip(shares)
@@ -175,16 +272,17 @@ fn area(raster: &Raster, to: (u32, u32), alpha: bool) -> Result<Raster> {
                     .for_each(|(sum, v)| *sum += v * share);
             }
         }
-    }
+    });
     drop(values);
     let mut out = vec![0.0f32; row * to.1 as usize];
-    for (line, (start, shares)) in out.chunks_exact_mut(row).zip(&tall) {
+    fill_lines(&mut out, row, threads, |y, line| {
+        let (start, shares) = &tall[y];
         for (source, share) in across[start * row..].chunks_exact(row).zip(shares) {
             line.iter_mut()
                 .zip(source)
                 .for_each(|(sum, v)| *sum += v * share);
         }
-    }
+    });
     if alpha {
         for pixel in out.chunks_exact_mut(channels) {
             let covered = pixel[channels - 1] / opaque;
@@ -199,16 +297,31 @@ fn area(raster: &Raster, to: (u32, u32), alpha: bool) -> Result<Raster> {
 
 /// One to four interleaved channels; `alpha` says the last one is coverage.
 fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Result<Raster> {
-    if matches!(options.kernel, ResamplingFunction::Area) {
-        return area(raster, to, alpha);
-    }
     let from = (raster.width as usize, raster.height as usize);
+    let function = match options.kernel {
+        Kernel::Scaler(function) => function,
+        // pic-scale's `area` spans twice the scale, so ours is the average.
+        Kernel::Area => {
+            let (wide, tall) = (
+                coverage(from.0, to.0 as usize),
+                coverage(from.1, to.1 as usize),
+            );
+            return separable(raster, to, alpha, &wide, &tall, options.threads);
+        }
+        Kernel::Filter(filter) => {
+            let (wide, tall) = (
+                taps(filter, from.0, to.0 as usize),
+                taps(filter, from.1, to.1 as usize),
+            );
+            return separable(raster, to, alpha, &wide, &tall, options.threads);
+        }
+    };
     let size = (to.0 as usize, to.1 as usize);
     let (source, target) = (
         ImageSize::new(from.0, from.1),
         ImageSize::new(size.0, size.1),
     );
-    let mut scaler = Scaler::new(options.kernel);
+    let mut scaler = Scaler::new(function);
     scaler.set_threading_policy(if options.threads > 1 {
         ThreadingPolicy::Fixed(options.threads)
     } else {
@@ -540,7 +653,8 @@ pub fn resize(
         return linear_yuv(layout, planes, to, options);
     }
     if layout.space != Space::Yuv {
-        let any_count = matches!(options.kernel, ResamplingFunction::Area);
+        // Ours take any number of channels.
+        let any_count = !matches!(options.kernel, Kernel::Scaler(_));
         let raster = if first.channels > 4 && !any_count {
             each_channel(first, to, options)?
         } else if options.linear && matches!(layout.space, Space::Gray | Space::Rgb) {
@@ -620,7 +734,7 @@ mod tests {
     fn linear_light_keeps_fine_detail_brighter() {
         let stripes = raster_of(4, 1, 1, 8, vec![0, 255, 0, 255]);
         let options = Options {
-            kernel: ResamplingFunction::Bilinear,
+            kernel: Kernel::Scaler(ResamplingFunction::Bilinear),
             linear: true,
             light: false,
             threads: 1,
