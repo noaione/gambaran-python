@@ -11,6 +11,8 @@ from PIL import Image, ImageFilter
 import gambaran
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from gambaran._gambaran import Edge
 
 NUMPY_EDGES: dict[Edge, str] = {
@@ -229,3 +231,57 @@ def test_blur_refuses_bad_radii(radius: float):
 def test_blur_refuses_unknown_methods():
     with pytest.raises(ValueError, match="method"):
         gambaran.from_array(noise(5, 5)).blur(1, "tent")  # pyrefly: ignore[bad-argument-type]
+
+
+def windows(array: np.ndarray, size: int, reduce: Callable[..., np.ndarray]) -> np.ndarray:
+    """The reduction over every `size` x `size` window, the edge pixel repeated."""
+    flat = array.reshape(*array.shape[:2], -1)
+    margin = size // 2
+    padded = np.pad(flat, ((margin, margin), (margin, margin), (0, 0)), mode="edge")
+    stack = [padded[y : y + flat.shape[0], x : x + flat.shape[1]] for y in range(size) for x in range(size)]
+    return reduce(np.stack(stack), axis=0).reshape(array.shape)
+
+
+@pytest.mark.parametrize("size", [1, 3, 5, 9])
+@pytest.mark.parametrize("shape", [(17, 23), (17, 23, 2), (17, 23, 3), (17, 23, 4)])
+@pytest.mark.parametrize(("name", "reduce"), [("min_filter", np.min), ("max_filter", np.max)])
+def test_min_and_max_filters_match_numpy(
+    shape: tuple[int, ...], size: int, name: str, reduce: Callable[..., np.ndarray]
+):
+    array = noise(*shape)
+    got = np.asarray(getattr(gambaran.from_array(array), name)(size))
+    np.testing.assert_array_equal(got, windows(array, size, reduce))
+
+
+@pytest.mark.parametrize(("name", "reduce"), [("min_filter", np.min), ("max_filter", np.max)])
+@pytest.mark.parametrize(("dtype", "top"), [(np.uint16, 65536), (np.float32, 1)])
+def test_min_and_max_filters_of_deep_images(name: str, reduce: Callable[..., np.ndarray], dtype: type, top: int):
+    array = (noise(15, 19, 3, dtype=np.uint16, top=65536) / (65535 if dtype == np.float32 else 1)).astype(dtype)
+    got = np.asarray(getattr(gambaran.from_array(array), name)(5))
+    np.testing.assert_array_equal(got, windows(array, 5, reduce))
+
+
+@pytest.mark.parametrize(
+    ("name", "pillow"), [("min_filter", ImageFilter.MinFilter), ("max_filter", ImageFilter.MaxFilter)]
+)
+def test_min_and_max_filters_match_pillow(name: str, pillow: Callable[[int], ImageFilter.Filter]):
+    array = noise(21, 29, 3)
+    expected = np.asarray(Image.fromarray(array).filter(pillow(5)))
+    got = np.asarray(getattr(gambaran.from_array(array), name)(5))
+    # Pillow leaves the outer rows and columns as they were; inside they agree.
+    np.testing.assert_array_equal(got[2:-2, 2:-2], expected[2:-2, 2:-2])
+
+
+def test_min_and_max_filters_are_the_same_with_any_thread_count():
+    array = noise(70, 50, 3)
+    for name in ("min_filter", "max_filter"):
+        one = np.asarray(getattr(gambaran.from_array(array, threads=1), name)(7))
+        many = np.asarray(getattr(gambaran.from_array(array, threads=4), name)(7))
+        np.testing.assert_array_equal(one, many)
+
+
+@pytest.mark.parametrize("size", [0, 2, 4, 257, -1])
+def test_min_and_max_filters_refuse_bad_sizes(size: int):
+    for name in ("min_filter", "max_filter"):
+        with pytest.raises((ValueError, OverflowError), match=r"size|negative|unsigned|overflow"):
+            getattr(gambaran.from_array(noise(5, 5)), name)(size)

@@ -13,7 +13,10 @@ use libblur::{
     gaussian_blur_f32, stack_blur, stack_blur_f32,
 };
 
-use crate::convert::{load_into, raster_of, reserve, sample_bytes, store_into, white};
+use crate::{
+    convert::{load_into, raster_of, reserve, sample_bytes, store_into, white},
+    resize::{fill_blocks, fill_lines},
+};
 
 /// The widest median. Every pixel looks at the square of it.
 pub const MAX_MEDIAN: usize = 31;
@@ -99,6 +102,111 @@ pub fn median(raster: &Raster, size: usize, threads: usize) -> Result<Raster> {
             });
         }
     });
+    let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
+    store_into(raster.bit_depth, out.into_iter(), &mut data);
+    Ok(raster_of(
+        raster.width,
+        raster.height,
+        channels,
+        raster.bit_depth,
+        data,
+    ))
+}
+
+/// The widest minimum or maximum. Each sample costs two passes of this many
+/// comparisons.
+pub const MAX_EXTREME: usize = 255;
+
+#[derive(Clone, Copy)]
+pub enum Extreme {
+    Min,
+    Max,
+}
+
+fn pick<T: PartialOrd, const MIN: bool>(a: T, b: T) -> T {
+    let better = if MIN { b < a } else { b > a };
+    if better { b } else { a }
+}
+
+/// The smallest or largest sample of every `size` x `size` window, as two
+/// passes, across and then down, each a comparison of whole shifted lines that
+/// the compiler vectorises. The edge is repeated outwards.
+///
+/// shortcut: cost grows with `size`; van Herk's scheme would not, when a window
+/// wider than about 31 is wanted.
+fn extreme_of<T, const MIN: bool>(
+    src: &[T],
+    (width, height): (usize, usize),
+    channels: usize,
+    size: usize,
+    threads: usize,
+) -> Vec<T>
+where
+    T: Copy + Default + PartialOrd + Send + Sync,
+{
+    let row = width * channels;
+    let margin = size / 2;
+    let mut across = vec![T::default(); src.len()];
+    fill_blocks(&mut across, row, threads, |first, block| {
+        let mut padded = vec![T::default(); row + 2 * margin * channels];
+        for (y, out) in block.chunks_exact_mut(row).enumerate() {
+            let line = &src[(first + y) * row..][..row];
+            let (left, rest) = padded.split_at_mut(margin * channels);
+            let (middle, right) = rest.split_at_mut(row);
+            for (index, sample) in left.iter_mut().enumerate() {
+                *sample = line[index % channels];
+            }
+            middle.copy_from_slice(line);
+            for (index, sample) in right.iter_mut().enumerate() {
+                *sample = line[row - channels + index % channels];
+            }
+            out.copy_from_slice(&padded[..row]);
+            for shift in 1..size {
+                for (out, &sample) in out.iter_mut().zip(&padded[shift * channels..]) {
+                    *out = pick::<T, MIN>(*out, sample);
+                }
+            }
+        }
+    });
+    let mut down = vec![T::default(); src.len()];
+    fill_lines(&mut down, row, threads, |y, line| {
+        let at = |step: usize| {
+            let from = (y + step).saturating_sub(margin).min(height - 1);
+            &across[from * row..][..row]
+        };
+        line.copy_from_slice(at(0));
+        for step in 1..size {
+            for (out, &sample) in line.iter_mut().zip(at(step)) {
+                *out = pick::<T, MIN>(*out, sample);
+            }
+        }
+    });
+    down
+}
+
+/// The smallest or largest value of every `size` x `size` neighbourhood,
+/// channel by channel (alpha too), as `median` does it.
+pub fn extreme(raster: &Raster, size: usize, which: Extreme, threads: usize) -> Result<Raster> {
+    let dims = (raster.width as usize, raster.height as usize);
+    let channels = raster.channels;
+    let run = |src: &[u8]| match which {
+        Extreme::Min => extreme_of::<u8, true>(src, dims, channels, size, threads),
+        Extreme::Max => extreme_of::<u8, false>(src, dims, channels, size, threads),
+    };
+    if raster.bit_depth == 8 {
+        let data = run(&raster.data);
+        return Ok(raster_of(raster.width, raster.height, channels, 8, data));
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(raster.data.len() / sample_bytes(raster.bit_depth))
+        .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
+    load_into(&raster.data, raster.bit_depth, &mut values);
+    let out = match which {
+        Extreme::Min => extreme_of::<f32, true>(&values, dims, channels, size, threads),
+        Extreme::Max => extreme_of::<f32, false>(&values, dims, channels, size, threads),
+    };
+    drop(values);
     let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
     store_into(raster.bit_depth, out.into_iter(), &mut data);
     Ok(raster_of(

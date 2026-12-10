@@ -494,6 +494,21 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 impl Image {
+    /// [`Image::min_filter`] and [`Image::max_filter`].
+    fn extreme(&self, py: Python<'_>, size: usize, which: filter::Extreme) -> PyResult<Self> {
+        if size.is_multiple_of(2) || size > filter::MAX_EXTREME {
+            return Err(invalid(format!(
+                "size is an odd number up to {}",
+                filter::MAX_EXTREME
+            )));
+        }
+        let (layout, raster) = raster(py, self)?;
+        let threads = self.threads.get();
+        let made = py
+            .detach(|| filter::extreme(&raster, size, which, threads))
+            .map_err(error)?;
+        self.derived(py, layout, vec![made], self.icc.clone())
+    }
     /// Turns or mirrors every plane.
     fn oriented(&self, py: Python<'_>, orientation: Orientation) -> PyResult<Self> {
         let transform = Transform::from_orientation(orientation);
@@ -884,6 +899,20 @@ impl Image {
             .detach(|| filter::blur(&raster, radius, method, threads))
             .map_err(error)?;
         self.derived(py, layout, vec![made], self.icc.clone())
+    }
+
+    /// The smallest value of every `size` x `size` neighbourhood, channel by
+    /// channel: dark areas grow.
+    #[pyo3(signature = (size = 3))]
+    fn min_filter(&self, py: Python<'_>, size: usize) -> PyResult<Self> {
+        self.extreme(py, size, filter::Extreme::Min)
+    }
+
+    /// The largest value of every `size` x `size` neighbourhood, channel by
+    /// channel: light areas grow.
+    #[pyo3(signature = (size = 3))]
+    fn max_filter(&self, py: Python<'_>, size: usize) -> PyResult<Self> {
+        self.extreme(py, size, filter::Extreme::Max)
     }
 
     /// A palette ("P") image of an 8-bit gray or RGB(A) one.

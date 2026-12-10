@@ -132,6 +132,7 @@ img = gambaran.from_array(model_output)  # uint8, uint16, or float32
 | `crop(box)`, `rot(angle)`, `flip(direction)` | zero-conversion on native pixels (mid-chroma crop becomes 4:4:4) |
 | `paste(other, pos, mask=None)`, `embed(...)`, `flatten(bg=None)`, `drop_alpha()` | composite, pad (`mirror`/`copy`/`repeat`), or remove alpha |
 | `lut(table)`, `median(size=3)`, `quantize(...)` | tone tables, median filter, palette quantization |
+| `min_filter(size=3)`, `max_filter(size=3)` | erosion and dilation per channel |
 | `blur(radius, method="gaussian")` | Gaussian, box or stack blur, alpha-aware |
 | `filter(kernel, scale, offset, edge)` | convolution with any odd kernel, as `ImageFilter.Kernel` (rows read top down) |
 | `channel(which)`, `histogram()`, `extrema()` | extract channel (`"A"`, `"K"`, index) and stats |

@@ -1,8 +1,8 @@
 # implementation: filters
 
 what could be added next to `median` and `quantize` in `filter.rs`, and what
-stays out. written on 2026-12-10; `filter` and `blur` are built, the rest is
-not.
+stays out. written on 2026-12-10; `filter`, `blur`, `min_filter` and
+`max_filter` are built, the rest is not.
 
 ## where the line is
 
@@ -81,6 +81,10 @@ things to settle before depending on it:
   to 15 levels and doubled on flat pictures, so `box` runs on one thread (13 ms
   for 12 MP). `gaussian_blur`, `stack_blur` and `filter_2d` give the same bytes
   on one and ten threads. recheck `box` when libblur is bumped.
+- `Image.min_filter(size)` and `max_filter(size)`: two passes of whole shifted
+  lines compared elementwise, on the bytes for 8-bit. 12 MP RGB 3x3 takes 8 ms
+  on one thread (Pillow: 1460 ms), 31x31 takes 33 ms. the cost is linear in
+  `size`, capped at 255; van Herk's scheme would make it flat if that matters.
 - not done: a separable pair for `filter` (`filter_1d_exact`); `blur` has an
   edge mode of clamp only; the edge modes libblur offers apply to `filter`.
 
@@ -91,9 +95,6 @@ things to settle before depending on it:
 
 then, not libblur:
 
-- **min and max filters** (erode, dilate): libblur has no morphology. these are
-  `median`'s loop with a different reduce, so extend `filter.rs` instead of a
-  new dependency. separable for rectangular windows.
 - **bilateral**: libblur has it. low priority, slow, and denoising belongs to
   whoever needs it.
 

@@ -17,6 +17,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **Resize:** 8-bit gray, RGB and four-channel-without-alpha pictures resize in
   integers (NEON on aarch64), about 3 to 5 times faster again; within one level of
   the float result.
+- `Image.min_filter` and `Image.max_filter`, up to 255 wide; a 3x3 on 12 MP RGB
+  takes 8 ms where Pillow's `MinFilter` takes 1.5 s.
 - `Image.blur`: exact Gaussian, box and stack blurs on `libblur`, with colour
   weighed by alpha.
 - `Image.filter`, convolution with any odd kernel on 8-bit, 16-bit and float

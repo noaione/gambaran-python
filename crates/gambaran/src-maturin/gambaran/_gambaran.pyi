@@ -1465,6 +1465,50 @@ class Image(Buffer):
             ``radius`` is negative, not finite or too large, or ``method`` is unknown.
         """
 
+    def min_filter(self, size: int = 3) -> Image:
+        """Take the smallest value of every ``size x size`` neighbourhood, channel by channel (alpha too).
+
+        Dark areas grow, as with ``ImageFilter.MinFilter`` (erosion); edge pixels are repeated outwards.
+
+        Parameters
+        ----------
+        size: int
+            Odd window width/height up to ``255``. Defaults to ``3``. The cost
+            grows with ``size``.
+
+        Returns
+        -------
+        :class:`Image`
+            Filtered image, in the same mode and depth.
+
+        Raises
+        ------
+        ValueError
+            ``size`` is even or greater than ``255``.
+        """
+
+    def max_filter(self, size: int = 3) -> Image:
+        """Take the largest value of every ``size x size`` neighbourhood, channel by channel (alpha too).
+
+        Light areas grow, as with ``ImageFilter.MaxFilter`` (dilation); edge pixels are repeated outwards.
+
+        Parameters
+        ----------
+        size: int
+            Odd window width/height up to ``255``. Defaults to ``3``. The cost
+            grows with ``size``.
+
+        Returns
+        -------
+        :class:`Image`
+            Filtered image, in the same mode and depth.
+
+        Raises
+        ------
+        ValueError
+            ``size`` is even or greater than ``255``.
+        """
+
     def median(self, size: int = 3) -> Image:
         """Apply a ``size x size`` per-channel median filter, repeating edge pixels.
 
