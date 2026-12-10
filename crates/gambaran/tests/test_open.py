@@ -135,7 +135,9 @@ def test_area_is_the_exact_average(size: tuple[int, int]):
     exact = covered(64, size[1]) @ gray @ covered(96, size[0]).T
     for depth, scale in ((8, 1), (16, 257), (32, 1 / 255)):
         got = np.asarray(image.convert(bit_depth=depth).resize(size, "area")) / scale
-        assert np.abs(got - exact).max() <= 0.51, depth
+        # 8-bit takes the integer path, whose 14-bit weights add a little error
+        # to the rounding.
+        assert np.abs(got - exact).max() <= (0.55 if depth == 8 else 0.51), depth
 
 
 def test_area_does_not_bleed_colour_from_transparent_pixels():

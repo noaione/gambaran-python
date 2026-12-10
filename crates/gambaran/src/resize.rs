@@ -15,6 +15,7 @@ use crate::{
         Layout, Space, Target, convert, load_into, raster_of, reserve, sample_bytes, store_into,
         white,
     },
+    fixed,
     kernels::Filter,
 };
 
@@ -153,11 +154,11 @@ where
 
 /// For each output along an axis: the first sample it reads, and the weight of
 /// each sample from there on.
-type Taps = Vec<(usize, Vec<f32>)>;
+pub(crate) type Taps = Vec<(usize, Vec<f32>)>;
 
 /// For each of `to` outputs along an axis of `from` samples: the first sample it
 /// covers, and the share of itself that each sample it covers makes up.
-fn coverage(from: usize, to: usize) -> Taps {
+pub(crate) fn coverage(from: usize, to: usize) -> Taps {
     let (from, to) = (from as u64, to as u64);
     (0..to)
         .map(|index| {
@@ -174,7 +175,7 @@ fn coverage(from: usize, to: usize) -> Taps {
 /// The taps of `filter` along an axis, the way ImageMagick and Pillow lay them:
 /// shrinking stretches the kernel over the samples that land on one output, and
 /// a tap past the edge is dropped with the rest renormalised, not repeated.
-fn taps(filter: Filter, from: usize, to: usize) -> Taps {
+pub(crate) fn taps(filter: Filter, from: usize, to: usize) -> Taps {
     let ratio = to as f64 / from as f64;
     let stretch = ratio.recip().max(1.0);
     let support = (filter.support() * stretch).max(0.5);
@@ -207,12 +208,13 @@ fn taps(filter: Filter, from: usize, to: usize) -> Taps {
 ///
 /// There are several blocks to a thread and each takes the next one when it is
 /// done, so a slow core (or one a busy neighbour has taken) does not hold up the
-/// rest.
-fn fill_blocks(
-    out: &mut [f32],
+/// rest. The threads are scoped and made for the call: a pool kept between calls
+/// would not survive a `fork`, which Python's multiprocessing does.
+pub(crate) fn fill_blocks<T: Send>(
+    out: &mut [T],
     row: usize,
     threads: usize,
-    fill: impl Fn(usize, &mut [f32]) + Sync,
+    fill: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let lines = out.len() / row;
     let threads = threads.clamp(1, lines.max(1));
@@ -236,11 +238,11 @@ fn fill_blocks(
 }
 
 /// [`fill_blocks`], a line at a time.
-fn fill_lines(
-    out: &mut [f32],
+pub(crate) fn fill_lines<T: Send>(
+    out: &mut [T],
     row: usize,
     threads: usize,
-    fill: impl Fn(usize, &mut [f32]) + Sync,
+    fill: impl Fn(usize, &mut [T]) + Sync,
 ) {
     fill_blocks(out, row, threads, |first, block| {
         for (y, line) in block.chunks_exact_mut(row).enumerate() {
@@ -419,10 +421,25 @@ fn unpremultiply<const N: usize>(line: &mut [f32], scale: f32) {
     }
 }
 
-/// Resamples with the weights given along each axis, across and then down, in
-/// float. The area average and every kernel of ours are this and differ only in
-/// the weights.
+/// Resamples with the weights given along each axis. The area average and every
+/// kernel of ours are this and differ only in the weights.
 fn separable(
+    raster: &Raster,
+    to: (u32, u32),
+    alpha: bool,
+    wide: &Taps,
+    tall: &Taps,
+    threads: usize,
+) -> Result<Raster> {
+    if fixed::takes(raster, alpha) {
+        fixed::resample(raster, to, wide, tall, threads)
+    } else {
+        separable_float(raster, to, alpha, wide, tall, threads)
+    }
+}
+
+/// [`separable`] in float, across and then down or the other way round.
+pub(crate) fn separable_float(
     raster: &Raster,
     to: (u32, u32),
     alpha: bool,

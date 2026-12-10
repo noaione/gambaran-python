@@ -3,6 +3,7 @@
 mod convert;
 mod edit;
 mod filter;
+mod fixed;
 mod gain;
 mod icc;
 mod kernels;

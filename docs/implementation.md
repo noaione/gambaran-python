@@ -31,15 +31,22 @@ fixed values and, when `magick` is installed, compares live.
 - a same-size resize is returned as it is, for every kernel. ImageMagick filters
   it, which only changes the result for kernels that do not pass through their
   samples (`jinc`, `lanczossharp`, `parzen`, `mks2021`).
-- ours are f32 on `threads` threads and about 6x slower than `pic-scale`'s
-  (4000x3000 RGB to half: 15 ms against 2.4 ms on ten cores, 63 ms against 8 ms
-  on one). no intrinsics: the lanes are fixed-size arrays the compiler
-  vectorises, which took the horizontal pass from scalar to 4 lanes (4 to 6x),
-  and the vertical pass is tiled to stay in L1. what is left is memory: the
-  picture goes through f32, four times the bytes `pic-scale` moves. next steps,
-  in order of size: read `u8` straight in the first pass instead of widening it
-  first, then fixed-point `i16` weights with `std::arch` NEON and AVX2 behind
-  run-time detection (see goresan's SIMD rule).
+- 8-bit gray, RGB and RGBA-less pictures (`fixed.rs`) go through integers: `i16`
+  weights with 14 fractional bits, a first pass that reads the bytes and keeps
+  `i16` with 6, a second that narrows, so the picture moves at a quarter of the
+  f32 bytes. the result is within one level of the f32 path and of ImageMagick,
+  and a flat area stays flat exactly. aarch64 has NEON for the sums
+  (`std::arch`, bit for bit what the portable code gives, tested); x86-64 has
+  only what the compiler makes of the portable code with AVX2 as the baseline,
+  and that was never run here, only built. alpha, 16-bit, f32 and linear-light
+  resizes still use the f32 lanes.
+- 4000x3000 RGB to half, Apple M4: `sinc` 5.4 ms on ten threads and 27 ms on
+  one, `area` 5 and 21 ms, `mks2021` 7 and 34 ms; `pic-scale`'s `lanczos3`
+  is 2.3 and 8 ms, so it is still about 2.5x ahead per tap on one thread. the
+  vertical pass is most of what is left. RGBA (about 15 ms for `sinc`) is the
+  next thing to move onto the integer path.
+- a persistent thread pool was tried and dropped: 15% on small pictures, nothing
+  on large ones, and it does not survive `fork()` (Python's `multiprocessing`).
 - still not here: `lanczos2sharp`, `lanczosradius` and the other ImageMagick
   names that are one of these with other parameters.
 

@@ -14,6 +14,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **Resize:** the kernels `sinc`, `sincfast`, `jinc`, `parzen`, `cosine`,
   `lanczossharp` and `mks2021`, written here to match ImageMagick; `area` now
   uses `threads` too, and both run vectorised passes.
+- **Resize:** 8-bit gray, RGB and four-channel-without-alpha pictures resize in
+  integers (NEON on aarch64), about 3 to 5 times faster again; within one level of
+  the float result.
 - `allow_truncated` also covers farbfeld, binary netpbm, and uncompressed BMP and
   TGA: the rows a cut-off file lacks read as zero.
 
