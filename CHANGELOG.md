@@ -15,6 +15,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ### Build
 
 - **HEIC**: Bump hpvcd to `0.3.8` which contains the alpha bugfix
+- **Resize**: Bump `pic-scale` to `0.7.16`
 
 ## [0.0.2] - 2026-12-08
 
