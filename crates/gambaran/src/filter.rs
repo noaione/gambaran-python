@@ -7,8 +7,10 @@ use gambaran_dasar::{
     raster::Raster,
 };
 use libblur::{
-    BlurError, BlurImage, BlurImageMut, EdgeMode, EdgeMode2D, FastBlurChannels, KernelShape,
-    Scalar, ThreadingPolicy, filter_2d,
+    AnisotropicRadius, BlurError, BlurImage, BlurImageMut, BoxBlurParameters, ConvolutionMode,
+    EdgeMode, EdgeMode2D, FastBlurChannels, GaussianBlurParams, IeeeBinaryConvolutionMode,
+    KernelShape, Scalar, ThreadingPolicy, box_blur, box_blur_f32, filter_2d, gaussian_blur,
+    gaussian_blur_f32, stack_blur, stack_blur_f32,
 };
 
 use crate::convert::{load_into, raster_of, reserve, sample_bytes, store_into, white};
@@ -249,6 +251,89 @@ pub fn convolve(
         |src, dst| filter_2d::<u8, f32>(src, dst, kernel, shape, edges, constant, policy),
         |src, dst| filter_2d::<f32, f32>(src, dst, kernel, shape, edges, constant, policy),
     )
+}
+
+/// The widest blur: a radius, or a sigma, in pixels.
+pub const MAX_BLUR: f32 = 1000.0;
+
+#[derive(Clone, Copy)]
+pub enum Blur {
+    Gaussian,
+    Box,
+    Stack,
+}
+
+pub fn blur_method(name: &str) -> Option<Blur> {
+    Some(match name {
+        "gaussian" => Blur::Gaussian,
+        "box" => Blur::Box,
+        "stack" => Blur::Stack,
+        _ => return None,
+    })
+}
+
+/// Blurs the colour weighed by alpha, so what is clear does not bleed in. The
+/// edge is repeated outwards, as for `median`. `radius` is the sigma of the
+/// Gaussian, and for the others the half-width of the window, rounded.
+pub fn blur(raster: &Raster, radius: f32, method: Blur, threads: usize) -> Result<Raster> {
+    let window = radius.round() as u32;
+    if radius == 0.0 || (window == 0 && !matches!(method, Blur::Gaussian)) {
+        return Ok(raster.clone());
+    }
+    let policy = policy(threads);
+    match method {
+        Blur::Gaussian => {
+            let sigma = f64::from(radius);
+            let params = GaussianBlurParams {
+                x_kernel: 0,
+                x_sigma: sigma,
+                y_kernel: 0,
+                y_sigma: sigma,
+            };
+            let edges = EdgeMode2D::new(EdgeMode::Clamp);
+            through(
+                raster,
+                true,
+                0.0,
+                |src, dst| gaussian_blur(src, dst, params, edges, policy, ConvolutionMode::Exact),
+                |src, dst| {
+                    let mode = IeeeBinaryConvolutionMode::Normal;
+                    gaussian_blur_f32(src, dst, params, edges, policy, mode)
+                },
+            )
+        }
+        Blur::Box => {
+            let params = BoxBlurParameters::new(2 * window + 1);
+            // shortcut: libblur 0.24.3's box blur is wrong along the seams
+            // between its threads (up to 15 levels, doubled on flat pictures);
+            // one thread takes 13 ms for 12 MP. Recheck when libblur is bumped.
+            let policy = ThreadingPolicy::Single;
+            through(
+                raster,
+                true,
+                0.0,
+                |src, dst| box_blur(src, dst, params, policy),
+                |src, dst| box_blur_f32(src, dst, params, policy),
+            )
+        }
+        Blur::Stack => {
+            let around = AnisotropicRadius::new(window);
+            // Stack blur works in place, on a copy of the source.
+            through(
+                raster,
+                true,
+                0.0,
+                |src, dst| {
+                    dst.data.borrow_mut().copy_from_slice(src.data.as_ref());
+                    stack_blur(dst, around, policy)
+                },
+                |src, dst| {
+                    dst.data.borrow_mut().copy_from_slice(src.data.as_ref());
+                    stack_blur_f32(dst, around, policy)
+                },
+            )
+        }
+    }
 }
 
 /// Red, green, blue and alpha. Three channel pictures leave alpha at zero.

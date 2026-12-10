@@ -160,6 +160,7 @@ Transfer = (
 )
 
 Edge = Literal["clamp", "wrap", "reflect", "reflect101", "constant"]
+BlurMethod = Literal["gaussian", "box", "stack"]
 Intent = Literal["perceptual", "relative", "saturation", "absolute"]
 Interpolation = Literal["linear", "tetrahedral", "pyramid", "prism"]
 
@@ -1435,6 +1436,33 @@ class Image(Buffer):
         ValueError
             ``kernel`` is empty, uneven, or has an even side, ``scale`` is zero,
             or a value is not finite or ``edge`` is unknown.
+        """
+
+    def blur(self, radius: float, method: BlurMethod = "gaussian") -> Image:
+        """Blur the image, repeating edge pixels. Colour is weighed by alpha, so clear pixels do not bleed in.
+
+        Parameters
+        ----------
+        radius: float
+            For ``"gaussian"``, the standard deviation in pixels (Pillow's
+            ``GaussianBlur`` radius); for ``"box"`` and ``"stack"``, the
+            half-width of the window, rounded to whole pixels. ``0`` returns the
+            image as it is. At most ``1000``.
+        method: str
+            ``"gaussian"`` is exact, and its cost grows with ``radius``. ``"box"``
+            is the mean of a ``2 * radius + 1`` square, and runs on one thread.
+            ``"stack"`` weighs the window with a triangle, close to a Gaussian
+            of about half the radius, at a cost that does not depend on it.
+
+        Returns
+        -------
+        :class:`Image`
+            Blurred image, in the same mode and depth.
+
+        Raises
+        ------
+        ValueError
+            ``radius`` is negative, not finite or too large, or ``method`` is unknown.
         """
 
     def median(self, size: int = 3) -> Image:

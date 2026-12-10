@@ -122,3 +122,110 @@ def test_filter_uses_every_thread_count():
     one = np.asarray(gambaran.from_array(array, threads=1).filter(kernel))
     many = np.asarray(gambaran.from_array(array, threads=4).filter(kernel))
     np.testing.assert_array_equal(one, many)
+
+
+def kernel_size(sigma: float) -> int:
+    """The window libblur picks for a sigma (OpenCV's rule, widened)."""
+    size = int(max(((sigma - 0.8) / 0.3 + 1) * 2 + 1, 3))
+    return size + 1 if size % 2 == 0 else size
+
+
+def gaussian(array: np.ndarray, sigma: float) -> np.ndarray:
+    """A separable Gaussian with the edge pixel repeated, on float samples."""
+    size = kernel_size(sigma)
+    at = np.arange(size) - size // 2
+    weights = np.exp(-0.5 * (at / sigma) ** 2)
+    weights /= weights.sum()
+    return correlate(correlate(array, weights[None, :]), weights[:, None])
+
+
+def weigh(array: np.ndarray, top: float, divide: bool = False) -> np.ndarray:
+    """Colour times alpha, or divided by it where there is any."""
+    alpha = array[..., -1:] / top
+    with np.errstate(divide="ignore", invalid="ignore"):
+        colour = np.where(alpha > 0, array[..., :-1] / alpha, 0) if divide else array[..., :-1] * alpha
+    return np.concatenate([colour, array[..., -1:]], axis=-1)
+
+
+@pytest.mark.parametrize("sigma", [0.5, 1.0, 2.5, 6.0])
+@pytest.mark.parametrize("shape", [(23, 31), (23, 31, 2), (23, 31, 3), (23, 31, 4)])
+def test_gaussian_blur_matches_the_sum(shape: tuple[int, ...], sigma: float):
+    array = noise(*shape)
+    got = np.asarray(gambaran.from_array(array).blur(sigma))
+    if len(shape) == 3 and shape[2] % 2 == 0:
+        expected = weigh(gaussian(weigh(array.astype(np.float64), 255), sigma), 255, divide=True)
+    else:
+        expected = gaussian(array, sigma)
+    assert np.abs(got - rounded(expected, 255)).max() <= 1
+
+
+@pytest.mark.parametrize(("dtype", "top"), [(np.uint16, 65535), (np.float32, 1.0)])
+def test_gaussian_blur_of_deep_images(dtype: type, top: float):
+    array = noise(19, 17, 4, dtype=dtype, top=65536) if dtype == np.uint16 else noise(19, 17, 4) / np.float32(255)
+    got = np.asarray(gambaran.from_array(array.astype(dtype)).blur(1.5))
+    expected = weigh(gaussian(weigh(array.astype(np.float64), top), 1.5), top, divide=True)
+    np.testing.assert_allclose(
+        got, rounded(expected, top) if dtype == np.uint16 else expected, atol=1 if dtype == np.uint16 else 1e-3
+    )
+
+
+def test_blur_does_not_bleed_colour_from_clear_pixels():
+    rgba = np.zeros((9, 9, 4), np.uint8)
+    rgba[:, :4] = (200, 30, 30, 255)
+    rgba[:, 4:] = (0, 255, 0, 0)
+    for method in ("gaussian", "box", "stack"):
+        out = np.asarray(gambaran.from_array(rgba).blur(2, method))
+        seen = out[..., 3] > 0
+        assert seen.any()
+        assert np.abs(out[seen][:, :3].astype(int) - (200, 30, 30)).max() <= 2, method
+
+
+def test_box_blur_is_the_mean_of_the_window():
+    array = noise(21, 25, 3)
+    got = np.asarray(gambaran.from_array(array).blur(2, "box"))
+    expected = rounded(correlate(array, np.full((5, 5), 1 / 25)), 255)
+    inside = (slice(2, -2), slice(2, -2))
+    assert np.abs(got[inside] - expected[inside]).max() <= 1
+
+
+@pytest.mark.parametrize("method", ["gaussian", "box", "stack"])
+def test_blur_keeps_flat_pictures_flat_and_nothing_at_zero(method: str):
+    flat = np.full((16, 20, 3), 77, np.uint8)
+    image = gambaran.from_array(flat)
+    np.testing.assert_array_equal(np.asarray(image.blur(3, method)), flat)  # pyrefly: ignore[bad-argument-type]
+    array = noise(7, 9, 3)
+    np.testing.assert_array_equal(np.asarray(gambaran.from_array(array).blur(0, method)), array)  # pyrefly: ignore[bad-argument-type]
+
+
+def test_stack_blur_is_close_to_a_gaussian():
+    smooth = np.clip(np.cumsum(np.cumsum(np.random.default_rng(2).normal(0, 3, (80, 100)), 0), 1) % 256, 0, 255)
+    image = gambaran.from_array(smooth.astype(np.uint8))
+    exact = np.asarray(image.blur(3)).astype(int)
+    stack = np.asarray(image.blur(6, "stack")).astype(int)
+    assert np.abs(exact - stack)[10:-10, 10:-10].mean() < 2
+
+
+def test_blur_keeps_what_the_image_has():
+    image = gambaran.from_array(noise(8, 9, 3), profile="display-p3")
+    made = image.blur(1)
+    assert (made.mode, made.size) == ("RGB", image.size)
+    assert made.profile is not None
+
+
+@pytest.mark.parametrize("method", ["gaussian", "box", "stack"])
+def test_blur_gives_the_same_with_any_thread_count(method: str):
+    array = noise(60, 70, 4)
+    one = np.asarray(gambaran.from_array(array, threads=1).blur(3, method))  # pyrefly: ignore[bad-argument-type]
+    many = np.asarray(gambaran.from_array(array, threads=4).blur(3, method))  # pyrefly: ignore[bad-argument-type]
+    np.testing.assert_array_equal(one, many)
+
+
+@pytest.mark.parametrize("radius", [-1, float("nan"), float("inf"), 1001])
+def test_blur_refuses_bad_radii(radius: float):
+    with pytest.raises(ValueError, match="radius"):
+        gambaran.from_array(noise(5, 5)).blur(radius)
+
+
+def test_blur_refuses_unknown_methods():
+    with pytest.raises(ValueError, match="method"):
+        gambaran.from_array(noise(5, 5)).blur(1, "tent")  # pyrefly: ignore[bad-argument-type]

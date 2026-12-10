@@ -865,6 +865,27 @@ impl Image {
         self.derived(py, layout, vec![made], self.icc.clone())
     }
 
+    /// The image blurred. `radius` is the sigma of the Gaussian, or the
+    /// half-width of the window of a "box" or "stack" blur (rounded to whole
+    /// pixels). Colour is weighed by alpha, so what is clear does not bleed in.
+    #[pyo3(signature = (radius, method = "gaussian"))]
+    fn blur(&self, py: Python<'_>, radius: f32, method: &str) -> PyResult<Self> {
+        if !(0.0..=filter::MAX_BLUR).contains(&radius) {
+            return Err(invalid(format!(
+                "radius is a number from 0 to {}",
+                filter::MAX_BLUR
+            )));
+        }
+        let method = filter::blur_method(method)
+            .ok_or_else(|| invalid("method is one of gaussian, box and stack"))?;
+        let (layout, raster) = raster(py, self)?;
+        let threads = self.threads.get();
+        let made = py
+            .detach(|| filter::blur(&raster, radius, method, threads))
+            .map_err(error)?;
+        self.derived(py, layout, vec![made], self.icc.clone())
+    }
+
     /// A palette ("P") image of an 8-bit gray or RGB(A) one.
     ///
     /// With `palette`, every pixel takes the nearest of its colours: a palette

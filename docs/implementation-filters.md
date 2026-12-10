@@ -1,7 +1,8 @@
 # implementation: filters
 
 what could be added next to `median` and `quantize` in `filter.rs`, and what
-stays out. written on 2026-12-10; nothing here is built yet.
+stays out. written on 2026-12-10; `filter` and `blur` are built, the rest is
+not.
 
 ## where the line is
 
@@ -59,17 +60,34 @@ things to settle before depending on it:
   approximation, not an exact Gaussian) and `scipy.ndimage` on random images
   before saying any name matches. a shared name is not a shared result.
 
-## to add
+## built
 
-in this order, each its own commit:
+- `Image.filter(kernel, scale, offset, edge)` on `filter_2d`: 8-bit on the bytes,
+  everything else on `f32`. it is a plain correlation, row 0 over the pixels
+  above. Pillow's `ImageFilter.Kernel` reads the rows bottom to top (checked at
+  3x3 and 5x5 on Pillow 13), so a kernel written for it needs its rows reversed.
+  alpha is filtered like any channel, as in Pillow. 12 MP RGB, 3x3: 59 ms in
+  Pillow, 13 ms on one thread and 5 ms on ten; 5x5: 135, 28 and 8 ms.
+- `Image.blur(radius, method)` with `gaussian` (exact, sigma), `box` and
+  `stack`. colour is weighed by alpha first. the Gaussian matches a numpy sum
+  with libblur's window within one level. its cost is linear in sigma (12 MP RGB:
+  29 ms at 2 and 418 ms at 30 on one thread, Pillow's box approximation is
+  131 ms at any radius), so `stack` is the choice for large radii: 17 ms at any
+  radius, about a Gaussian of half its radius (mean 1 to 2 levels off).
+- left out of `blur` after measuring: libblur's `gaussian_box_blur` (three box
+  passes, what Pillow does) is 10 levels off on average at sigma 1 to 2, where
+  Pillow's own is under 1, and slower than the exact one below sigma 5.
+- libblur 0.24.3's `box_blur` is wrong along the seams between its threads, up
+  to 15 levels and doubled on flat pictures, so `box` runs on one thread (13 ms
+  for 12 MP). `gaussian_blur`, `stack_blur` and `filter_2d` give the same bytes
+  on one and ten threads. recheck `box` when libblur is bumped.
+- not done: a separable pair for `filter` (`filter_1d_exact`); `blur` has an
+  edge mode of clamp only; the edge modes libblur offers apply to `filter`.
 
-1. `Image.filter(kernel, scale=1.0, offset=0.0, edge="reflect")`: a 3x3, 5x5 or
-   any odd-sized kernel, as `ImageFilter.Kernel` does, on `filter_2d`. separable
-   kernels (a 1D pair) take `filter_1d_exact`, which is much faster.
-2. `Image.blur(radius, method="gaussian")`, only after the `goresan` check
-   above. methods: `gaussian`, `box`, `stack`. leave out `fast_gaussian` and
-   `tent` until someone asks.
-3. `Image.edges()` on `sobel` and `laplacian`, if a use turns up.
+## still to add
+
+1. `Image.edges()` on `sobel` and `laplacian`, if a use turns up.
+2. a separable form of `filter`, if big kernels turn up.
 
 then, not libblur:
 
