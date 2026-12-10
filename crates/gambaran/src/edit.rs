@@ -813,6 +813,58 @@ impl Image {
         self.derived(py, layout, vec![made], self.icc.clone())
     }
 
+    /// Every channel convolved with `kernel`, a list of rows with an odd count of
+    /// odd length each, as `ImageFilter.Kernel` does (alpha too).
+    ///
+    /// The sum is divided by `scale`, which is the kernel's sum (1 when that is
+    /// zero) unless given, and `offset` is added. Past the edge, pixels are read
+    /// as `edge` says: "clamp", "wrap", "reflect", "reflect101" or "constant"
+    /// (zeros).
+    #[pyo3(signature = (kernel, scale = None, offset = 0.0, edge = "clamp"))]
+    fn filter(
+        &self,
+        py: Python<'_>,
+        kernel: Vec<Vec<f32>>,
+        scale: Option<f32>,
+        offset: f32,
+        edge: &str,
+    ) -> PyResult<Self> {
+        let height = kernel.len();
+        let width = kernel.first().map_or(0, Vec::len);
+        if width.is_multiple_of(2)
+            || height.is_multiple_of(2)
+            || kernel.iter().any(|row| row.len() != width)
+        {
+            return Err(invalid(
+                "kernel is a list of rows, an odd number of them, each of the same odd length",
+            ));
+        }
+        let weights: Vec<f32> = kernel.into_iter().flatten().collect();
+        if !weights
+            .iter()
+            .chain(&scale)
+            .chain([&offset])
+            .all(|v| v.is_finite())
+        {
+            return Err(invalid("kernel, scale and offset are finite numbers"));
+        }
+        let sum: f32 = weights.iter().sum();
+        let scale = scale.unwrap_or(if sum == 0.0 { 1.0 } else { sum });
+        if scale == 0.0 {
+            return Err(invalid("scale is not zero"));
+        }
+        let weights: Vec<f32> = weights.into_iter().map(|w| w / scale).collect();
+        let edge = filter::edge_mode(edge).ok_or_else(|| {
+            invalid("edge is one of clamp, wrap, reflect, reflect101 and constant")
+        })?;
+        let (layout, raster) = raster(py, self)?;
+        let threads = self.threads.get();
+        let made = py
+            .detach(|| filter::convolve(&raster, &weights, (width, height), offset, edge, threads))
+            .map_err(error)?;
+        self.derived(py, layout, vec![made], self.icc.clone())
+    }
+
     /// A palette ("P") image of an 8-bit gray or RGB(A) one.
     ///
     /// With `palette`, every pixel takes the nearest of its colours: a palette

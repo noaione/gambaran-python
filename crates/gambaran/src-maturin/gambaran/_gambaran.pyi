@@ -159,6 +159,7 @@ Transfer = (
     | Sequence[float]
 )
 
+Edge = Literal["clamp", "wrap", "reflect", "reflect101", "constant"]
 Intent = Literal["perceptual", "relative", "saturation", "absolute"]
 Interpolation = Literal["linear", "tetrahedral", "pyramid", "prism"]
 
@@ -1394,6 +1395,46 @@ class Image(Buffer):
           plane directly (so ``"U"`` and ``"V"`` keep their subsampled dimensions).
         - Only extracting channel ``0`` of ``"L"``/``"LA"``/``"F"`` preserves
           ``icc_profile``.
+        """
+
+    def filter(
+        self,
+        kernel: Sequence[Sequence[float]],
+        scale: float | None = None,
+        offset: float = 0.0,
+        edge: Edge = "clamp",
+    ) -> Image:
+        """Convolve every channel with ``kernel``, alpha included, as ``ImageFilter.Kernel`` does.
+
+        Row ``0`` of the kernel lies over the pixels above, as in NumPy and
+        OpenCV. Pillow reads the rows bottom to top, so a kernel written for it
+        needs its rows reversed.
+
+        Parameters
+        ----------
+        kernel: Sequence[Sequence[float]]
+            Rows of weights, an odd number of rows of the same odd length.
+        scale: float | None
+            The sum is divided by this. Defaults to the sum of the kernel, or
+            ``1`` when that is zero.
+        offset: float
+            Added to every sample after the division, in the image's own units
+            (``255`` is white at 8 bits, ``1.0`` in float images).
+        edge: str
+            What lies past the edge: the nearest pixel (``"clamp"``), the image
+            repeated (``"wrap"``), mirrored with the edge pixel doubled
+            (``"reflect"``) or not (``"reflect101"``), or zeros (``"constant"``).
+
+        Returns
+        -------
+        :class:`Image`
+            Filtered image, in the same mode and depth.
+
+        Raises
+        ------
+        ValueError
+            ``kernel`` is empty, uneven, or has an even side, ``scale`` is zero,
+            or a value is not finite or ``edge`` is unknown.
         """
 
     def median(self, size: int = 3) -> Image:

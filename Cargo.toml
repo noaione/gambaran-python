@@ -39,6 +39,13 @@ moxcms = { version = "0.9.2", default-features = false, features = [
     "options",
     "extended_range"
 ] }
+libblur = { version = "0.24.3", default-features = false, features = [
+    "avx",
+    "avx512",
+    "neon",
+    "rdm",
+    "sse"
+] }
 pic-scale = { version = "0.7.16", default-features = false, features = [
     "avx",
     "avx512",

@@ -1,13 +1,17 @@
-//! The median filter, and reducing colours to a palette.
+//! The median filter, convolution, and reducing colours to a palette.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Debug, num::NonZeroUsize};
 
 use gambaran_dasar::{
     error::{ImgSeqError, Result},
     raster::Raster,
 };
+use libblur::{
+    BlurError, BlurImage, BlurImageMut, EdgeMode, EdgeMode2D, FastBlurChannels, KernelShape,
+    Scalar, ThreadingPolicy, filter_2d,
+};
 
-use crate::convert::{load_into, raster_of, reserve, sample_bytes, store_into};
+use crate::convert::{load_into, raster_of, reserve, sample_bytes, store_into, white};
 
 /// The widest median. Every pixel looks at the square of it.
 pub const MAX_MEDIAN: usize = 31;
@@ -102,6 +106,149 @@ pub fn median(raster: &Raster, size: usize, threads: usize) -> Result<Raster> {
         raster.bit_depth,
         data,
     ))
+}
+
+/// How a filter reads past the edge of the picture.
+pub fn edge_mode(name: &str) -> Option<EdgeMode> {
+    Some(match name {
+        "clamp" => EdgeMode::Clamp,
+        "wrap" => EdgeMode::Wrap,
+        "reflect" => EdgeMode::Reflect,
+        "reflect101" => EdgeMode::Reflect101,
+        "constant" => EdgeMode::Constant,
+        _ => return None,
+    })
+}
+
+/// `threads` means the same here as for the passes of ours: libblur is told how
+/// many to use instead of picking from the cores.
+fn policy(threads: usize) -> ThreadingPolicy {
+    NonZeroUsize::new(threads)
+        .filter(|threads| threads.get() > 1)
+        .map_or(ThreadingPolicy::Single, ThreadingPolicy::Fixed)
+}
+
+fn failed(error: BlurError) -> ImgSeqError {
+    ImgSeqError::new(error.to_string())
+}
+
+/// Runs `each` on a picture's channels in the layouts libblur has: one plane,
+/// three or four interleaved. Gray with alpha has none, so its channels go
+/// through as two planes.
+fn lanes<T: Copy + Default + Debug>(
+    src: &[T],
+    (width, height): (u32, u32),
+    channels: usize,
+    each: &impl Fn(&BlurImage<T>, &mut BlurImageMut<T>) -> std::result::Result<(), BlurError>,
+) -> Result<Vec<T>> {
+    let layout = match channels {
+        1 | 2 => FastBlurChannels::Plane,
+        3 => FastBlurChannels::Channels3,
+        _ => FastBlurChannels::Channels4,
+    };
+    if channels != 2 {
+        let image = BlurImage::borrow(src, width, height, layout);
+        let mut made = BlurImageMut::alloc(width, height, layout);
+        each(&image, &mut made).map_err(failed)?;
+        return Ok(made.data.borrow().to_vec());
+    }
+    let mut out = vec![T::default(); src.len()];
+    for channel in 0..2 {
+        let plane: Vec<T> = src.iter().skip(channel).step_by(2).copied().collect();
+        let image = BlurImage::borrow(&plane, width, height, layout);
+        let mut made = BlurImageMut::alloc(width, height, layout);
+        each(&image, &mut made).map_err(failed)?;
+        for (out, &value) in out
+            .iter_mut()
+            .skip(channel)
+            .step_by(2)
+            .zip(made.data.borrow())
+        {
+            *out = value;
+        }
+    }
+    Ok(out)
+}
+
+/// Multiplies every colour sample by its alpha, or divides it out again.
+fn weigh(values: &mut [f32], channels: usize, top: f32, divide: bool) {
+    for pixel in values.chunks_exact_mut(channels) {
+        let (alpha, colour) = pixel.split_last_mut().expect("a pixel has channels");
+        let alpha = *alpha / top;
+        for value in colour {
+            *value = match (divide, alpha > 0.0) {
+                (false, _) => *value * alpha,
+                (true, true) => *value / alpha,
+                (true, false) => 0.0,
+            };
+        }
+    }
+}
+
+/// Applies a libblur operation to a picture: on the bytes themselves when it is
+/// 8-bit, otherwise on `f32` samples as stored. libblur wants alpha
+/// premultiplied, and the pictures here are straight, so `premultiplied` weighs
+/// the colour by it and back. `offset` is added to every sample afterwards.
+fn through(
+    raster: &Raster,
+    premultiplied: bool,
+    offset: f32,
+    bytes: impl Fn(&BlurImage<u8>, &mut BlurImageMut<u8>) -> std::result::Result<(), BlurError>,
+    floats: impl Fn(&BlurImage<f32>, &mut BlurImageMut<f32>) -> std::result::Result<(), BlurError>,
+) -> Result<Raster> {
+    let size = (raster.width, raster.height);
+    let channels = raster.channels;
+    let weighed = premultiplied && channels.is_multiple_of(2);
+    if raster.bit_depth == 8 && offset == 0.0 && !weighed {
+        let data = lanes(&raster.data, size, channels, &bytes)?;
+        return Ok(raster_of(size.0, size.1, channels, 8, data));
+    }
+    let count = raster.data.len() / sample_bytes(raster.bit_depth);
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
+    load_into(&raster.data, raster.bit_depth, &mut values);
+    let top = if raster.float {
+        1.0
+    } else {
+        white(raster.bit_depth)
+    };
+    if weighed {
+        weigh(&mut values, channels, top, false);
+    }
+    let mut out = lanes(&values, size, channels, &floats)?;
+    drop(values);
+    if weighed {
+        weigh(&mut out, channels, top, true);
+    }
+    for value in &mut out {
+        *value += offset;
+    }
+    let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
+    store_into(raster.bit_depth, out.into_iter(), &mut data);
+    Ok(raster_of(size.0, size.1, channels, raster.bit_depth, data))
+}
+
+/// Every channel convolved with `kernel` (`width` x `height`, odd both ways,
+/// already divided by its scale), as `ImageFilter.Kernel` does: alpha too.
+pub fn convolve(
+    raster: &Raster,
+    kernel: &[f32],
+    (width, height): (usize, usize),
+    offset: f32,
+    edge: EdgeMode,
+    threads: usize,
+) -> Result<Raster> {
+    let shape = KernelShape::new(width, height);
+    let (edges, constant, policy) = (EdgeMode2D::new(edge), Scalar::default(), policy(threads));
+    through(
+        raster,
+        false,
+        offset,
+        |src, dst| filter_2d::<u8, f32>(src, dst, kernel, shape, edges, constant, policy),
+        |src, dst| filter_2d::<f32, f32>(src, dst, kernel, shape, edges, constant, policy),
+    )
 }
 
 /// Red, green, blue and alpha. Three channel pictures leave alpha at zero.

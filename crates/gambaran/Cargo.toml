@@ -20,5 +20,6 @@ yuv.workspace = true
 gainforge.workspace = true
 moxcms.workspace = true
 pic-scale.workspace = true
+libblur.workspace = true
 gambaran-dasar = { path = "../gambaran-dasar" }
 gambaran-kerangka = { path = "../gambaran-kerangka" }
