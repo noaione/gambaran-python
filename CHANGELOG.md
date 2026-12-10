@@ -13,7 +13,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - `Image.drop_alpha`, to remove the alpha channel and keep everything else.
 - **Resize:** the kernels `sinc`, `sincfast`, `jinc`, `parzen`, `cosine`,
   `lanczossharp` and `mks2021`, written here to match ImageMagick; `area` now
-  uses `threads` too.
+  uses `threads` too, and both run vectorised passes.
 - `allow_truncated` also covers farbfeld, binary netpbm, and uncompressed BMP and
   TGA: the rows a cut-off file lacks read as zero.
 

@@ -31,8 +31,15 @@ fixed values and, when `magick` is installed, compares live.
 - a same-size resize is returned as it is, for every kernel. ImageMagick filters
   it, which only changes the result for kernels that do not pass through their
   samples (`jinc`, `lanczossharp`, `parzen`, `mks2021`).
-- ours are scalar f32 on `threads` threads, with no SIMD: slower than
-  `pic-scale`'s. profile before optimising.
+- ours are f32 on `threads` threads and about 6x slower than `pic-scale`'s
+  (4000x3000 RGB to half: 15 ms against 2.4 ms on ten cores, 63 ms against 8 ms
+  on one). no intrinsics: the lanes are fixed-size arrays the compiler
+  vectorises, which took the horizontal pass from scalar to 4 lanes (4 to 6x),
+  and the vertical pass is tiled to stay in L1. what is left is memory: the
+  picture goes through f32, four times the bytes `pic-scale` moves. next steps,
+  in order of size: read `u8` straight in the first pass instead of widening it
+  first, then fixed-point `i16` weights with `std::arch` NEON and AVX2 behind
+  run-time detection (see goresan's SIMD rule).
 - still not here: `lanczos2sharp`, `lanczosradius` and the other ImageMagick
   names that are one of these with other parameters.
 

@@ -1,6 +1,6 @@
 //! Resampling, in whatever layout the pixels are already in.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gambaran_dasar::{
     error::{ImgSeqError, Result},
@@ -202,8 +202,13 @@ fn taps(filter: Filter, from: usize, to: usize) -> Taps {
         .collect()
 }
 
-/// Fills `out`, lines `row` long, one line at a time on up to `threads` threads.
-fn fill_lines(
+/// Hands `out`, lines `row` long, to up to `threads` threads in blocks of whole
+/// lines. `fill` gets a block and the index of its first line.
+///
+/// There are several blocks to a thread and each takes the next one when it is
+/// done, so a slow core (or one a busy neighbour has taken) does not hold up the
+/// rest.
+fn fill_blocks(
     out: &mut [f32],
     row: usize,
     threads: usize,
@@ -212,22 +217,206 @@ fn fill_lines(
     let lines = out.len() / row;
     let threads = threads.clamp(1, lines.max(1));
     if threads == 1 {
-        for (y, line) in out.chunks_exact_mut(row).enumerate() {
-            fill(y, line);
-        }
+        fill(0, out);
         return;
     }
-    let share = lines.div_ceil(threads);
+    let share = lines.div_ceil(threads * 4);
+    let queue = Mutex::new(out.chunks_mut(share * row).enumerate());
     std::thread::scope(|scope| {
-        for (block, chunk) in out.chunks_mut(share * row).enumerate() {
-            let fill = &fill;
-            scope.spawn(move || {
-                for (y, line) in chunk.chunks_exact_mut(row).enumerate() {
-                    fill(block * share + y, line);
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some((block, chunk)) = next else { break };
+                    fill(block * share, chunk);
                 }
             });
         }
     });
+}
+
+/// [`fill_blocks`], a line at a time.
+fn fill_lines(
+    out: &mut [f32],
+    row: usize,
+    threads: usize,
+    fill: impl Fn(usize, &mut [f32]) + Sync,
+) {
+    fill_blocks(out, row, threads, |first, block| {
+        for (y, line) in block.chunks_exact_mut(row).enumerate() {
+            fill(first + y, line);
+        }
+    });
+}
+
+/// Floats past the last sample of a buffer read across, so a lane wider than a
+/// pixel (RGB is read four at a time) may overread the final pixel.
+const PAD: usize = 1;
+
+/// One line across: output pixel `x` is the weights of `taps[x]` over `src` from
+/// its first sample on, `N` channels at a time. They are read as `L` lanes, a
+/// whole vector wide, so the compiler multiplies a pixel in one step; the extra
+/// lane of a three channel pixel is the next one's first and is dropped.
+fn across_pixels<const N: usize, const L: usize>(src: &[f32], line: &mut [f32], taps: &Taps) {
+    for (pixel, (start, weights)) in line.as_chunks_mut::<N>().0.iter_mut().zip(taps) {
+        let mut sum = [0.0f32; L];
+        for (window, weight) in src[start * N..].windows(L).step_by(N).zip(weights) {
+            let window: &[f32; L] = window.try_into().expect("a window is L long");
+            for (sum, sample) in sum.iter_mut().zip(window) {
+                *sum += sample * weight;
+            }
+        }
+        pixel.copy_from_slice(&sum[..N]);
+    }
+}
+
+/// [`across_pixels`] for one channel, where the lanes run along the taps instead.
+fn across_gray(src: &[f32], line: &mut [f32], taps: &Taps) {
+    for (out, (start, weights)) in line.iter_mut().zip(taps) {
+        let samples = &src[*start..start + weights.len()];
+        let (wide_weights, tail_weights) = weights.as_chunks::<8>();
+        let (wide_samples, tail_samples) = samples.as_chunks::<8>();
+        let mut lanes = [0.0f32; 8];
+        for (weights, samples) in wide_weights.iter().zip(wide_samples) {
+            for ((lane, weight), sample) in lanes.iter_mut().zip(weights).zip(samples) {
+                *lane += weight * sample;
+            }
+        }
+        let mut sum: f32 = lanes.iter().sum();
+        for (weight, sample) in tail_weights.iter().zip(tail_samples) {
+            sum += weight * sample;
+        }
+        *out = sum;
+    }
+}
+
+/// Any other channel count, a sample at a time.
+fn across_channels(src: &[f32], line: &mut [f32], taps: &Taps, channels: usize) {
+    for (pixel, (start, weights)) in line.chunks_exact_mut(channels).zip(taps) {
+        for (from, weight) in src[start * channels..].chunks_exact(channels).zip(weights) {
+            for (sum, sample) in pixel.iter_mut().zip(from) {
+                *sum += sample * weight;
+            }
+        }
+    }
+}
+
+/// Every one of `rows` lines of `width` pixels, resampled across by `taps`. The
+/// result has [`PAD`] floats past its end.
+fn horizontal(
+    src: &[f32],
+    rows: usize,
+    width: usize,
+    channels: usize,
+    taps: &Taps,
+    threads: usize,
+) -> Vec<f32> {
+    let row = taps.len() * channels;
+    let mut out = vec![0.0f32; row * rows + PAD];
+    fill_lines(&mut out[..row * rows], row, threads, |y, line| {
+        let src = &src[y * width * channels..];
+        match channels {
+            1 => across_gray(src, line, taps),
+            2 => across_pixels::<2, 2>(src, line, taps),
+            3 => across_pixels::<3, 4>(src, line, taps),
+            4 => across_pixels::<4, 4>(src, line, taps),
+            _ => across_channels(src, line, taps, channels),
+        }
+    });
+    out
+}
+
+/// How many floats of each line one sweep of [`vertical`] works on: small enough
+/// that the input lines a run of output lines share stay in the first-level
+/// cache, which is what cuts the reads from the level below.
+const TILE: usize = 256;
+
+/// Lines `row` floats long, resampled down by `taps`: each output line is the
+/// weighted sum of whole input lines, which is a run of multiplications the
+/// length of the picture. The result has [`PAD`] floats past its end.
+fn vertical(src: &[f32], row: usize, taps: &Taps, threads: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; row * taps.len() + PAD];
+    fill_blocks(
+        &mut out[..row * taps.len()],
+        row,
+        threads,
+        |first, block| {
+            for from in (0..row).step_by(TILE) {
+                let span = from..(from + TILE).min(row);
+                for (y, line) in block.chunks_exact_mut(row).enumerate() {
+                    let (start, shares) = &taps[first + y];
+                    let line = &mut line[span.clone()];
+                    let mut sources = src[start * row..]
+                        .chunks_exact(row)
+                        .map(|s| &s[span.clone()]);
+                    // Four lines to a sweep, so the output is read and written a
+                    // quarter as often.
+                    for group in shares.chunks(4) {
+                        if let [a, b, c, d] = *group
+                            && let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+                                sources.next(),
+                                sources.next(),
+                                sources.next(),
+                                sources.next(),
+                            )
+                        {
+                            let samples = s0.iter().zip(s1).zip(s2).zip(s3);
+                            for (sum, (((p, q), r), t)) in line.iter_mut().zip(samples) {
+                                *sum += p * a + q * b + r * c + t * d;
+                            }
+                        } else {
+                            for share in group {
+                                let Some(source) = sources.next() else { break };
+                                for (sum, sample) in line.iter_mut().zip(source) {
+                                    *sum += sample * share;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+    out
+}
+
+/// Scales every colour of `line` by its pixel's coverage, the last channel, in
+/// units of `scale`.
+fn premultiply<const N: usize>(line: &mut [f32], scale: f32) {
+    for pixel in line.as_chunks_mut::<N>().0 {
+        let covered = pixel[N - 1] * scale;
+        for colour in &mut pixel[..N - 1] {
+            *colour *= covered;
+        }
+    }
+}
+
+/// [`premultiply`] for a channel count with no case of its own.
+fn premultiply_any(line: &mut [f32], channels: usize, scale: f32) {
+    for pixel in line.chunks_exact_mut(channels) {
+        let covered = pixel[channels - 1] * scale;
+        pixel[..channels - 1].iter_mut().for_each(|v| *v *= covered);
+    }
+}
+
+/// [`unpremultiply`] for a channel count with no case of its own.
+fn unpremultiply_any(line: &mut [f32], channels: usize, scale: f32) {
+    for pixel in line.chunks_exact_mut(channels) {
+        let covered = pixel[channels - 1] * scale;
+        let undo = if covered > 1e-6 { covered.recip() } else { 0.0 };
+        pixel[..channels - 1].iter_mut().for_each(|v| *v *= undo);
+    }
+}
+
+/// The reverse of [`premultiply`]; a pixel with no coverage has no colour.
+fn unpremultiply<const N: usize>(line: &mut [f32], scale: f32) {
+    for pixel in line.as_chunks_mut::<N>().0 {
+        let covered = pixel[N - 1] * scale;
+        let undo = if covered > 1e-6 { covered.recip() } else { 0.0 };
+        for colour in &mut pixel[..N - 1] {
+            *colour *= undo;
+        }
+    }
 }
 
 /// Resamples with the weights given along each axis, across and then down, in
@@ -248,47 +437,47 @@ fn separable(
     } else {
         white(raster.bit_depth)
     };
-    let mut values = Vec::new();
+    let mut values = Vec::with_capacity(raster.data.len() / sample_bytes(raster.bit_depth) + PAD);
     load_into(&raster.data, raster.bit_depth, &mut values);
     // Premultiplied, so colour under transparent pixels does not bleed out.
+    let scale = opaque.recip();
     if alpha {
-        for pixel in values.chunks_exact_mut(channels) {
-            let covered = pixel[channels - 1] / opaque;
-            pixel[..channels - 1].iter_mut().for_each(|v| *v *= covered);
-        }
+        let line = width * channels;
+        fill_lines(
+            &mut values[..line * height],
+            line,
+            threads,
+            |_, line| match channels {
+                2 => premultiply::<2>(line, scale),
+                4 => premultiply::<4>(line, scale),
+                _ => premultiply_any(line, channels, scale),
+            },
+        );
     }
+    values.push(0.0);
+    // Either order gives the same picture, up to rounding; do the one that
+    // multiplies less. A line across is `width` pixels in and `to.0` out.
+    let reach = |taps: &Taps| taps.iter().map(|(_, weights)| weights.len()).sum::<usize>();
+    let (across, down) = (reach(wide), reach(tall));
+    let across_first = height * across + to.0 as usize * down;
+    let down_first = width * down + to.1 as usize * across;
     let row = to.0 as usize * channels;
-    let mut across = vec![0.0f32; row * height];
-    fill_lines(&mut across, row, threads, |y, line| {
-        let source = &values[y * width * channels..][..width * channels];
-        for (pixel, (start, shares)) in line.chunks_exact_mut(channels).zip(wide) {
-            for (from, share) in source[start * channels..]
-                .chunks_exact(channels)
-                .zip(shares)
-            {
-                pixel
-                    .iter_mut()
-                    .zip(from)
-                    .for_each(|(sum, v)| *sum += v * share);
-            }
-        }
-    });
-    drop(values);
-    let mut out = vec![0.0f32; row * to.1 as usize];
-    fill_lines(&mut out, row, threads, |y, line| {
-        let (start, shares) = &tall[y];
-        for (source, share) in across[start * row..].chunks_exact(row).zip(shares) {
-            line.iter_mut()
-                .zip(source)
-                .for_each(|(sum, v)| *sum += v * share);
-        }
-    });
+    let mut out = if down_first < across_first {
+        let mid = vertical(&values, width * channels, tall, threads);
+        drop(values);
+        horizontal(&mid, to.1 as usize, width, channels, wide, threads)
+    } else {
+        let mid = horizontal(&values, height, width, channels, wide, threads);
+        drop(values);
+        vertical(&mid, row, tall, threads)
+    };
+    out.truncate(row * to.1 as usize);
     if alpha {
-        for pixel in out.chunks_exact_mut(channels) {
-            let covered = pixel[channels - 1] / opaque;
-            let undo = if covered > 1e-6 { covered.recip() } else { 0.0 };
-            pixel[..channels - 1].iter_mut().for_each(|v| *v *= undo);
-        }
+        fill_lines(&mut out, row, threads, |_, line| match channels {
+            2 => unpremultiply::<2>(line, scale),
+            4 => unpremultiply::<4>(line, scale),
+            _ => unpremultiply_any(line, channels, scale),
+        });
     }
     let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
     store_into(raster.bit_depth, out.into_iter(), &mut data);
