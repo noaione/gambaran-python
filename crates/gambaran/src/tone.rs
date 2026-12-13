@@ -251,7 +251,12 @@ pub fn map(
     });
     let from_xyz = inverse(to_xyz);
     let luma = to_xyz[1];
-    let gamut = source.transform_matrix(target).to_f32().v;
+    // Colorants are adapted to D50 and rounded, so the transform leaves a
+    // neutral a few f32 steps off; relative colorimetry wants white as white.
+    let gamut: Matrix = source.transform_matrix(target).to_f32().v.map(|row| {
+        let sum = row[0] + row[1] + row[2];
+        row.map(|v| if sum.is_normal() { v / sum } else { v })
+    });
 
     // The curves find their own luminance weights in the profile given.
     let mut weighed = source.clone();
