@@ -280,13 +280,13 @@ dependencies = [
 
 [[package]]
 name = "gainforge"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d22ef65904351a4c007171e1dd34c39790d23eec6193d0ce1abf74ffe85a727"
+checksum = "4b19495d6a495ca8c15f98d6604e49a0f80534ce6f40abd6e879d0f2b8fee76e"
 dependencies = [
  "moxcms",
  "num-traits",
- "pxfm 0.1.30",
+ "pxfm",
 ]
 
 [[package]]
@@ -495,9 +495,9 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "libblur"
-version = "0.24.3"
+version = "0.24.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a72462cd1dba7305257e378b4c8cf29f66dc37f1cf29456a8bb15d2ce4994c72"
+checksum = "e55c06cc8e0d2f652307bfe40de55b9eef41bd63443e3e5e52b676592fb1d92d"
 dependencies = [
  "novtb",
  "num-complex",
@@ -519,9 +519,9 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lzma-rust2"
-version = "0.26.0"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
 dependencies = [
  "sha2",
 ]
@@ -547,12 +547,12 @@ dependencies = [
 
 [[package]]
 name = "moxcms"
-version = "0.9.2"
+version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "561875e11b3d8618524f974f85e4bbd05a64a112b8f7541ffcc236b5166c0564"
+checksum = "4f3bde630df94effd8757e7c27b9d9871141a5f79f1b39727c7ace2e47c5a0bf"
 dependencies = [
  "num-traits",
- "pxfm 0.1.30",
+ "pxfm",
 ]
 
 [[package]]
@@ -589,11 +589,12 @@ dependencies = [
 
 [[package]]
 name = "novtb"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75c0ea7569466bbce2394c0e5654b1e283c28ef7c70799e6f07b32029cca6d74"
+checksum = "0c58999961f640b9d7b5a842bd6b09131352d21df0e5d5d9e5bdc7e230923bc6"
 dependencies = [
  "core_affinity",
+ "rayon",
 ]
 
 [[package]]
@@ -679,7 +680,7 @@ checksum = "6be16df0714c597074c31b3af11047bda1e9ec51a561af389317e05f3f79dd16"
 dependencies = [
  "novtb",
  "num-traits",
- "pxfm 0.2.0",
+ "pxfm",
 ]
 
 [[package]]
@@ -716,15 +717,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.1.30"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "pxfm"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1441c45389f57e0fa330cd08894754fa2223c9b6ea7dafb13a57833a87576118"
+checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
 
 [[package]]
 name = "pyo3"
@@ -1100,9 +1095,9 @@ dependencies = [
 
 [[package]]
 name = "yuv"
-version = "0.8.21"
+version = "0.8.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2145858fb536669bf8eef4ddfdd3dee3504239af508c4468705c4dc4d518112"
+checksum = "9ba8997bf61a5e358bc9c30df59c3a2e8463bfde59623ef5805235ca2fc789f4"
 dependencies = [
  "num-traits",
 ]
