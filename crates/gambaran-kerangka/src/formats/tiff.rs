@@ -1370,82 +1370,128 @@ struct SampleShape {
 /// Expands and byte-swaps one chunk's samples into the bytes a frame holds.
 fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len() / shape.out_bytes.max(1) * shape.out_bytes);
+    let count = shape.chunk_width as usize * shape.chunk_samples;
     for row in raw.chunks_exact(shape.row_bytes) {
         match (shape.bits, shape.float) {
             (8, false) => {
-                let count = shape.chunk_width as usize * shape.chunk_samples;
-                for &byte in &row[..count] {
-                    out.push(if shape.photometric == 0 { !byte } else { byte });
+                let start = out.len();
+                out.extend_from_slice(&row[..count]);
+                if shape.photometric == 0 {
+                    out[start..].iter_mut().for_each(|byte| *byte = !*byte);
                 }
             }
             (16, false) => {
-                let count = shape.chunk_width as usize * shape.chunk_samples;
-                for sample in row[..count * 2].as_chunks::<2>().0 {
-                    let value = if shape.little {
-                        u16::from_le_bytes([sample[0], sample[1]])
-                    } else {
-                        u16::from_be_bytes([sample[0], sample[1]])
-                    };
-                    let value = if shape.photometric == 0 {
-                        0xffff - value
-                    } else {
-                        value
-                    };
-                    out.extend_from_slice(&value.to_ne_bytes());
+                if shape.little == cfg!(target_endian = "little") {
+                    let start = out.len();
+                    out.extend_from_slice(&row[..count * 2]);
+                    if shape.photometric == 0 {
+                        for sample in out[start..].as_chunks_mut::<2>().0 {
+                            let value = u16::from_ne_bytes(*sample);
+                            *sample = (0xffff - value).to_ne_bytes();
+                        }
+                    }
+                } else {
+                    let start = out.len();
+                    out.resize(start + count * 2, 0);
+                    for (target, source) in out[start..]
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(row[..count * 2].as_chunks::<2>().0)
+                    {
+                        let value = if shape.little {
+                            u16::from_le_bytes(*source)
+                        } else {
+                            u16::from_be_bytes(*source)
+                        };
+                        let value = if shape.photometric == 0 {
+                            0xffff - value
+                        } else {
+                            value
+                        };
+                        *target = value.to_ne_bytes();
+                    }
                 }
             }
             (16, true) => {
                 // The floating point predictor already assembled a native
-                // half; without it the half is in the file's order.
+                // half; without it the half is in the file's order. Either way
+                // a half widens, so this arm always writes.
                 let order_little = if shape.predictor == 3 {
                     cfg!(target_endian = "little")
                 } else {
                     shape.little
                 };
-                let count = shape.chunk_width as usize * shape.chunk_samples;
-                for sample in row[..count * 2].as_chunks::<2>().0 {
+                let start = out.len();
+                out.resize(start + count * 4, 0);
+                for (target, source) in out[start..]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row[..count * 2].as_chunks::<2>().0)
+                {
                     let value = if order_little {
-                        u16::from_le_bytes([sample[0], sample[1]])
+                        u16::from_le_bytes(*source)
                     } else {
-                        u16::from_be_bytes([sample[0], sample[1]])
+                        u16::from_be_bytes(*source)
                     };
-                    out.extend_from_slice(&f16::from_bits(value).to_f32().to_ne_bytes());
+                    *target = f16::from_bits(value).to_f32().to_ne_bytes();
                 }
             }
             (32, true) => {
-                let count = shape.chunk_width as usize * shape.chunk_samples;
-                for sample in row[..count * 4].as_chunks::<4>().0 {
-                    let value = if shape.predictor == 3 {
-                        f32::from_ne_bytes([sample[0], sample[1], sample[2], sample[3]])
-                    } else {
+                let native = shape.predictor == 3 || shape.little == cfg!(target_endian = "little");
+                if native {
+                    let start = out.len();
+                    out.extend_from_slice(&row[..count * 4]);
+                    if shape.photometric == 0 {
+                        for sample in out[start..].as_chunks_mut::<4>().0 {
+                            let value = f32::from_ne_bytes(*sample);
+                            *sample = (1.0 - value).to_ne_bytes();
+                        }
+                    }
+                } else {
+                    let start = out.len();
+                    out.resize(start + count * 4, 0);
+                    for (target, source) in out[start..]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(row[..count * 4].as_chunks::<4>().0)
+                    {
                         let value = if shape.little {
-                            u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]])
+                            u32::from_le_bytes(*source)
                         } else {
-                            u32::from_be_bytes([sample[0], sample[1], sample[2], sample[3]])
+                            u32::from_be_bytes(*source)
                         };
-                        f32::from_bits(value)
-                    };
-                    let value = if shape.photometric == 0 {
-                        1.0 - value
-                    } else {
-                        value
-                    };
-                    out.extend_from_slice(&value.to_ne_bytes());
+                        let value = f32::from_bits(value);
+                        let value = if shape.photometric == 0 {
+                            1.0 - value
+                        } else {
+                            value
+                        };
+                        *target = value.to_ne_bytes();
+                    }
                 }
             }
             (1 | 2 | 4, false) => {
                 let bits = shape.narrow.unwrap_or(shape.bits as u8);
-                let count = shape.chunk_width as usize;
-                let mut indices = Vec::with_capacity(count);
-                unpack_row(row, count, bits, &mut indices);
+                let start = out.len();
+                out.resize(start + shape.chunk_width as usize, 0);
                 let max = (1u16 << bits) - 1;
-                for value in indices {
+                let mut at = 0usize;
+                for pixel in 0..shape.chunk_width as usize {
+                    let mut value = 0u16;
+                    for _ in 0..bits {
+                        let byte = row.get(at / 8).copied().unwrap_or(0);
+                        value = (value << 1) | u16::from((byte >> (7 - (at % 8))) & 1);
+                        at += 1;
+                    }
                     let wide = (value * 255 / max) as u8;
-                    out.push(if shape.photometric == 0 {
+                    out[start + pixel] = if shape.photometric == 0 {
                         255 - wide
                     } else {
                         wide
-                    });
+                    };
                 }
             }
             _ => {
@@ -1511,6 +1557,7 @@ fn read_samples(
         fill_order,
         options: number(ifd, T4_OPTIONS, 0) as u32,
     };
+    let mut scratch = Vec::new();
 
     for index in 0..chunks.len() {
         let (plane, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
@@ -1587,7 +1634,14 @@ fn read_samples(
             }
             let size = (bits / 8) as usize;
             for row in raw.chunks_exact_mut(bytes) {
-                if !tiff_codecs::unpredict(row, predictor, size, chunk_samples, little) {
+                if !tiff_codecs::unpredict(
+                    row,
+                    predictor,
+                    size,
+                    chunk_samples,
+                    little,
+                    &mut scratch,
+                ) {
                     return Err(image_error(
                         "decode",
                         path,
@@ -1596,22 +1650,34 @@ fn read_samples(
                 }
             }
         }
-        let converted = convert_samples(
-            &raw,
-            &SampleShape {
-                row_bytes: bytes,
-                bits,
-                float: layout.float,
-                narrow: layout.narrow,
-                photometric,
-                predictor,
-                little,
-                chunk_width,
-                chunk_samples,
-                out_bytes,
-            },
-        )
-        .map_err(|error| image_error("decode", path, error))?;
+        // Samples already in the width and byte order a frame wants need no
+        // expansion or swap: the predictor and the bit order were undone in
+        // place, so the chunk is the row bytes the frame takes.
+        let native_order = match (bits, layout.float) {
+            (16, false) => little == cfg!(target_endian = "little"),
+            (32, true) => predictor == 3 || little == cfg!(target_endian = "little"),
+            _ => false,
+        };
+        let converted = if photometric != 0 && (bits == 8 || native_order) {
+            raw
+        } else {
+            convert_samples(
+                &raw,
+                &SampleShape {
+                    row_bytes: bytes,
+                    bits,
+                    float: layout.float,
+                    narrow: layout.narrow,
+                    photometric,
+                    predictor,
+                    little,
+                    chunk_width,
+                    chunk_samples,
+                    out_bytes,
+                },
+            )
+            .map_err(|error| image_error("decode", path, error))?
+        };
         let source_row = chunk_width as usize * chunk_samples * out_bytes;
         let target_row = if planar {
             width as usize * out_bytes
@@ -1922,6 +1988,7 @@ fn palette_indices(
         fill_order,
         options: number(ifd, T4_OPTIONS, 0) as u32,
     };
+    let mut scratch = Vec::new();
     for index in 0..chunks.len() {
         let (_, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
         let used_columns = chunk_width.min(width - x0);
@@ -1945,7 +2012,7 @@ fn palette_indices(
                 ));
             }
             for row in raw.chunks_exact_mut(chunk_row) {
-                if !tiff_codecs::unpredict(row, predictor, 1, 1, little) {
+                if !tiff_codecs::unpredict(row, predictor, 1, 1, little, &mut scratch) {
                     return Err(image_error(
                         "decode",
                         path,

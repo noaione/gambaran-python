@@ -172,10 +172,17 @@ pub(super) fn unpredict(
     size: usize,
     samples: usize,
     little: bool,
+    scratch: &mut Vec<u8>,
 ) -> bool {
     match (predictor, size) {
         (1, _) => true,
-        (2, 1 | 2 | 4) => {
+        (2, 1) => {
+            for index in samples..row.len() {
+                row[index] = row[index].wrapping_add(row[index - samples]);
+            }
+            true
+        }
+        (2, 2 | 4) => {
             let count = row.len() / size;
             for index in samples..count {
                 let previous = read_sample(&row[(index - samples) * size..], size, little);
@@ -185,22 +192,29 @@ pub(super) fn unpredict(
             true
         }
         (3, 2 | 4) => {
+            if !row.len().is_multiple_of(size) {
+                return false;
+            }
             for index in samples..row.len() {
                 row[index] = row[index].wrapping_add(row[index - samples]);
             }
             let plane = row.len() / size;
-            let shuffled = row.to_vec();
-            for index in 0..plane {
-                let mut big = [0u8; 4];
-                for byte in 0..size {
-                    big[4 - size + byte] = shuffled[byte * plane + index];
+            scratch.clear();
+            scratch.extend_from_slice(row);
+            if size == 4 {
+                for (index, target) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let value = u32::from_be_bytes([
+                        scratch[index],
+                        scratch[plane + index],
+                        scratch[2 * plane + index],
+                        scratch[3 * plane + index],
+                    ]);
+                    *target = value.to_ne_bytes();
                 }
-                let value = u32::from_be_bytes(big);
-                match size {
-                    2 => {
-                        row[index * 2..index * 2 + 2].copy_from_slice(&(value as u16).to_ne_bytes())
-                    }
-                    _ => row[index * 4..index * 4 + 4].copy_from_slice(&value.to_ne_bytes()),
+            } else {
+                for (index, target) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let value = u16::from_be_bytes([scratch[index], scratch[plane + index]]);
+                    *target = value.to_ne_bytes();
                 }
             }
             true
@@ -241,16 +255,17 @@ mod tests {
     fn predictors_come_off() {
         // One sample a pixel, sixteen bit, both byte orders.
         let mut row = [1u8, 0, 2, 0, 255, 255];
-        assert!(unpredict(&mut row, 2, 2, 1, true));
+        let mut scratch = Vec::new();
+        assert!(unpredict(&mut row, 2, 2, 1, true, &mut scratch));
         assert_eq!(row, [1, 0, 3, 0, 2, 0]);
         let mut row = [0u8, 1, 0, 2];
-        assert!(unpredict(&mut row, 2, 2, 1, false));
+        assert!(unpredict(&mut row, 2, 2, 1, false, &mut scratch));
         assert_eq!(row, [0, 1, 0, 3]);
 
         // Three samples a pixel, one byte each: the first sample of the second
         // pixel adds to the first sample of the first, not to the byte before it.
         let mut row = [10u8, 20, 30, 1, 2, 3];
-        assert!(unpredict(&mut row, 2, 1, 3, true));
+        assert!(unpredict(&mut row, 2, 1, 3, true, &mut scratch));
         assert_eq!(row, [10, 20, 30, 11, 22, 33]);
 
         assert_eq!(
@@ -265,7 +280,8 @@ mod tests {
         // plane first; horizontal differencing with one sample a pixel turns
         // that into 3f 41 80 00.
         let mut row = [0x3fu8, 0x41, 0x80, 0x00];
-        assert!(unpredict(&mut row, 3, 4, 1, true));
+        let mut scratch = Vec::new();
+        assert!(unpredict(&mut row, 3, 4, 1, true, &mut scratch));
         assert_eq!(f32::from_ne_bytes(row), 1.0);
     }
 
