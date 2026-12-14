@@ -17,7 +17,7 @@ categories = ["multimedia::images"]
 pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
 
 # Colour conversion
-yuv = { version = "0.8.22", default-features = false, features = ["avx", "sse", "rdm"] }
+yuv = { version = "0.8.23", default-features = false, features = ["avx", "sse", "rdm"] }
 
 # Error handling
 thiserror = "2.0.21"
