@@ -112,6 +112,8 @@ debug = "limited"
 # decoder tests are far too slow at opt-level 0
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = "line-tables-only"
