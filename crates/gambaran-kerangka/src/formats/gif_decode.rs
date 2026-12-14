@@ -73,6 +73,43 @@ impl Reader {
     /// `action` names the caller in errors, which is `identify` for a probe and
     /// `decode` for a picture.
     pub(crate) fn read<R: Read + Seek>(reader: &mut R, path: &Path, action: &str) -> Result<Self> {
+        Self::read_until(reader, path, action, false, true)
+    }
+
+    /// Reads only as far as the first picture, with its LZW bytes.
+    pub(crate) fn read_first<R: Read + Seek>(
+        reader: &mut R,
+        path: &Path,
+        action: &str,
+    ) -> Result<Self> {
+        Self::read_until(reader, path, action, true, true)
+    }
+
+    /// Reads the first picture's metadata and no pixel bytes.
+    pub(crate) fn read_header<R: Read + Seek>(
+        reader: &mut R,
+        path: &Path,
+        action: &str,
+    ) -> Result<Self> {
+        Self::read_until(reader, path, action, true, false)
+    }
+
+    /// Reads every frame's metadata and no pixel bytes.
+    pub(crate) fn read_timeline<R: Read + Seek>(
+        reader: &mut R,
+        path: &Path,
+        action: &str,
+    ) -> Result<Self> {
+        Self::read_until(reader, path, action, false, false)
+    }
+
+    fn read_until<R: Read + Seek>(
+        reader: &mut R,
+        path: &Path,
+        action: &str,
+        first_only: bool,
+        keep_data: bool,
+    ) -> Result<Self> {
         reader
             .seek(SeekFrom::Start(0))
             .map_err(|error| image_error(action, path, error))?;
@@ -80,10 +117,16 @@ impl Reader {
         reader
             .read_to_end(&mut data)
             .map_err(|error| image_error(action, path, error))?;
-        Self::parse(&data, path, action)
+        Self::parse(&data, path, action, first_only, keep_data)
     }
 
-    fn parse(data: &[u8], path: &Path, action: &str) -> Result<Self> {
+    fn parse(
+        data: &[u8],
+        path: &Path,
+        action: &str,
+        first_only: bool,
+        keep_data: bool,
+    ) -> Result<Self> {
         let mut cursor = Cursor {
             data,
             at: 0,
@@ -207,12 +250,15 @@ impl Reader {
                     if !(1..=11).contains(&min_code_size) {
                         return Err(cursor.error("an image states an impossible LZW code size"));
                     }
-                    let data = {
+                    let data = if keep_data {
                         let mut data = Vec::new();
                         while let Some(block) = cursor.sub_block("an image")? {
                             data.extend_from_slice(&block);
                         }
                         data
+                    } else {
+                        cursor.skip_sub_blocks("an image")?;
+                        Vec::new()
                     };
                     let control = control.take().unwrap_or_default();
                     reader.frames.push(FrameInfo {
@@ -228,6 +274,9 @@ impl Reader {
                         data,
                         min_code_size,
                     });
+                    if first_only {
+                        break;
+                    }
                 }
                 other => {
                     return Err(cursor.error(format!("unknown gif block 0x{other:02x}")));
@@ -259,8 +308,13 @@ impl Reader {
             .or(self.global_palette.as_deref())
     }
 
-    /// The frame's indices in row order, deinterlaced.
-    pub(crate) fn indices(&self, index: usize) -> Result<Vec<u8>> {
+    /// The frame's indices in row order, deinterlaced, into a reusable buffer.
+    pub(crate) fn indices_into(
+        &self,
+        index: usize,
+        out: &mut Vec<u8>,
+        ordered: &mut Vec<u8>,
+    ) -> Result<()> {
         let frame = self.frame(index)?;
         let width = usize::from(frame.width);
         let height = usize::from(frame.height);
@@ -271,11 +325,11 @@ impl Reader {
                 "a frame is larger than this platform can count",
             )
         })?;
-        let mut decoded = vec![0u8; pixels];
+        out.resize(pixels, 0);
         let mut decoder = weezl::decode::Decoder::new(weezl::BitOrder::Lsb, frame.min_code_size);
         let (mut read, mut written) = (0usize, 0usize);
         loop {
-            let step = decoder.decode_bytes(&frame.data[read..], &mut decoded[written..]);
+            let step = decoder.decode_bytes(&frame.data[read..], &mut out[written..]);
             read += step.consumed_in;
             written += step.consumed_out;
             match step
@@ -298,36 +352,124 @@ impl Reader {
             ));
         }
         if frame.interlaced {
-            Ok(deinterlace(&decoded, width, height))
-        } else {
-            Ok(decoded)
+            ordered.resize(pixels, 0);
+            deinterlace_into(out, width, height, ordered);
+            std::mem::swap(out, ordered);
         }
+        Ok(())
     }
 
-    /// The frame expanded to the four-channel samples the compositor draws.
-    pub(crate) fn rgba(&self, index: usize) -> Result<Vec<u8>> {
+    /// The frame's indices in row order, deinterlaced.
+    pub(crate) fn indices(&self, index: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut ordered = Vec::new();
+        self.indices_into(index, &mut out, &mut ordered)?;
+        Ok(out)
+    }
+
+    /// The frame expanded to the four-channel samples the compositor draws,
+    /// into reusable buffers. `rgba` is cleared and refilled, so its capacity
+    /// survives a frame.
+    pub(crate) fn rgba_into(
+        &self,
+        index: usize,
+        indices: &mut Vec<u8>,
+        ordered: &mut Vec<u8>,
+        rgba: &mut Vec<u8>,
+    ) -> Result<()> {
         let frame = self.frame(index)?;
-        let indices = self.indices(index)?;
+        let width = usize::from(frame.width);
+        let height = usize::from(frame.height);
+        let pixels = width.checked_mul(height).ok_or_else(|| {
+            image_error(
+                "decode",
+                &self.path,
+                "a frame is larger than this platform can count",
+            )
+        })?;
         let palette = self.palette(index).unwrap_or_default();
-        let mut out = vec![0u8; indices.len() * 4];
-        for (pixel, &index) in out.as_chunks_mut::<4>().0.iter_mut().zip(indices.iter()) {
-            let at = usize::from(index) * 3;
-            if let Some(colour) = palette.get(at..at + 3) {
-                pixel[..3].copy_from_slice(colour);
-                pixel[3] = if frame.transparent == Some(index) {
-                    0
-                } else {
-                    255
-                };
+        let entries = palette.len() / 3;
+        rgba.resize(pixels * 4, 0);
+        if frame.interlaced {
+            self.indices_into(index, indices, ordered)?;
+            for (pixel, &index) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(indices.iter()) {
+                write_pixel(pixel, palette, entries, frame.transparent, index);
+            }
+            return Ok(());
+        }
+
+        // Map each chunk `weezl` produces instead of materialising the whole
+        // index frame first. A chunk is large enough that the decode call is
+        // not dominated by its own setup, and the map happens while the indices
+        // are still hot.
+        let mut decoder = weezl::decode::Decoder::new(weezl::BitOrder::Lsb, frame.min_code_size);
+        let mut chunk = [0u8; 65_536];
+        let (mut read, mut written) = (0usize, 0usize);
+        loop {
+            let room = (pixels - written).min(chunk.len());
+            if room == 0 {
+                break;
+            }
+            let step = decoder.decode_bytes(&frame.data[read..], &mut chunk[..room]);
+            read += step.consumed_in;
+            let produced = step.consumed_out;
+            let (target, _) = rgba.as_chunks_mut::<4>();
+            for (pixel, &index) in target[written..written + produced]
+                .iter_mut()
+                .zip(chunk[..produced].iter())
+            {
+                write_pixel(pixel, palette, entries, frame.transparent, index);
+            }
+            written += produced;
+            match step
+                .status
+                .map_err(|error| image_error("decode", &self.path, error))?
+            {
+                weezl::LzwStatus::Done | weezl::LzwStatus::NoProgress => break,
+                weezl::LzwStatus::Ok if step.consumed_in + step.consumed_out > 0 => {}
+                weezl::LzwStatus::Ok => break,
+            }
+            if read >= frame.data.len() && written >= pixels {
+                break;
             }
         }
-        Ok(out)
+        if written < pixels {
+            return Err(image_error(
+                "decode",
+                &self.path,
+                "a frame holds fewer samples than its rectangle",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn write_pixel(
+    pixel: &mut [u8; 4],
+    palette: &[u8],
+    entries: usize,
+    transparent: Option<u8>,
+    index: u8,
+) {
+    let index = usize::from(index);
+    if index < entries {
+        let at = index * 3;
+        pixel[0] = palette[at];
+        pixel[1] = palette[at + 1];
+        pixel[2] = palette[at + 2];
+        pixel[3] = if transparent == Some(index as u8) {
+            0
+        } else {
+            255
+        };
+    } else {
+        *pixel = [0; 4];
     }
 }
 
 /// Reorders the rows of an interlaced frame into picture order.
-fn deinterlace(rows: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut ordered = vec![0u8; rows.len()];
+fn deinterlace_into(rows: &[u8], width: usize, height: usize, ordered: &mut [u8]) {
     let mut row = 0usize;
     for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
         let mut y = start;
@@ -337,6 +479,12 @@ fn deinterlace(rows: &[u8], width: usize, height: usize) -> Vec<u8> {
             y += step;
         }
     }
+}
+
+#[cfg(test)]
+fn deinterlace(rows: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut ordered = vec![0u8; rows.len()];
+    deinterlace_into(rows, width, height, &mut ordered);
     ordered
 }
 

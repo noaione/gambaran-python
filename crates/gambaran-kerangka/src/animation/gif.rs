@@ -65,7 +65,7 @@ struct Timing {
 /// Returns [`ImgSeqError`] when the file cannot be read or its stream is
 /// malformed.
 fn timings(file: &mut InputReader, path: &Path) -> Result<(Vec<Timing>, Option<u32>)> {
-    let reader = Reader::read(file, path, "identify")?;
+    let reader = Reader::read_timeline(file, path, "identify")?;
     let timings = reader
         .frames
         .iter()
@@ -139,7 +139,7 @@ pub fn segment_info(
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is not a gif.
 pub fn screen(file: &mut InputReader, path: &Path) -> Result<(u32, u32, Option<Vec<u8>>, bool)> {
-    let reader = Reader::read(file, path, "identify")?;
+    let reader = Reader::read_header(file, path, "identify")?;
     let (width, height) = (reader.width, reader.height);
     let profile = reader.icc_profile.clone();
     let global = reader.global_palette.is_some();
@@ -164,7 +164,7 @@ pub fn indexed(
 ) -> Result<DecodedImage> {
     let label = image_source.label_path();
     let mut file = image_source.open_reader()?;
-    let reader = Reader::read(&mut file, label, "decode")?;
+    let reader = Reader::read_first(&mut file, label, "decode")?;
     let (width, height) = (reader.width, reader.height);
     let frame = reader.frame(0)?;
     if (frame.width, frame.height) != (width, height) {
@@ -243,7 +243,13 @@ pub fn still(
     // the picture -- and a one-picture gif is most of the gifs there are.
     let first = source.next_subframe()?;
     let animated = if first.is_some() {
-        source.next_subframe()?.is_some()
+        let second = source.next_subframe()?;
+        if let Some(frame) = second {
+            source.rgba = frame.pixels;
+            true
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -528,6 +534,10 @@ struct Source {
     height: u32,
     canvas: Canvas,
     reader: Reader,
+    /// Scratch buffers reused by every frame.
+    indices: Vec<u8>,
+    ordered: Vec<u8>,
+    rgba: Vec<u8>,
     /// How many presentations this pass has produced.
     next: usize,
 }
@@ -549,6 +559,9 @@ impl Source {
             height,
             canvas: Canvas::new(width, height),
             reader,
+            indices: Vec::new(),
+            ordered: Vec::new(),
+            rgba: Vec::new(),
             next: 0,
         })
     }
@@ -576,7 +589,9 @@ impl Source {
                 frame.dispose,
             )
         };
-        let pixels = self.reader.rgba(index)?;
+        self.reader
+            .rgba_into(index, &mut self.indices, &mut self.ordered, &mut self.rgba)?;
+        let pixels = std::mem::take(&mut self.rgba);
         self.next += 1;
         Ok(Some(Subframe {
             left: u32::from(left),
@@ -604,6 +619,7 @@ impl Source {
                 )));
             };
             let composed = self.canvas.compose(&frame);
+            self.rgba = frame.pixels;
             if self.next - 1 == index {
                 return Ok(DecodedImage {
                     width: self.canvas.width as u32,
