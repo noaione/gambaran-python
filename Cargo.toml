@@ -45,7 +45,7 @@ libblur = { version = "0.24.4", default-features = false, features = [
     "rdm",
     "sse"
 ] }
-pic-scale = { version = "0.7.16", default-features = false, features = [
+pic-scale = { version = "0.7.17", default-features = false, features = [
     "avx",
     "avx512",
     "neon",

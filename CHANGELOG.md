@@ -65,7 +65,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ### Build
 
 - **HEIC**: Bump hpvcd to `0.3.8` which contains the alpha bugfix
-- **Resize**: Bump `pic-scale` to `0.7.16`
+- **Resize**: Bump `pic-scale` to `0.7.17`
 - **Decoders:** `gamut-ifd` 3.0.0 and `half` replace the `tiff` crate; `gif` is
   gone and `weezl` is 0.2.1. `tiff_plain.rs` is deleted.
 
