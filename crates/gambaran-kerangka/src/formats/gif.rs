@@ -111,5 +111,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     // The compositor qualifies its own errors with the path already, so there is
     // nothing to add here: wrapping them would read "failed to decode image 'x':
     // failed to decode image 'x': ...".
-    composite::still(&info.source, info.transform, info.format)
+    composite::still(
+        &info.source,
+        info.transform,
+        info.format,
+        info.width,
+        info.height,
+    )
 }

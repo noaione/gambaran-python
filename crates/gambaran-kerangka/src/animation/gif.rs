@@ -117,7 +117,13 @@ pub fn segment_info(
 
     let source = std::sync::Arc::new(AnimationSource::new(
         info.source.clone(),
-        Box::new(Source::new(&info.source, info.transform, info.format)?),
+        Box::new(Source::new(
+            &info.source,
+            info.transform,
+            info.format,
+            info.width,
+            info.height,
+        )?),
     ));
     Ok(Some(SegmentInfo {
         info,
@@ -231,8 +237,10 @@ pub fn still(
     image_source: &ImageSource,
     transform: crate::pixel::Transform,
     format: PixelFormat,
+    width: u32,
+    height: u32,
 ) -> Result<DecodedImage> {
-    let mut source = Source::new(image_source, transform, format)?;
+    let mut source = Source::new(image_source, transform, format, width, height)?;
     // Which read is right is the file's to decide and not the caller's: the
     // header that answers it is the one already open, so this peeks rather than
     // paying a second pass over the metadata.
@@ -550,10 +558,9 @@ impl Source {
         image_source: &ImageSource,
         transform: crate::pixel::Transform,
         format: PixelFormat,
+        width: u32,
+        height: u32,
     ) -> Result<Self> {
-        let mut file = image_source.open_reader()?;
-        let header = Reader::read_header(&mut file, image_source.label_path(), "decode")?;
-        let (width, height) = (u32::from(header.width), u32::from(header.height));
         Ok(Self {
             image_source: image_source.clone(),
             transform,
