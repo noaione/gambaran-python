@@ -43,6 +43,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         Some(Format::Jp2) => formats::jp2::decode(info, demand),
         Some(Format::Jpeg) => formats::jpeg::decode(info, demand),
         Some(Format::Qoi) => formats::qoi::decode(info),
+        Some(Format::Pfm) => formats::pfm::decode(info),
         // Farbfeld has one spelling and no compression, so its rows
         // go straight into the frame and there is no buffered shape left.
         Some(Format::Farbfeld) => formats::farbfeld::stream(info),
@@ -535,6 +536,9 @@ fn describe(apply_rotation: bool, input: &mut Input) -> Result<Described> {
         }
         // A netpbm states its magic, its size and its `MAXVAL` in a text
         // preamble, and that preamble is also where a comment is legal.
+        Some(Format::Pfm) => {
+            formats::pfm::image_info(&source, apply_rotation, route, input.reader()?)?
+        }
         Some(Format::Pnm) => {
             formats::pnm::image_info(&source, apply_rotation, route, input.reader()?)?
         }

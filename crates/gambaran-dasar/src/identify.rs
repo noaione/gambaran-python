@@ -48,6 +48,7 @@ pub enum Format {
     Jpeg,
     Jxl,
     Png,
+    Pfm,
     Pnm,
     Qoi,
     Tga,
@@ -77,6 +78,7 @@ impl Format {
             Self::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
             Self::Jxl => &["jxl"],
             Self::Png => &["png", "apng"],
+            Self::Pfm => &["pfm"],
             Self::Pnm => &["pbm", "pgm", "ppm", "pam", "pnm"],
             Self::Qoi => &["qoi"],
             Self::Tga => &["tga", "targa", "icb", "vda", "vst"],
@@ -109,7 +111,7 @@ impl Format {
 #[must_use]
 pub fn from_extension(path: &Path) -> Option<Format> {
     let extension = path.extension()?.to_str()?;
-    const ALL: [Format; 18] = [
+    const ALL: [Format; 19] = [
         Format::Avif,
         Format::Bmp,
         Format::Dds,
@@ -123,6 +125,7 @@ pub fn from_extension(path: &Path) -> Option<Format> {
         Format::Jpeg,
         Format::Jxl,
         Format::Png,
+        Format::Pfm,
         Format::Pnm,
         Format::Qoi,
         Format::Tga,
@@ -284,6 +287,13 @@ pub fn identify(head: &[u8]) -> Option<Format> {
         && rest.first().is_none_or(u8::is_ascii_whitespace)
     {
         return Some(Format::Pnm);
+    }
+    // PFM is the float sibling of the netpbm family: `PF` or `Pf`, then the
+    // whitespace the header's first field follows.
+    if let [b'P', b'F' | b'f', rest @ ..] = head
+        && rest.first().is_none_or(u8::is_ascii_whitespace)
+    {
+        return Some(Format::Pfm);
     }
     // The JPEG XL container, and the bare codestream beside it.
     if starts(b"\x00\x00\x00\x0cJXL \r\n\x87\n") {
@@ -595,6 +605,13 @@ mod tests {
         assert_eq!(identify(b"MM\x00\x2b\x00\x00"), Some(Format::Tiff));
         assert_eq!(identify(b"#?RADIANCE\n"), Some(Format::Hdr));
         assert_eq!(identify(b"#?RGBE\n"), Some(Format::Hdr));
+    }
+
+    #[test]
+    fn the_float_netpbm_magic_is_its_own_format() {
+        assert_eq!(identify(b"PF\n1 1\n-1.0\n"), Some(Format::Pfm));
+        assert_eq!(identify(b"Pf 1 1 1.0\n"), Some(Format::Pfm));
+        assert_eq!(identify(b"PFx"), None);
     }
 
     #[test]

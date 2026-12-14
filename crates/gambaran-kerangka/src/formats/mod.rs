@@ -41,6 +41,7 @@ pub mod identify;
 pub mod jp2;
 pub mod jpeg;
 pub mod jxl;
+pub mod pfm;
 pub mod png;
 pub mod pnm;
 pub mod qoi;

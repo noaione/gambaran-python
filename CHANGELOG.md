@@ -19,6 +19,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **GIF:** the container and its LZW stream are read here: global and local
   palettes, transparency, interlacing, disposal, timing, loop count and the ICC
   application extension.
+- **PFM:** Portable Float Map `PF`/`Pf` files, in either byte order, read as
+  32-bit float gray or RGB.
 - `Image.drop_alpha`, to remove the alpha channel and keep everything else.
 - **Resize:** the kernels `sinc`, `sincfast`, `jinc`, `parzen`, `cosine`,
   `lanczossharp` and `mks2021`, written here to match ImageMagick; `area` now
