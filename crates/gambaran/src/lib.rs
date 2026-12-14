@@ -764,7 +764,7 @@ impl Image {
                 (32, SampleType::Signed) => "I;32S",
                 (32, SampleType::Integer) => "I;32",
                 (_, SampleType::Signed) => "I;16S",
-                (8, SampleType::Integer) => "L",
+                (1 | 2 | 4 | 8, SampleType::Integer) => "L",
                 _ => "I;16",
             },
             (Space::Gray, true) => "LA",

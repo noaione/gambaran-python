@@ -35,7 +35,6 @@ REFUSED = {
     "pnm-ascii-comment.pgm",
     "tiff-gray1-pred.tiff",
     "tiff-graya-noalpha.tiff",
-    "tiff-palette-3bit.tiff",
     # Says LZW and is not.
     "tiff-ycbcr-lzw.tiff",
     "tiff-ycbcr-16bit.tiff",

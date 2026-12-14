@@ -285,11 +285,23 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
         ));
     }
     let bits = numbers(ifd, BITS_PER_SAMPLE);
-    let (color_type, source) = match bits.as_slice() {
-        [8, 8] => (ColorType::La8, SourceColorType::La8),
-        [16, 16] => (ColorType::La16, SourceColorType::La16),
-        [32, 32] => (ColorType::La32F, SourceColorType::La32F),
-        other => {
+    let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
+    // `SampleFormat` defaults to unsigned when the file states none. A half
+    // float is widened to `f32` exactly; a signed sample has no gray and alpha
+    // mode, so the probe refuses it.
+    let (color_type, source, sample_bytes) = match (bits.as_slice(), sample_format) {
+        ([8, 8], 1) => (ColorType::La8, SourceColorType::La8, 1),
+        ([16, 16], 1) => (ColorType::La16, SourceColorType::La16, 2),
+        ([16, 16], 3) | ([32, 32], 3) => (ColorType::La32F, SourceColorType::La32F, 4),
+        ([8, 8] | [16, 16] | [32, 32], 2) => {
+            return Err(image_error(
+                action,
+                path,
+                "a gray page with alpha of signed samples is not one this reader decodes"
+                    .to_owned(),
+            ));
+        }
+        (other, _) => {
             return Err(image_error(
                 action,
                 path,
@@ -297,35 +309,12 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
             ));
         }
     };
-    // `SampleFormat` defaults to unsigned when the file states none, and a
-    // thirty-two bit page that is not float is one the raster reader cannot
-    // hand over, so the probe refuses it rather than the decode.
-    let sample_format = numbers(ifd, SAMPLE_FORMAT);
-    let sample_format = if sample_format.is_empty() {
-        vec![1]
-    } else {
-        sample_format
-    };
-    let expected = if bits[0] == 32 { 3 } else { 1 };
-    if sample_format.iter().any(|value| *value != expected) {
-        return Err(image_error(
-            action,
-            path,
-            format!(
-                "a gray page with alpha of {bits:?} bits states a sample format of {sample_format:?}"
-            ),
-        ));
-    }
     Ok(Some(Layout {
         channels: 2,
-        sample_bytes: if bits[0] == 32 {
-            4
-        } else {
-            (bits[0] / 8) as usize
-        },
+        sample_bytes,
         color_type,
         source,
-        float: bits[0] == 32,
+        float: sample_format == 3,
         signed: false,
         separated: false,
         palette: None,
@@ -366,7 +355,11 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
         channels: 1,
         sample_bytes: 1,
         color_type: ColorType::L8,
-        source: SourceColorType::L8,
+        source: match bits {
+            1 => SourceColorType::L1,
+            2 => SourceColorType::L2,
+            _ => SourceColorType::L4,
+        },
         float: false,
         signed: false,
         separated: false,
@@ -423,7 +416,7 @@ fn layout_palette(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
 
 /// The widths of one index this reader takes.
 fn palette_supported(bits: u8) -> bool {
-    matches!(bits, 1 | 2 | 4 | 8)
+    matches!(bits, 1 | 2 | 3 | 4 | 8)
 }
 
 /// The depth a palette of `bits`-wide indices is handed out at.
@@ -822,6 +815,13 @@ fn cmyka_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
 
 /// The format a frame is written from.
 fn format(layout: &Layout) -> PixelFormat {
+    if let Some(bits) = layout.narrow {
+        return match bits {
+            1 => PixelFormat::Gray1,
+            2 => PixelFormat::Gray2,
+            _ => PixelFormat::Gray4,
+        };
+    }
     if let (Some((horiz, vert)), Some(_)) = (layout.ycbcr, layout.cicp) {
         return match (horiz, vert) {
             (1, _) => PixelFormat::Yuv444P8,
@@ -1577,11 +1577,10 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
                         value = (value << 1) | u16::from((byte >> (7 - (at % 8))) & 1);
                         at += 1;
                     }
-                    let wide = (value * 255 / max) as u8;
                     out[start + pixel] = if shape.photometric == 0 {
-                        255 - wide
+                        (max - value) as u8
                     } else {
-                        wide
+                        value as u8
                     };
                 }
             }
@@ -2695,32 +2694,26 @@ mod tests {
         }
     }
 
-    /// A page of one, two or four bits a sample is expanded to the eight bits a
-    /// frame holds, and the expansion is the widening libtiff does.
+    /// A page of one, two or four bits a sample keeps its own width: the
+    /// samples are one byte each in the frame, but their values stay inside the
+    /// range the file states rather than being scaled to eight bits.
     ///
     /// The fixture is a 16x8 page over every value its width can hold, so a
-    /// packed read, a widening that saturates instead of scales, or a row that
-    /// starts at the wrong stride all show up as different numbers rather than as
-    /// a plausible picture. The expected values are what Pillow and libtiff read
-    /// from the same files, which `target/bench/lowbit-gray-parity.py` checks
-    /// against the library rather than against this tree.
+    /// packed read or a row that starts at the wrong stride shows up as
+    /// different numbers rather than as a plausible picture.
     #[test]
-    fn a_narrow_gray_page_is_expanded_to_the_width_libtiff_widens_it_to() {
-        for (name, first, at_eight, last, second_row) in [
-            ("tiff-gray1.tiff", 255u8, 0, 0, 255),
-            ("tiff-gray1-lzw.tiff", 255, 0, 0, 255),
-            ("tiff-gray2.tiff", 0, 0, 255, 85),
-            ("tiff-gray4.tiff", 0, 136, 255, 17),
+    fn a_narrow_gray_page_keeps_its_own_width() {
+        for (name, format, first, at_eight, last, second_row) in [
+            ("tiff-gray1.tiff", "Gray1", 1u8, 0, 0, 1),
+            ("tiff-gray1-lzw.tiff", "Gray1", 1, 0, 0, 1),
+            ("tiff-gray2.tiff", "Gray2", 0, 0, 3, 1),
+            ("tiff-gray4.tiff", "Gray4", 0, 8, 15, 1),
         ] {
             let info = image_info_at(&fixture(name), true, None)
                 .unwrap_or_else(|error| panic!("{name}: {error}"))
                 .unwrap_or_else(|| panic!("{name} is taken over"));
             assert_eq!((info.width, info.height), (16, 8), "{name}");
-            assert_eq!(
-                info.format.name(),
-                "Gray8",
-                "{name} is handed out at eight bits"
-            );
+            assert_eq!(info.format.name(), format, "{name} keeps its width");
             let picture = read(name);
             assert_eq!(picture.len(), 16 * 8, "{name}: one sample a pixel");
             assert_eq!(picture[0], first, "{name}: the first sample");
@@ -2758,14 +2751,11 @@ mod tests {
         let white = read("tiff-gray1-white.tiff");
         assert_ne!(black, white, "the tag changes the picture");
         assert_eq!(white[0], 0, "a one where the black-is-zero twin is white");
-        assert_eq!(
-            white[15], 255,
-            "a zero where the black-is-zero twin is black"
-        );
+        assert_eq!(white[15], 1, "a zero where the black-is-zero twin is black");
         for (index, (a, b)) in black.iter().zip(white.iter()).enumerate() {
             assert_eq!(
                 (a, b),
-                (&(255 - b), &(255 - a)),
+                (&(1 - b), &(1 - a)),
                 "sample {index} is the inverse"
             );
         }
@@ -3376,18 +3366,22 @@ mod tests {
         }
     }
 
-    /// A page whose indices are not a width this reader takes is refused by the
-    /// *probe*, so the probe cannot promise a frame the decode would refuse.
-    ///
-    /// Three bits an index is a legal width and one a byte does not divide
-    /// into. Nothing here writes one and libtiff will not read the sixteen bit
-    /// page that was written by hand to find out, so the widths that are read
-    /// are the ones a reference implementation reads too.
+    /// Three bits an index is a legal width even though a byte does not divide
+    /// into it; the fixture is hand-written because libtiff will not read it.
     #[test]
-    fn a_palette_width_that_is_not_read_is_refused_at_identify() {
-        let error = image_info_at(&fixture("tiff-palette-3bit.tiff"), true, None)
-            .expect_err("a three bit palette is refused");
-        assert!(error.to_string().contains("3 bit"), "{error}");
+    fn a_three_bit_palette_page_is_read() {
+        let info = image_info_at(&fixture("tiff-palette-3bit.tiff"), true, None)
+            .expect("the fixture is ours")
+            .expect("the fixture is taken over");
+        assert_eq!((info.width, info.height), (4, 2));
+        assert_eq!(
+            (info.color_type, info.format),
+            (ColorType::Rgb8, PixelFormat::Rgb8)
+        );
+        assert_eq!(info.original_color_type, SourceColorType::Palette);
+        let picture = read("tiff-palette-3bit.tiff");
+        assert_eq!(picture.len(), 4 * 2 * 3);
+        assert_eq!(&picture[..3], [0, 62, 125]);
     }
 
     /// A file that is not a tiff is declined rather than refused, and a path with

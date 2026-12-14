@@ -144,6 +144,10 @@ pub enum SourceColorType {
     A8,
     /// One-bit luminance.
     L1,
+    /// Two-bit luminance.
+    L2,
+    /// Four-bit luminance.
+    L4,
     /// One-bit luminance with alpha.
     La1,
     /// Three five-bit channels packed into sixteen bits.
@@ -200,6 +204,8 @@ impl SourceColorType {
         match self {
             Self::A8 => "A8",
             Self::L1 => "L1",
+            Self::L2 => "L2",
+            Self::L4 => "L4",
             Self::La1 => "La1",
             Self::Rgb5x1 => "Rgb5x1",
             Self::L8 => "L8",

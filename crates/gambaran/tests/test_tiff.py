@@ -116,3 +116,32 @@ def test_integer_sample_pages(name: str, mode: str, dtype: type, first: list[int
     values = np.asarray(image)
     assert values.dtype == dtype
     assert values[0].tolist() == first
+
+
+@pytest.mark.parametrize(
+    ("name", "depth", "top"), [("tiff-gray1.tiff", 1, 1), ("tiff-gray2.tiff", 2, 3), ("tiff-gray4.tiff", 4, 15)]
+)
+def test_narrow_gray_keeps_its_depth(name: str, depth: int, top: int):
+    image = gambaran.open(FIXTURES / name)
+    assert (image.mode, image.bit_depth, image.is_float) == ("L", depth, False)
+    values = np.asarray(image)
+    assert values.dtype == np.uint8
+    assert values.max() == top
+
+
+def test_three_bit_palette_is_read_as_indices():
+    image = gambaran.open(FIXTURES / "tiff-palette-3bit.tiff")
+    assert (image.mode, image.bit_depth) == ("P", 8)
+    assert image.palette is not None
+    assert np.asarray(image.palette).shape == (8, 3)
+    np.testing.assert_array_equal(np.asarray(image.palette)[0], [0, 62, 125])
+    np.testing.assert_array_equal(np.asarray(image), np.zeros((2, 4), np.uint8))
+
+
+def test_gray_alpha_half_floats_are_widened_exactly():
+    image = gambaran.open(FIXTURES / "tiff-graya-half.tiff")
+    assert (image.mode, image.bit_depth, image.is_float) == ("LA", 32, True)
+    values = np.asarray(image)
+    assert values.dtype == np.float32
+    np.testing.assert_allclose(values[1, 0], [-0.25, 0.25])
+    np.testing.assert_allclose(values[0, 3], [2.0, 0.5])

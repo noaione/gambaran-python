@@ -176,6 +176,12 @@ pub fn cmyk_to_rgb_interleaved(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PixelFormat {
+    /// One one-bit gray sample per pixel, stored in a byte.
+    Gray1,
+    /// One two-bit gray sample per pixel, stored in a byte.
+    Gray2,
+    /// One four-bit gray sample per pixel, stored in a byte.
+    Gray4,
     Gray8,
     /// Planar 4:2:0, the format lossy webp is decoded into.
     Yuv420P8,
@@ -274,6 +280,12 @@ impl PixelFormat {
     #[must_use]
     pub const fn at_depth(self, bits: u32) -> Self {
         match self {
+            Self::Gray8 => match bits {
+                1 => Self::Gray1,
+                2 => Self::Gray2,
+                4 => Self::Gray4,
+                _ => self,
+            },
             Self::Gray16 => match gray_format(bits) {
                 Some(format) => format,
                 None => self,
@@ -293,6 +305,9 @@ impl PixelFormat {
     /// at 65535.
     pub const fn alpha_format(self) -> Self {
         match self {
+            Self::Gray1 => Self::Gray1,
+            Self::Gray2 => Self::Gray2,
+            Self::Gray4 => Self::Gray4,
             Self::Gray8 | Self::Rgb8 | Self::Yuv420P8 | Self::Yuv422P8 | Self::Yuv444P8 => {
                 Self::Gray8
             }
@@ -321,7 +336,10 @@ impl PixelFormat {
 
     pub const fn color_family(self) -> ColorFamily {
         match self {
-            Self::Gray8
+            Self::Gray1
+            | Self::Gray2
+            | Self::Gray4
+            | Self::Gray8
             | Self::Gray9
             | Self::Gray10
             | Self::Gray11
@@ -372,6 +390,9 @@ impl PixelFormat {
 
     pub const fn bits_per_sample(self) -> i32 {
         match self {
+            Self::Gray1 => 1,
+            Self::Gray2 => 2,
+            Self::Gray4 => 4,
             Self::Gray8 | Self::Rgb8 | Self::Yuv420P8 | Self::Yuv422P8 | Self::Yuv444P8 => 8,
             Self::Gray9 | Self::Rgb9 => 9,
             Self::Gray10 | Self::Rgb10 | Self::Yuv420P10 | Self::Yuv422P10 | Self::Yuv444P10 => 10,
@@ -389,7 +410,14 @@ impl PixelFormat {
 
     pub const fn bytes_per_sample(self) -> usize {
         match self {
-            Self::Gray8 | Self::Rgb8 | Self::Yuv420P8 | Self::Yuv422P8 | Self::Yuv444P8 => 1,
+            Self::Gray1
+            | Self::Gray2
+            | Self::Gray4
+            | Self::Gray8
+            | Self::Rgb8
+            | Self::Yuv420P8
+            | Self::Yuv422P8
+            | Self::Yuv444P8 => 1,
             Self::Gray16S => 2,
             Self::Gray32 | Self::Gray32S => 4,
             Self::Gray32F | Self::Rgb32F => 4,
@@ -428,7 +456,10 @@ impl PixelFormat {
 
     pub const fn plane_count(self) -> usize {
         match self {
-            Self::Gray8
+            Self::Gray1
+            | Self::Gray2
+            | Self::Gray4
+            | Self::Gray8
             | Self::Gray9
             | Self::Gray10
             | Self::Gray11
@@ -492,6 +523,9 @@ impl PixelFormat {
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Gray1 => "Gray1",
+            Self::Gray2 => "Gray2",
+            Self::Gray4 => "Gray4",
             Self::Gray8 => "Gray8",
             Self::Gray9 => "Gray9",
             Self::Gray10 => "Gray10",
@@ -858,7 +892,14 @@ fn frame_depth(target_format: PixelFormat, source: PixelFormat) -> Result<FrameD
             "the frame holds {frame_bytes} byte samples, but the decoder returned {word_bytes} byte samples"
         )));
     }
-    let word_bits = u32::try_from(word_bytes * 8).expect("a sample is at most four bytes");
+    let word_bits = if matches!(
+        source,
+        PixelFormat::Gray1 | PixelFormat::Gray2 | PixelFormat::Gray4
+    ) {
+        u32::try_from(source.bits_per_sample()).expect("a narrow sample is one to four bits")
+    } else {
+        u32::try_from(word_bytes * 8).expect("a sample is at most four bytes")
+    };
     let frame_bits = u32::try_from(target_format.bits_per_sample())
         .map_err(|_| ImgSeqError::new("target format returned a negative sample depth"))?;
     if frame_bits > word_bits {
@@ -931,6 +972,19 @@ fn image_layout(
         channels,
         row_bytes,
     })
+}
+
+/// A one-byte gray layout whose target frame names fewer than eight bits is
+/// already holding samples of that narrower depth: the TIFF reader unpacks each
+/// one into a byte without scaling it.
+fn narrow_source(target: PixelFormat, layout: &mut ImageLayout) {
+    if matches!(
+        target,
+        PixelFormat::Gray1 | PixelFormat::Gray2 | PixelFormat::Gray4
+    ) && layout.format == PixelFormat::Gray8
+    {
+        layout.format = target;
+    }
 }
 
 /// Copy a packed row into a frame row of the same width, moving every sample
@@ -1430,7 +1484,8 @@ pub fn write_planar(
             transform,
         );
     }
-    let layout = image_layout(color_type, width, height, pixels)?;
+    let mut layout = image_layout(color_type, width, height, pixels)?;
+    narrow_source(target_format, &mut layout);
     let frame_planes =
         i32::try_from(target_format.plane_count()).expect("pixel format plane count fits in i32");
     let planes = planes_to_write(frame_planes, layout.channels)?;
@@ -1737,7 +1792,7 @@ pub fn write_opaque_alpha(
     let plane_target = plane_target(target, 0, row_bytes, height)?;
     let started = Instant::now();
     match (format.bytes_per_sample(), format.sample_type()) {
-        (1, _) => fill_plane::<u8>(plane_target, u8::MAX),
+        (1, _) => fill_plane::<u8>(plane_target, format.integer_max() as u8),
         (2, SampleType::Signed) => fill_plane::<i16>(plane_target, i16::MAX),
         (2, _) => fill_plane::<u16>(plane_target, format.integer_max() as u16),
         (4, SampleType::Float) => fill_plane::<f32>(plane_target, 1.0),
@@ -1771,7 +1826,8 @@ pub fn write_alpha(
     pixels: &[u8],
     transform: Transform,
 ) -> Result<WriteTimings> {
-    let layout = image_layout(color_type, width, height, pixels)?;
+    let mut layout = image_layout(color_type, width, height, pixels)?;
+    narrow_source(target_format, &mut layout);
     let depth = frame_depth(target_format, layout.format)?;
     let started = Instant::now();
     match (layout.format.bytes_per_sample(), alpha_channel(color_type)) {

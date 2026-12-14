@@ -13,7 +13,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   the buffer protocol keep integer samples instead of clamping them. `I` is
   accepted as another name for `I;32S`.
 - **TIFF:** signed 16-bit gray pages and signed or unsigned 32-bit gray pages,
-  including LERC `I16`/`I32`.
+  including LERC `I16`/`I32`; one, two and four-bit gray keeps its own width
+  instead of being scaled to eight; three-bit palettes; and half-float
+  gray+alpha, widened exactly.
 - **JPEG:** enabled sequential and progressive arithmetic-coded JPEG decoding via
   `zune-jpeg`'s `arith` feature.
 - **TIFF:** the container is read by this tree over `gamut-ifd`. Strips and tiles

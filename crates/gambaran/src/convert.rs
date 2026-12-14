@@ -163,7 +163,10 @@ pub(crate) fn store_into(
             let max = ((1i32 << (depth - 1)) - 1) as f64;
             data.extend(samples.map(|v| quantize(v, min, max) as i8 as u8));
         }
-        (_, _) => data.extend(samples.map(|v| quantize(v, 0.0, 255.0) as u8)),
+        (_, _) => {
+            let max = white(depth) as f64;
+            data.extend(samples.map(|v| quantize(v, 0.0, max) as u8));
+        }
     }
 }
 

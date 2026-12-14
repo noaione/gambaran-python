@@ -69,7 +69,7 @@ pixels keep the file's layout until you call `convert()`:
 
 | mode | layout |
 | --- | --- |
-| `L`, `LA`, `RGB`, `RGBA` | `(height, width, channels)` buffer |
+| `L`, `LA`, `RGB`, `RGBA` | `(height, width, channels)` buffer; `L` may carry `bit_depth` 1, 2 or 4 |
 | `I;16`, `I;16S`, `I;32`, `I;32S` | unsigned or signed 16/32-bit gray |
 | `F` | float gray, `(height, width)` |
 | `CMYK`, `CMYKA` | inks, 0 meaning none (JPEG, TIFF) |
