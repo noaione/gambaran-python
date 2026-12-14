@@ -45,6 +45,7 @@ pub enum Format {
     Hdr,
     Icns,
     Ico,
+    Jls,
     Jp2,
     Jpeg,
     Jxl,
@@ -76,6 +77,7 @@ impl Format {
             Self::Hdr => &["hdr", "rgbe", "pic"],
             Self::Icns => &["icns"],
             Self::Ico => &["ico", "cur"],
+            Self::Jls => &["jls"],
             Self::Jp2 => &["jp2", "j2k", "jpc", "jpf", "jpx"],
             Self::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
             Self::Jxl => &["jxl"],
@@ -113,7 +115,7 @@ impl Format {
 #[must_use]
 pub fn from_extension(path: &Path) -> Option<Format> {
     let extension = path.extension()?.to_str()?;
-    const ALL: [Format; 20] = [
+    const ALL: [Format; 21] = [
         Format::Avif,
         Format::Bmp,
         Format::Dds,
@@ -124,6 +126,7 @@ pub fn from_extension(path: &Path) -> Option<Format> {
         Format::Hdr,
         Format::Icns,
         Format::Ico,
+        Format::Jls,
         Format::Jp2,
         Format::Jpeg,
         Format::Jxl,
@@ -238,6 +241,9 @@ pub fn identify(head: &[u8]) -> Option<Format> {
     }
     if starts(b"\x89PNG\r\n\x1a\n") {
         return Some(Format::Png);
+    }
+    if head.starts_with(b"\xff\xd8") && head.windows(2).any(|pair| pair == [0xff, 0xf7]) {
+        return Some(Format::Jls);
     }
     if starts(b"\xff\xd8\xff") {
         return Some(Format::Jpeg);
@@ -611,6 +617,12 @@ mod tests {
         assert_eq!(identify(b"MM\x00\x2b\x00\x00"), Some(Format::Tiff));
         assert_eq!(identify(b"#?RADIANCE\n"), Some(Format::Hdr));
         assert_eq!(identify(b"#?RGBE\n"), Some(Format::Hdr));
+    }
+
+    #[test]
+    fn jpeg_ls_is_named_before_plain_jpeg() {
+        assert_eq!(identify(b"\xff\xd8\xff\xf7\x00\x0b\x08"), Some(Format::Jls));
+        assert_eq!(identify(b"\xff\xd8\xff\xe0\x00\x04ab"), Some(Format::Jpeg));
     }
 
     #[test]

@@ -23,6 +23,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
   32-bit float gray or RGB.
 - **ICNS:** Apple icon files, taking the largest PNG element and the legacy
   32-bit ARGB elements.
+- **JPEG-LS:** lossless `.jls` stills through `pure_jpegls`, in 8- and 16-bit
+  gray and RGB.
 - `Image.drop_alpha`, to remove the alpha channel and keep everything else.
 - **Resize:** the kernels `sinc`, `sincfast`, `jinc`, `parzen`, `cosine`,
   `lanczossharp` and `mks2021`, written here to match ImageMagick; `area` now

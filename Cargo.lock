@@ -306,6 +306,7 @@ dependencies = [
  "jxl",
  "lzma-rust2",
  "png",
+ "pure_jpegls",
  "qoi",
  "ruzstd",
  "tealdust",
@@ -663,6 +664,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "pure_jpegls"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25845b51a1d28590e77644c36b2dc131d85aa4c49c53cff06d70807f60c83413"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

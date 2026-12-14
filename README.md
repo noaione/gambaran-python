@@ -57,7 +57,7 @@ per-page size and mode, no `duration`, and `is_animated=False`.
 
 ## formats and modes
 
-**formats:** PNG/APNG, JPEG, JPEG XL, WebP, GIF, TIFF, AVIF (AV1 and AV2), HEIC,
+**formats:** PNG/APNG, JPEG, JPEG-LS, JPEG XL, WebP, GIF, TIFF, AVIF (AV1 and AV2), HEIC,
 JPEG 2000, OpenEXR, Radiance HDR, BMP, ICO, ICNS, TGA, DDS, PNM/PFM, farbfeld, and QOI.
 animations: APNG, GIF, WebP, JPEG XL, AVIF, and HEIC sequences. HEIC uses
 [hpvcd](https://github.com/awxkee/hpvcd) (no AV1-in-HEIC or depths above 12 bits).

@@ -68,6 +68,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", 
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 hayro-ccitt = "0.6.0"
+pure_jpegls = "2.1.0"
 exr = "1.74.3"
 # HEIC (HEVC) stills
 hpvcd = { version = "0.3.8", default-features = false, features = [

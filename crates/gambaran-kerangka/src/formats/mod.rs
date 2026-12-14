@@ -39,6 +39,7 @@ pub mod heif;
 pub mod icns;
 pub mod ico;
 pub mod identify;
+pub mod jls;
 pub mod jp2;
 pub mod jpeg;
 pub mod jxl;
