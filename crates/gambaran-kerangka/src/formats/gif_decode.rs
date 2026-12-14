@@ -11,7 +11,7 @@
 //! container answers for free.
 
 use std::{
-    io::{Read, Seek, SeekFrom},
+    io::{BufRead, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -73,7 +73,7 @@ impl Reader {
     /// `action` names the caller in errors, which is `identify` for a probe and
     /// `decode` for a picture.
     pub(crate) fn read<R: Read + Seek>(reader: &mut R, path: &Path, action: &str) -> Result<Self> {
-        Self::read_until(reader, path, action, false, true)
+        Self::read_until(reader, path, action, false)
     }
 
     /// Reads only as far as the first picture, with its LZW bytes.
@@ -82,25 +82,41 @@ impl Reader {
         path: &Path,
         action: &str,
     ) -> Result<Self> {
-        Self::read_until(reader, path, action, true, true)
+        Self::read_until(reader, path, action, true)
     }
 
     /// Reads the first picture's metadata and no pixel bytes.
-    pub(crate) fn read_header<R: Read + Seek>(
+    pub(crate) fn read_header<R: BufRead + Seek>(
         reader: &mut R,
         path: &Path,
         action: &str,
     ) -> Result<Self> {
-        Self::read_until(reader, path, action, true, false)
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| image_error(action, path, error))?;
+        let mut meta = MetaReader {
+            reader,
+            path,
+            action,
+        };
+        Self::scan(&mut meta, true)
     }
 
     /// Reads every frame's metadata and no pixel bytes.
-    pub(crate) fn read_timeline<R: Read + Seek>(
+    pub(crate) fn read_timeline<R: BufRead + Seek>(
         reader: &mut R,
         path: &Path,
         action: &str,
     ) -> Result<Self> {
-        Self::read_until(reader, path, action, false, false)
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| image_error(action, path, error))?;
+        let mut meta = MetaReader {
+            reader,
+            path,
+            action,
+        };
+        Self::scan(&mut meta, false)
     }
 
     fn read_until<R: Read + Seek>(
@@ -108,7 +124,6 @@ impl Reader {
         path: &Path,
         action: &str,
         first_only: bool,
-        keep_data: bool,
     ) -> Result<Self> {
         reader
             .seek(SeekFrom::Start(0))
@@ -117,16 +132,10 @@ impl Reader {
         reader
             .read_to_end(&mut data)
             .map_err(|error| image_error(action, path, error))?;
-        Self::parse(&data, path, action, first_only, keep_data)
+        Self::parse(&data, path, action, first_only)
     }
 
-    fn parse(
-        data: &[u8],
-        path: &Path,
-        action: &str,
-        first_only: bool,
-        keep_data: bool,
-    ) -> Result<Self> {
+    fn parse(data: &[u8], path: &Path, action: &str, first_only: bool) -> Result<Self> {
         let mut cursor = Cursor {
             data,
             at: 0,
@@ -202,12 +211,12 @@ impl Reader {
                         while let Some(block) = cursor.sub_block("an application extension")? {
                             blocks.push(block);
                         }
-                        if name == &b"ICCRGBG1012"[..] {
+                        if name == b"ICCRGBG1012" {
                             let icc = reader.icc_profile.get_or_insert_with(Vec::new);
                             for block in blocks {
                                 icc.extend_from_slice(&block);
                             }
-                        } else if name == &b"NETSCAPE2.0"[..] {
+                        } else if name == b"NETSCAPE2.0" {
                             // The first sub-block is `[1, lo, hi]`; the rest are
                             // not the loop count.
                             if let Some([1, low, high]) = blocks.first().map(Vec::as_slice) {
@@ -250,15 +259,12 @@ impl Reader {
                     if !(1..=11).contains(&min_code_size) {
                         return Err(cursor.error("an image states an impossible LZW code size"));
                     }
-                    let data = if keep_data {
+                    let data = {
                         let mut data = Vec::new();
                         while let Some(block) = cursor.sub_block("an image")? {
                             data.extend_from_slice(&block);
                         }
                         data
-                    } else {
-                        cursor.skip_sub_blocks("an image")?;
-                        Vec::new()
                     };
                     let control = control.take().unwrap_or_default();
                     reader.frames.push(FrameInfo {
@@ -285,6 +291,146 @@ impl Reader {
         }
         if reader.frames.is_empty() {
             return Err(cursor.error("the gif holds no pictures"));
+        }
+        Ok(reader)
+    }
+
+    /// The same walk over a stream, for the two callers that want only the
+    /// metadata. Image data is skipped with a seek rather than read into a
+    /// buffer, so a probe does not pay for the pixels it will not decode.
+    fn scan<R: BufRead + Seek>(meta: &mut MetaReader<'_, R>, first_only: bool) -> Result<Self> {
+        let header = meta.take(6, "the header")?;
+        if header != b"GIF87a" && header != b"GIF89a" {
+            return Err(meta.error("the file is not a gif"));
+        }
+        let width = meta.u16("the logical screen")?;
+        let height = meta.u16("the logical screen")?;
+        let packed = meta.byte("the logical screen")?;
+        let _background = meta.byte("the logical screen")?;
+        let _aspect = meta.byte("the logical screen")?;
+        let global_palette = if packed & 0x80 != 0 {
+            let entries = 1usize << ((packed & 0x07) + 1);
+            Some(meta.take(entries * 3, "the global colour table")?)
+        } else {
+            None
+        };
+        let mut reader = Self {
+            path: meta.path.to_path_buf(),
+            width,
+            height,
+            global_palette,
+            icc_profile: None,
+            repeat: Repeat::Finite(0),
+            frames: Vec::new(),
+        };
+        let mut control: Option<Control> = None;
+        while let Some(block) = meta.next_byte()? {
+            match block {
+                0x3B => break,
+                0x21 => match meta.byte("an extension")? {
+                    0xF9 => {
+                        let length = meta.byte("a graphic control extension")?;
+                        if length != 4 {
+                            return Err(meta.error("a graphic control extension is not four bytes"));
+                        }
+                        let flags = meta.byte("a graphic control extension")?;
+                        let delay = meta.u16("a graphic control extension")?;
+                        let transparent = meta.byte("a graphic control extension")?;
+                        let terminator = meta.byte("a graphic control extension")?;
+                        if terminator != 0 {
+                            return Err(meta.error("a graphic control extension is not terminated"));
+                        }
+                        control = Some(Control {
+                            delay,
+                            dispose: match (flags >> 2) & 0x07 {
+                                1 => DisposalMethod::Keep,
+                                2 => DisposalMethod::Background,
+                                3 => DisposalMethod::Previous,
+                                _ => DisposalMethod::Any,
+                            },
+                            transparent: (flags & 1 != 0).then_some(transparent),
+                        });
+                    }
+                    0xFF => {
+                        let length = meta.byte("an application extension")?;
+                        let name = meta.take(usize::from(length), "an application extension")?;
+                        if name == b"ICCRGBG1012" {
+                            let icc = reader.icc_profile.get_or_insert_with(Vec::new);
+                            while let Some(block) = meta.sub_block("an application extension")? {
+                                icc.extend_from_slice(&block);
+                            }
+                        } else if name == b"NETSCAPE2.0" {
+                            if let Some([1, low, high]) =
+                                meta.sub_block("an application extension")?.as_deref()
+                            {
+                                let count = u16::from_le_bytes([*low, *high]);
+                                reader.repeat = if count == 0 {
+                                    Repeat::Infinite
+                                } else {
+                                    Repeat::Finite(count)
+                                };
+                            }
+                            meta.skip_sub_blocks("an application extension")?;
+                        } else {
+                            meta.skip_sub_blocks("an application extension")?;
+                        }
+                    }
+                    0xFE => meta.skip_sub_blocks("a comment extension")?,
+                    0x01 => {
+                        let length = meta.byte("a plain text extension")?;
+                        meta.skip(usize::from(length), "a plain text extension")?;
+                        meta.skip_sub_blocks("a plain text extension")?;
+                    }
+                    _ => meta.skip_sub_blocks("an extension")?,
+                },
+                0x2C => {
+                    let left = meta.u16("an image descriptor")?;
+                    let top = meta.u16("an image descriptor")?;
+                    let width = meta.u16("an image descriptor")?;
+                    let height = meta.u16("an image descriptor")?;
+                    let packed = meta.byte("an image descriptor")?;
+                    let palette = if packed & 0x80 != 0 {
+                        let entries = 1usize << ((packed & 0x07) + 1);
+                        Some(meta.take(entries * 3, "the local colour table")?)
+                    } else {
+                        None
+                    };
+                    if palette.is_none() && reader.global_palette.is_none() {
+                        return Err(meta.error("a frame has no colour table"));
+                    }
+                    if width == 0 || height == 0 {
+                        return Err(meta.error("a frame states no pixels"));
+                    }
+                    let min_code_size = meta.byte("an image")?;
+                    if !(1..=11).contains(&min_code_size) {
+                        return Err(meta.error("an image states an impossible LZW code size"));
+                    }
+                    let control = control.take().unwrap_or_default();
+                    reader.frames.push(FrameInfo {
+                        left,
+                        top,
+                        width,
+                        height,
+                        delay: control.delay,
+                        dispose: control.dispose,
+                        transparent: control.transparent,
+                        interlaced: packed & 0x40 != 0,
+                        palette,
+                        data: Vec::new(),
+                        min_code_size,
+                    });
+                    if first_only {
+                        break;
+                    }
+                    meta.skip_sub_blocks("an image")?;
+                }
+                other => {
+                    return Err(meta.error(format!("unknown gif block 0x{other:02x}")));
+                }
+            }
+        }
+        if reader.frames.is_empty() {
+            return Err(meta.error("the gif holds no pictures"));
         }
         Ok(reader)
     }
@@ -486,6 +632,127 @@ fn deinterlace(rows: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut ordered = vec![0u8; rows.len()];
     deinterlace_into(rows, width, height, &mut ordered);
     ordered
+}
+
+/// A forward cursor over the file that can skip image data without buffering.
+struct MetaReader<'a, R> {
+    reader: R,
+    path: &'a Path,
+    action: &'a str,
+}
+
+impl<R: BufRead + Seek> MetaReader<'_, R> {
+    fn error(&self, message: impl Into<String>) -> ImgSeqError {
+        image_error(self.action, self.path, message.into())
+    }
+
+    fn next_byte(&mut self) -> Result<Option<u8>> {
+        let buffer = self
+            .reader
+            .fill_buf()
+            .map_err(|error| image_error(self.action, self.path, error))?;
+        let Some(&byte) = buffer.first() else {
+            return Ok(None);
+        };
+        self.reader.consume(1);
+        Ok(Some(byte))
+    }
+
+    fn byte(&mut self, what: &str) -> Result<u8> {
+        self.next_byte()?
+            .ok_or_else(|| self.error(format!("the gif ends inside {what}")))
+    }
+
+    fn u16(&mut self, what: &str) -> Result<u16> {
+        let bytes = self.take(2, what)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn take(&mut self, length: usize, what: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(length);
+        while bytes.len() < length {
+            let buffer = self
+                .reader
+                .fill_buf()
+                .map_err(|error| image_error(self.action, self.path, error))?;
+            if buffer.is_empty() {
+                return Err(self.error(format!("the gif ends inside {what}")));
+            }
+            let take = (length - bytes.len()).min(buffer.len());
+            bytes.extend_from_slice(&buffer[..take]);
+            self.reader.consume(take);
+        }
+        Ok(bytes)
+    }
+
+    fn skip(&mut self, mut length: usize, what: &str) -> Result<()> {
+        while length > 0 {
+            let buffer = self
+                .reader
+                .fill_buf()
+                .map_err(|error| image_error(self.action, self.path, error))?;
+            if buffer.is_empty() {
+                return Err(self.error(format!("the gif ends inside {what}")));
+            }
+            let take = length.min(buffer.len());
+            self.reader.consume(take);
+            length -= take;
+        }
+        Ok(())
+    }
+
+    fn sub_block(&mut self, what: &str) -> Result<Option<Vec<u8>>> {
+        let length = self.byte(what)?;
+        if length == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.take(usize::from(length), what)?))
+    }
+
+    fn skip_sub_blocks(&mut self, what: &str) -> Result<()> {
+        // Walk as many complete length+data blocks as one buffer holds, so a
+        // long image costs a handful of fills rather than one a sub-block.
+        let mut remaining = 0usize;
+        loop {
+            let (consumed, terminated) = {
+                let buffer = self
+                    .reader
+                    .fill_buf()
+                    .map_err(|error| image_error(self.action, self.path, error))?;
+                if buffer.is_empty() {
+                    return Err(self.error(format!("the gif ends inside {what}")));
+                }
+                let mut at = 0usize;
+                let mut terminated = false;
+                while at < buffer.len() {
+                    if remaining > 0 {
+                        let take = remaining.min(buffer.len() - at);
+                        at += take;
+                        remaining -= take;
+                        continue;
+                    }
+                    let length = usize::from(buffer[at]);
+                    if length == 0 {
+                        at += 1;
+                        terminated = true;
+                        break;
+                    }
+                    let total = 1 + length;
+                    if total <= buffer.len() - at {
+                        at += total;
+                    } else {
+                        remaining = total - (buffer.len() - at);
+                        at = buffer.len();
+                    }
+                }
+                (at, terminated)
+            };
+            self.reader.consume(consumed);
+            if terminated {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// The two facts a graphic control extension states for the next image.

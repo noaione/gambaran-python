@@ -533,7 +533,10 @@ struct Source {
     width: u32,
     height: u32,
     canvas: Canvas,
-    reader: Reader,
+    /// The whole file, read on the first frame rather than when the descriptor
+    /// is built: a probe and a lookahead window should not pay for a decode
+    /// they may never ask for.
+    reader: Option<Reader>,
     /// Scratch buffers reused by every frame.
     indices: Vec<u8>,
     ordered: Vec<u8>,
@@ -549,8 +552,8 @@ impl Source {
         format: PixelFormat,
     ) -> Result<Self> {
         let mut file = image_source.open_reader()?;
-        let reader = Reader::read(&mut file, image_source.label_path(), "decode")?;
-        let (width, height) = (u32::from(reader.width), u32::from(reader.height));
+        let header = Reader::read_header(&mut file, image_source.label_path(), "decode")?;
+        let (width, height) = (u32::from(header.width), u32::from(header.height));
         Ok(Self {
             image_source: image_source.clone(),
             transform,
@@ -558,7 +561,7 @@ impl Source {
             width,
             height,
             canvas: Canvas::new(width, height),
-            reader,
+            reader: None,
             indices: Vec::new(),
             ordered: Vec::new(),
             rgba: Vec::new(),
@@ -573,14 +576,26 @@ impl Source {
         Ok(())
     }
 
+    /// Reads the whole file the first time a frame is wanted.
+    fn load(&mut self) -> Result<()> {
+        let mut file = self.image_source.open_reader()?;
+        let reader = Reader::read(&mut file, self.image_source.label_path(), "decode")?;
+        self.reader = Some(reader);
+        Ok(())
+    }
+
     /// Reads the next sub-rectangle.
     fn next_subframe(&mut self) -> Result<Option<Subframe>> {
-        if self.next >= self.reader.frames.len() {
+        if self.reader.is_none() {
+            self.load()?;
+        }
+        let reader = self.reader.as_ref().expect("loaded just above");
+        let index = self.next;
+        if index >= reader.frames.len() {
             return Ok(None);
         }
-        let index = self.next;
         let (left, top, width, height, dispose) = {
-            let frame = &self.reader.frames[index];
+            let frame = &reader.frames[index];
             (
                 frame.left,
                 frame.top,
@@ -589,8 +604,7 @@ impl Source {
                 frame.dispose,
             )
         };
-        self.reader
-            .rgba_into(index, &mut self.indices, &mut self.ordered, &mut self.rgba)?;
+        reader.rgba_into(index, &mut self.indices, &mut self.ordered, &mut self.rgba)?;
         let pixels = std::mem::take(&mut self.rgba);
         self.next += 1;
         Ok(Some(Subframe {
