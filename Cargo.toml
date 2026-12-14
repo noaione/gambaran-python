@@ -62,8 +62,8 @@ png = { git = "https://github.com/image-rs/image-png.git", rev = "b2f10c6a7e3127
 # TIFF's directory structure only; every chunk codec is decoded by this tree
 gamut-ifd = { version = "3.0.0", features = ["bigtiff"] }
 half = "2.7.1"
-# TIFF compressions and layouts the reader decodes itself
-weezl = "0.1.12"
+# Compressors the tiff and gif readers decode themselves
+weezl = "0.2.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
@@ -95,7 +95,6 @@ zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "71ddd
     "x86",
     "arith"
 ] }
-gif = { version = "0.14.2", default-features = false, features = ["std"] }
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # not published on crates.io, so pinned by revision
 wpd = { git = "https://github.com/halidecx/wpd.git", rev = "32db2ea1759d2ebf05b6c38bc0d99d84b5876c17" }

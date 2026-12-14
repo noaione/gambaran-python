@@ -34,6 +34,7 @@ pub mod dds;
 pub mod exr;
 pub mod farbfeld;
 pub mod gif;
+pub(crate) mod gif_decode;
 pub mod hdr;
 pub mod heif;
 pub mod ico;

@@ -1,9 +1,9 @@
 //! Animated gif: the timeline from the container, the canvas composed here.
 //!
 //! A gif is a sequence of *sub-rectangles* with their own palettes, their own
-//! transparency index and a disposal rule, drawn onto a logical screen. The
-//! `gif` crate decodes those sub-rectangles; nothing in it draws them, so the
-//! compositor is here.
+//! transparency index and a disposal rule, drawn onto a logical screen.
+//! [`crate::formats::gif_decode`] decodes those sub-rectangles; the compositor
+//! here draws them.
 //!
 //! The compositor is a port of the one inside `image`'s `codecs/gif.rs` that
 //! this module replaces, and the port is deliberate rather than approximate,
@@ -19,21 +19,19 @@
 //! - `DisposalMethod::Any` is treated as `Keep`. The specification leaves `Any`
 //!   underspecified and most viewers treat it as `Keep`.
 //!
-//! The timeline comes from a second pass with `skip_frame_decoding(true)`, which
-//! walks every frame's metadata without running LZW. That pass reads the delays,
-//! the rectangles and the disposal methods, which is all the shared timeline
-//! code needs; see `docs/improvements/28-animation-container-decoders.md` for
-//! the measurement.
+//! The timeline comes from the parsed frame table, which records every frame's
+//! delay, rectangle and disposal method without running a pixel of LZW. That is
+//! all the shared timeline code needs; see
+//! `docs/improvements/28-animation-container-decoders.md` for the measurement.
 //!
 //! Disposal is applied *after* the composited canvas is published, and the
 //! canvas is never mutated while a published presentation still refers to it:
 //! [`AnimationSource`] keeps a window of decoded pictures and a later frame must
 //! not rewrite one of them.
 
-use std::{io::Seek, path::Path};
+use std::path::Path;
 
-// Fully qualified: this module is itself named `gif`.
-use ::gif::{ColorOutput, DecodeOptions, DisposalMethod};
+use crate::formats::gif_decode::{DisposalMethod, Reader, Repeat};
 
 use crate::{
     decoder::{
@@ -67,28 +65,15 @@ struct Timing {
 /// Returns [`ImgSeqError`] when the file cannot be read or its stream is
 /// malformed.
 fn timings(file: &mut InputReader, path: &Path) -> Result<(Vec<Timing>, Option<u32>)> {
-    let mut options = DecodeOptions::new();
-    options.set_color_output(ColorOutput::RGBA);
-    // The whole point of this pass: the frame graph is walked, the LZW streams
-    // are not run.
-    options.skip_frame_decoding(true);
-    let mut decoder = options
-        .read_info(file)
-        .map_err(|error| image_error("create decoder for", path, error))?;
-
-    let mut timings = Vec::new();
-    loop {
-        let frame = decoder
-            .read_next_frame()
-            .map_err(|error| image_error("decode", path, error))?;
-        let Some(frame) = frame else {
-            break;
-        };
-        timings.push(Timing { delay: frame.delay });
-    }
-    let loop_count = match decoder.repeat() {
-        ::gif::Repeat::Infinite => Some(0),
-        ::gif::Repeat::Finite(count) => Some(u32::from(count)),
+    let reader = Reader::read(file, path, "identify")?;
+    let timings = reader
+        .frames
+        .iter()
+        .map(|frame| Timing { delay: frame.delay })
+        .collect();
+    let loop_count = match reader.repeat {
+        Repeat::Infinite => Some(0),
+        Repeat::Finite(count) => Some(u32::from(count)),
     };
     Ok((timings, loop_count))
 }
@@ -145,34 +130,25 @@ pub fn segment_info(
 }
 
 /// The logical screen, the embedded profile and whether the first frame can be
-/// handed out as palette indices, from the front of the file.
+/// handed out as palette indices.
 ///
 /// The still path asks for these here rather than opening the file a second
-/// way: the options and the colour output have to be the ones the compositor
-/// reads with, and both facts come from the same header read. `image`'s gif
-/// reader took its size and its profile from the same crate call.
+/// way: the size, the profile and the frame table all come from one parse.
 ///
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is not a gif.
 pub fn screen(file: &mut InputReader, path: &Path) -> Result<(u32, u32, Option<Vec<u8>>, bool)> {
-    // The logical screen is at the front of the file, so the walk starts there
-    // whatever the caller left the reader at.
-    file.rewind()
-        .map_err(|error| image_error("open", path, error))?;
-    let mut decoder = open_with(&mut *file, path)?;
-    let (width, height) = (decoder.width(), decoder.height());
-    let profile = decoder.icc_profile().map(<[u8]>::to_vec);
-    let global = decoder.global_palette().is_some();
+    let reader = Reader::read(file, path, "identify")?;
+    let (width, height) = (reader.width, reader.height);
+    let profile = reader.icc_profile.clone();
+    let global = reader.global_palette.is_some();
     // Only a frame that covers the screen is the picture by itself; a smaller one
     // needs the canvas around it, which has no index.
-    let indexable = decoder
-        .next_frame_info()
-        .map_err(|error| image_error("identify", path, error))?
-        .is_some_and(|frame| {
-            (frame.left, frame.top, frame.width, frame.height) == (0, 0, width, height)
-                && (global || frame.palette.is_some())
-        });
+    let indexable = reader.frames.first().is_some_and(|frame| {
+        (frame.left, frame.top, frame.width, frame.height) == (0, 0, width, height)
+            && (global || frame.palette.is_some())
+    });
     Ok((u32::from(width), u32::from(height), profile, indexable))
 }
 
@@ -187,24 +163,21 @@ pub fn indexed(
     format: PixelFormat,
 ) -> Result<DecodedImage> {
     let label = image_source.label_path();
-    let failed = |error: ::gif::DecodingError| image_error("decode", label, error);
-    let mut options = ::gif::DecodeOptions::new();
-    options.set_color_output(::gif::ColorOutput::Indexed);
-    let mut decoder = options
-        .read_info(image_source.open_reader()?)
-        .map_err(failed)?;
-    let (width, height) = (decoder.width(), decoder.height());
-    let global = decoder.global_palette().map(<[u8]>::to_vec);
-    let frame = decoder
-        .read_next_frame()
-        .map_err(failed)?
-        .filter(|frame| (frame.width, frame.height) == (width, height))
-        .ok_or_else(|| image_error("decode", label, "the first frame is gone"))?;
-    let rgb = frame
-        .palette
-        .clone()
-        .or(global)
-        .ok_or_else(|| image_error("decode", label, "there is no colour table"))?;
+    let mut file = image_source.open_reader()?;
+    let reader = Reader::read(&mut file, label, "decode")?;
+    let (width, height) = (reader.width, reader.height);
+    let frame = reader.frame(0)?;
+    if (frame.width, frame.height) != (width, height) {
+        return Err(image_error(
+            "decode",
+            label,
+            "the first frame is not the screen",
+        ));
+    }
+    let rgb = reader
+        .palette(0)
+        .ok_or_else(|| image_error("decode", label, "there is no colour table"))?
+        .to_vec();
     let palette = match frame.transparent {
         Some(transparent) => {
             let entries = rgb
@@ -225,15 +198,13 @@ pub fn indexed(
         }
         None => Palette::new(PaletteFormat::Rgb8, rgb)?,
     };
+    let indices = reader.indices(0)?;
     Ok(DecodedImage {
         width: u32::from(width),
         height: u32::from(height),
         format,
         transform,
-        pixels: Pixels::Indexed {
-            palette,
-            indices: frame.buffer.to_vec(),
-        },
+        pixels: Pixels::Indexed { palette, indices },
         timings: DecodeTimings::default(),
         cicp: None,
     })
@@ -484,8 +455,7 @@ fn blend_row_scalar(dispose: DisposalMethod, composed: &mut [u8], undisposed: &m
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    // Fully qualified: this module is itself named `gif`.
-    use ::gif::DisposalMethod;
+    use crate::formats::gif_decode::DisposalMethod;
     use std::arch::aarch64::*;
 
     /// Four pixels a block, a select between the frame and the canvas.
@@ -549,7 +519,7 @@ fn blend_row_forced(dispose: DisposalMethod, composed: &mut [u8], undisposed: &m
     );
 }
 
-/// One pass over the file, which is what a source keeps per request.
+/// A forward cursor over the parsed frames.
 struct Source {
     image_source: ImageSource,
     transform: crate::pixel::Transform,
@@ -557,7 +527,7 @@ struct Source {
     width: u32,
     height: u32,
     canvas: Canvas,
-    decoder: ::gif::Decoder<InputReader>,
+    reader: Reader,
     /// How many presentations this pass has produced.
     next: usize,
 }
@@ -568,12 +538,9 @@ impl Source {
         transform: crate::pixel::Transform,
         format: PixelFormat,
     ) -> Result<Self> {
-        let decoder = open(image_source)?;
-        // The canvas is the file's logical screen, which is what every frame is
-        // drawn onto. A frame is clipped to it rather than allowed to grow it: a
-        // file that draws outside its own screen is malformed, and a release
-        // build must not read past a buffer.
-        let (width, height) = (u32::from(decoder.width()), u32::from(decoder.height()));
+        let mut file = image_source.open_reader()?;
+        let reader = Reader::read(&mut file, image_source.label_path(), "decode")?;
+        let (width, height) = (u32::from(reader.width), u32::from(reader.height));
         Ok(Self {
             image_source: image_source.clone(),
             transform,
@@ -581,36 +548,43 @@ impl Source {
             width,
             height,
             canvas: Canvas::new(width, height),
-            decoder,
+            reader,
             next: 0,
         })
     }
 
-    /// Opens a pass at the beginning of the file.
+    /// Starts the pass again at the first frame.
     fn restart(&mut self) -> Result<()> {
-        self.decoder = open(&self.image_source)?;
-        let (width, height) = (self.width, self.height);
-        self.canvas = Canvas::new(width, height);
         self.next = 0;
+        self.canvas = Canvas::new(self.width, self.height);
         Ok(())
     }
 
     /// Reads the next sub-rectangle.
     fn next_subframe(&mut self) -> Result<Option<Subframe>> {
-        let frame = self
-            .decoder
-            .read_next_frame()
-            .map_err(|error| image_error("decode", self.image_source.label_path(), error))?;
-        let Some(frame) = frame else {
+        if self.next >= self.reader.frames.len() {
             return Ok(None);
+        }
+        let index = self.next;
+        let (left, top, width, height, dispose) = {
+            let frame = &self.reader.frames[index];
+            (
+                frame.left,
+                frame.top,
+                frame.width,
+                frame.height,
+                frame.dispose,
+            )
         };
+        let pixels = self.reader.rgba(index)?;
+        self.next += 1;
         Ok(Some(Subframe {
-            left: u32::from(frame.left),
-            top: u32::from(frame.top),
-            width: u32::from(frame.width),
-            height: u32::from(frame.height),
-            dispose: frame.dispose,
-            pixels: frame.buffer.to_vec(),
+            left: u32::from(left),
+            top: u32::from(top),
+            width: u32::from(width),
+            height: u32::from(height),
+            dispose,
+            pixels,
         }))
     }
 
@@ -629,7 +603,6 @@ impl Source {
                     self.image_source.label_path().display()
                 )));
             };
-            self.next += 1;
             let composed = self.canvas.compose(&frame);
             if self.next - 1 == index {
                 return Ok(DecodedImage {
@@ -648,24 +621,6 @@ impl Source {
         }
         unreachable!("the loop returns on the presentation it was asked for")
     }
-}
-
-/// Opens the file and reads its logical screen.
-fn open(source: &ImageSource) -> Result<::gif::Decoder<InputReader>> {
-    let reader = source.open_reader()?;
-    open_with(reader, source.label_path())
-}
-
-/// The same decoder over an open the caller already holds, which is what the
-/// probe hands this while it describes the logical screen.
-fn open_with<R: std::io::BufRead>(reader: R, path: &Path) -> Result<::gif::Decoder<R>> {
-    let mut options = DecodeOptions::new();
-    // The crate does the palette, transparency and interlacing work; this module
-    // does the drawing, which is the part the crate does not offer.
-    options.set_color_output(ColorOutput::RGBA);
-    options
-        .read_info(reader)
-        .map_err(|error| image_error("create decoder for", path, error))
 }
 
 impl AnimationDecoder for Source {

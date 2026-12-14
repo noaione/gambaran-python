@@ -1,4 +1,4 @@
-//! Gif stills, read from the container's own crate.
+//! Gif stills, read by this tree's own reader.
 //!
 //! A gif is a sequence of *sub-rectangles* drawn onto a logical screen, so a
 //! reader that hands a frame back as the picture gets two things wrong: the size
@@ -9,20 +9,20 @@
 //! and it exists so that a one frame gif is read here rather than by the `image`
 //! crate's own reader, which this tree no longer links.
 //!
-//! What a still gif is *described* as is the `gif` crate's own header read, which
-//! is also where `image`'s gif reader took it:
+//! What a still gif is *described* as is the reader's header read, which matches
+//! where `image`'s gif reader took it:
 //!
 //! - The size is the logical screen, whatever the one frame's rectangle says.
 //! - The colour type is `Rgba8` unconditionally. A gif's samples are palette
-//!   indices with a per-frame transparency index, so the crate composites to four
+//!   indices with a per-frame transparency index, so this tree's reader composites to four
 //!   channels and reports four channels even for a file with nothing transparent
 //!   in it. `image`'s reader does the same (`ColorType::Rgba8`, in as many words),
 //!   which is why a still gif has always come out with an alpha clip.
 //! - There is no orientation: a gif states none, and `image`'s reader implements
 //!   no accessor for one.
 //! - There *is* an embedded profile, in the `ICCRGBG1012` application extension,
-//!   and `image` read it through the same `icc_profile()` this module calls. A gif
-//!   that carries one therefore still reports `ImgSeqHasICC`.
+//!   and `image` read it from the same application extension this module reads. A
+//!   gif that carries one therefore still reports `ImgSeqHasICC`.
 
 use std::sync::Arc;
 

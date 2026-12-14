@@ -1,0 +1,424 @@
+//! The GIF container and its LZW stream, read here rather than by a crate.
+//!
+//! A gif is a logical screen, a global colour table, a sequence of sub-rectangles
+//! with optional local tables and transparency, and one LZW stream per
+//! rectangle. The compositor in [`crate::animation::gif`] owns the drawing; this
+//! module owns the bytes: header, extensions, image descriptors, sub-blocks,
+//! interlacing and the LZW decode through `weezl`.
+//!
+//! The whole file is read at once. A gif is small, and the animation pass wants
+//! to restart at frame zero without reopening the source, which a parsed
+//! container answers for free.
+
+use std::{
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    decoder::image_error,
+    error::{ImgSeqError, Result},
+};
+
+/// How the frame's rectangle is disposed of before the next frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DisposalMethod {
+    /// The file states no rule, or a reserved one; treated as [`Keep`](Self::Keep).
+    #[default]
+    Any,
+    Keep,
+    Background,
+    Previous,
+}
+
+/// What the Netscape application extension states about looping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Repeat {
+    Infinite,
+    Finite(u16),
+}
+
+/// One decoded sub-rectangle's metadata and LZW bytes.
+pub(crate) struct FrameInfo {
+    pub left: u16,
+    pub top: u16,
+    pub width: u16,
+    pub height: u16,
+    pub delay: u16,
+    pub dispose: DisposalMethod,
+    pub transparent: Option<u8>,
+    pub interlaced: bool,
+    /// The frame's own colour table, when it states one.
+    pub palette: Option<Vec<u8>>,
+    data: Vec<u8>,
+    min_code_size: u8,
+}
+
+/// A parsed gif.
+pub(crate) struct Reader {
+    path: PathBuf,
+    pub width: u16,
+    pub height: u16,
+    /// RGB triples from the logical screen descriptor, when it states one.
+    pub global_palette: Option<Vec<u8>>,
+    /// The `ICCRGBG1012` payload, when the file carries one.
+    pub icc_profile: Option<Vec<u8>>,
+    pub repeat: Repeat,
+    pub frames: Vec<FrameInfo>,
+}
+
+impl Reader {
+    /// Reads a whole gif from the front of `reader`.
+    ///
+    /// `action` names the caller in errors, which is `identify` for a probe and
+    /// `decode` for a picture.
+    pub(crate) fn read<R: Read + Seek>(reader: &mut R, path: &Path, action: &str) -> Result<Self> {
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| image_error(action, path, error))?;
+        let mut data = Vec::new();
+        reader
+            .read_to_end(&mut data)
+            .map_err(|error| image_error(action, path, error))?;
+        Self::parse(&data, path, action)
+    }
+
+    fn parse(data: &[u8], path: &Path, action: &str) -> Result<Self> {
+        let mut cursor = Cursor {
+            data,
+            at: 0,
+            path,
+            action,
+        };
+        let header = cursor.take(6, "the header")?;
+        if header != b"GIF87a" && header != b"GIF89a" {
+            return Err(cursor.error("the file is not a gif"));
+        }
+        let width = cursor.u16("the logical screen")?;
+        let height = cursor.u16("the logical screen")?;
+        let packed = cursor.byte("the logical screen")?;
+        let _background = cursor.byte("the logical screen")?;
+        let _aspect = cursor.byte("the logical screen")?;
+        let global_palette = if packed & 0x80 != 0 {
+            let entries = 1usize << ((packed & 0x07) + 1);
+            Some(
+                cursor
+                    .take(entries * 3, "the global colour table")?
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
+        let mut reader = Self {
+            path: path.to_path_buf(),
+            width,
+            height,
+            global_palette,
+            icc_profile: None,
+            // The `gif` crate's default: a finite zero, which the timeline reads
+            // as one loop.
+            repeat: Repeat::Finite(0),
+            frames: Vec::new(),
+        };
+        let mut control: Option<Control> = None;
+        while let Some(block) = cursor.next_byte()? {
+            match block {
+                0x3B => break,
+                0x21 => match cursor.byte("an extension")? {
+                    0xF9 => {
+                        let length = cursor.byte("a graphic control extension")?;
+                        if length != 4 {
+                            return Err(
+                                cursor.error("a graphic control extension is not four bytes")
+                            );
+                        }
+                        let flags = cursor.byte("a graphic control extension")?;
+                        let delay = cursor.u16("a graphic control extension")?;
+                        let transparent = cursor.byte("a graphic control extension")?;
+                        let terminator = cursor.byte("a graphic control extension")?;
+                        if terminator != 0 {
+                            return Err(
+                                cursor.error("a graphic control extension is not terminated")
+                            );
+                        }
+                        control = Some(Control {
+                            delay,
+                            dispose: match (flags >> 2) & 0x07 {
+                                1 => DisposalMethod::Keep,
+                                2 => DisposalMethod::Background,
+                                3 => DisposalMethod::Previous,
+                                _ => DisposalMethod::Any,
+                            },
+                            transparent: (flags & 1 != 0).then_some(transparent),
+                        });
+                    }
+                    0xFF => {
+                        let length = cursor.byte("an application extension")?;
+                        let name = cursor.take(usize::from(length), "an application extension")?;
+                        let mut blocks = Vec::new();
+                        while let Some(block) = cursor.sub_block("an application extension")? {
+                            blocks.push(block);
+                        }
+                        if name == &b"ICCRGBG1012"[..] {
+                            let icc = reader.icc_profile.get_or_insert_with(Vec::new);
+                            for block in blocks {
+                                icc.extend_from_slice(&block);
+                            }
+                        } else if name == &b"NETSCAPE2.0"[..] {
+                            // The first sub-block is `[1, lo, hi]`; the rest are
+                            // not the loop count.
+                            if let Some([1, low, high]) = blocks.first().map(Vec::as_slice) {
+                                let count = u16::from_le_bytes([*low, *high]);
+                                reader.repeat = if count == 0 {
+                                    Repeat::Infinite
+                                } else {
+                                    Repeat::Finite(count)
+                                };
+                            }
+                        }
+                    }
+                    0xFE => cursor.skip_sub_blocks("a comment extension")?,
+                    0x01 => {
+                        let length = cursor.byte("a plain text extension")?;
+                        cursor.take(usize::from(length), "a plain text extension")?;
+                        cursor.skip_sub_blocks("a plain text extension")?;
+                    }
+                    _ => cursor.skip_sub_blocks("an extension")?,
+                },
+                0x2C => {
+                    let left = cursor.u16("an image descriptor")?;
+                    let top = cursor.u16("an image descriptor")?;
+                    let width = cursor.u16("an image descriptor")?;
+                    let height = cursor.u16("an image descriptor")?;
+                    let packed = cursor.byte("an image descriptor")?;
+                    let palette = if packed & 0x80 != 0 {
+                        let entries = 1usize << ((packed & 0x07) + 1);
+                        Some(cursor.take(entries * 3, "the local colour table")?.to_vec())
+                    } else {
+                        None
+                    };
+                    if palette.is_none() && reader.global_palette.is_none() {
+                        return Err(cursor.error("a frame has no colour table"));
+                    }
+                    if width == 0 || height == 0 {
+                        return Err(cursor.error("a frame states no pixels"));
+                    }
+                    let min_code_size = cursor.byte("an image")?;
+                    if !(1..=11).contains(&min_code_size) {
+                        return Err(cursor.error("an image states an impossible LZW code size"));
+                    }
+                    let data = {
+                        let mut data = Vec::new();
+                        while let Some(block) = cursor.sub_block("an image")? {
+                            data.extend_from_slice(&block);
+                        }
+                        data
+                    };
+                    let control = control.take().unwrap_or_default();
+                    reader.frames.push(FrameInfo {
+                        left,
+                        top,
+                        width,
+                        height,
+                        delay: control.delay,
+                        dispose: control.dispose,
+                        transparent: control.transparent,
+                        interlaced: packed & 0x40 != 0,
+                        palette,
+                        data,
+                        min_code_size,
+                    });
+                }
+                other => {
+                    return Err(cursor.error(format!("unknown gif block 0x{other:02x}")));
+                }
+            }
+        }
+        if reader.frames.is_empty() {
+            return Err(cursor.error("the gif holds no pictures"));
+        }
+        Ok(reader)
+    }
+
+    /// The frame's rectangle, without decoding a pixel of it.
+    pub(crate) fn frame(&self, index: usize) -> Result<&FrameInfo> {
+        self.frames.get(index).ok_or_else(|| {
+            image_error(
+                "decode",
+                &self.path,
+                format!("the gif holds no frame {index}"),
+            )
+        })
+    }
+
+    /// The frame's colour table, local first and global second.
+    pub(crate) fn palette(&self, index: usize) -> Option<&[u8]> {
+        self.frames
+            .get(index)
+            .and_then(|frame| frame.palette.as_deref())
+            .or(self.global_palette.as_deref())
+    }
+
+    /// The frame's indices in row order, deinterlaced.
+    pub(crate) fn indices(&self, index: usize) -> Result<Vec<u8>> {
+        let frame = self.frame(index)?;
+        let width = usize::from(frame.width);
+        let height = usize::from(frame.height);
+        let pixels = width.checked_mul(height).ok_or_else(|| {
+            image_error(
+                "decode",
+                &self.path,
+                "a frame is larger than this platform can count",
+            )
+        })?;
+        let mut decoded = vec![0u8; pixels];
+        let mut decoder = weezl::decode::Decoder::new(weezl::BitOrder::Lsb, frame.min_code_size);
+        let (mut read, mut written) = (0usize, 0usize);
+        loop {
+            let step = decoder.decode_bytes(&frame.data[read..], &mut decoded[written..]);
+            read += step.consumed_in;
+            written += step.consumed_out;
+            match step
+                .status
+                .map_err(|error| image_error("decode", &self.path, error))?
+            {
+                weezl::LzwStatus::Done | weezl::LzwStatus::NoProgress => break,
+                weezl::LzwStatus::Ok if step.consumed_in + step.consumed_out > 0 => {}
+                weezl::LzwStatus::Ok => break,
+            }
+            if read >= frame.data.len() && written >= pixels {
+                break;
+            }
+        }
+        if written < pixels {
+            return Err(image_error(
+                "decode",
+                &self.path,
+                "a frame holds fewer samples than its rectangle",
+            ));
+        }
+        if frame.interlaced {
+            Ok(deinterlace(&decoded, width, height))
+        } else {
+            Ok(decoded)
+        }
+    }
+
+    /// The frame expanded to the four-channel samples the compositor draws.
+    pub(crate) fn rgba(&self, index: usize) -> Result<Vec<u8>> {
+        let frame = self.frame(index)?;
+        let indices = self.indices(index)?;
+        let palette = self.palette(index).unwrap_or_default();
+        let mut out = vec![0u8; indices.len() * 4];
+        for (pixel, &index) in out.as_chunks_mut::<4>().0.iter_mut().zip(indices.iter()) {
+            let at = usize::from(index) * 3;
+            if let Some(colour) = palette.get(at..at + 3) {
+                pixel[..3].copy_from_slice(colour);
+                pixel[3] = if frame.transparent == Some(index) {
+                    0
+                } else {
+                    255
+                };
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Reorders the rows of an interlaced frame into picture order.
+fn deinterlace(rows: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut ordered = vec![0u8; rows.len()];
+    let mut row = 0usize;
+    for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
+        let mut y = start;
+        while y < height {
+            ordered[y * width..(y + 1) * width].copy_from_slice(&rows[row * width..][..width]);
+            row += 1;
+            y += step;
+        }
+    }
+    ordered
+}
+
+/// The two facts a graphic control extension states for the next image.
+#[derive(Clone, Copy, Default)]
+struct Control {
+    delay: u16,
+    dispose: DisposalMethod,
+    transparent: Option<u8>,
+}
+
+/// A bounds-checked forward cursor over the file.
+struct Cursor<'a> {
+    data: &'a [u8],
+    at: usize,
+    path: &'a Path,
+    action: &'a str,
+}
+
+impl<'a> Cursor<'a> {
+    fn error(&self, message: impl Into<String>) -> ImgSeqError {
+        image_error(self.action, self.path, message.into())
+    }
+
+    fn next_byte(&mut self) -> Result<Option<u8>> {
+        let Some(byte) = self.data.get(self.at).copied() else {
+            return Ok(None);
+        };
+        self.at += 1;
+        Ok(Some(byte))
+    }
+
+    fn byte(&mut self, what: &str) -> Result<u8> {
+        self.next_byte()?
+            .ok_or_else(|| self.error(format!("the gif ends inside {what}")))
+    }
+
+    fn u16(&mut self, what: &str) -> Result<u16> {
+        let bytes = self.take(2, what)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn take(&mut self, length: usize, what: &str) -> Result<&'a [u8]> {
+        let end = self
+            .at
+            .checked_add(length)
+            .ok_or_else(|| self.error(format!("the gif ends inside {what}")))?;
+        let bytes = self
+            .data
+            .get(self.at..end)
+            .ok_or_else(|| self.error(format!("the gif ends inside {what}")))?;
+        self.at = end;
+        Ok(bytes)
+    }
+
+    /// One length-prefixed sub-block, or `None` at the zero terminator.
+    fn sub_block(&mut self, what: &str) -> Result<Option<Vec<u8>>> {
+        let length = self.byte(what)?;
+        if length == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.take(usize::from(length), what)?.to_vec()))
+    }
+
+    fn skip_sub_blocks(&mut self, what: &str) -> Result<()> {
+        while self.sub_block(what)?.is_some() {}
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interlaced_frame_is_reordered() {
+        // Four rows, written in the four-pass order 0, 2, 1, 3.
+        assert_eq!(deinterlace(&[10, 20, 30, 40], 1, 4), [10, 30, 20, 40]);
+        // Two columns, and the last pass is one row.
+        assert_eq!(
+            deinterlace(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 4),
+            [1, 2, 5, 6, 3, 4, 7, 8]
+        );
+    }
+}
