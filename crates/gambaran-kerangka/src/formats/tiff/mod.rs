@@ -707,6 +707,7 @@ fn rgb_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layou
     let (color_type, source, sample_bytes) = match (bits, float) {
         (8, false) => (ColorType::Rgb8, SourceColorType::Rgb8, 1),
         (16, false) => (ColorType::Rgb16, SourceColorType::Rgb16, 2),
+        (32, false) => (ColorType::Rgb32, SourceColorType::Rgb32, 4),
         (16, true) | (32, true) => (ColorType::Rgb32F, SourceColorType::Rgb32F, 4),
         _ => {
             return Err(image_error(
@@ -735,6 +736,7 @@ fn rgba_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layo
     let (color_type, source, sample_bytes) = match (bits, float) {
         (8, false) => (ColorType::Rgba8, SourceColorType::Rgba8, 1),
         (16, false) => (ColorType::Rgba16, SourceColorType::Rgba16, 2),
+        (32, false) => (ColorType::Rgba32, SourceColorType::Rgba32, 4),
         (16, true) | (32, true) => (ColorType::Rgba32F, SourceColorType::Rgba32F, 4),
         _ => {
             return Err(image_error(
@@ -838,6 +840,7 @@ fn format(layout: &Layout) -> PixelFormat {
         (ColorType::L32F | ColorType::La32F, _) => PixelFormat::Gray32F,
         (ColorType::Rgb8 | ColorType::Rgba8, _) => PixelFormat::Rgb8,
         (ColorType::Rgb16 | ColorType::Rgba16, _) => PixelFormat::Rgb16,
+        (ColorType::Rgb32 | ColorType::Rgba32, _) => PixelFormat::Rgb32,
         _ => PixelFormat::Rgb32F,
     };
     match layout.palette {

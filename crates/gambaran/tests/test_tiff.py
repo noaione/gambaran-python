@@ -145,3 +145,16 @@ def test_gray_alpha_half_floats_are_widened_exactly():
     assert values.dtype == np.float32
     np.testing.assert_allclose(values[1, 0], [-0.25, 0.25])
     np.testing.assert_allclose(values[0, 3], [2.0, 0.5])
+
+
+def test_unsigned_32_bit_rgb_keeps_its_samples():
+    image = gambaran.open(FIXTURES / "tiff-rgb32.tiff")
+    assert (image.mode, image.bit_depth, image.is_float) == ("RGB", 32, False)
+    values = np.asarray(image)
+    assert values.dtype == np.uint32
+    assert values[0].tolist() == [
+        [0, 0, 0],
+        [100_000_000, 200_000_000, 300_000_000],
+        [200_000_000, 400_000_000, 600_000_000],
+        [300_000_000, 600_000_000, 900_000_000],
+    ]
