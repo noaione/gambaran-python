@@ -33,6 +33,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
   its own mode and the legacy 32-bit ARGB elements.
 - **ICO:** DIB payloads at 16, 24 and palette depths, and PNG payloads in their
   own mode rather than forced to RGBA8.
+- **JPEG XR:** 16- and 32-bit fixed-point gray samples, as `I;16S` and `I;32S`.
 - **JPEG-LS:** lossless `.jls` stills through `pure_jpegls`, in 8- and 16-bit
   gray and RGB.
 - **JPEG XR:** `.jxr`, `.wdp` and `.hdp` stills through `openreadout-jpegxr`,

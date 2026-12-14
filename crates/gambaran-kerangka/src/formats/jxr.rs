@@ -39,9 +39,11 @@ fn layout(sample: SampleType, channels: u32) -> Result<(ColorType, SourceColorTy
         (SampleType::F16 | SampleType::F32, 2) => (ColorType::La32F, SourceColorType::La32F),
         (SampleType::F16 | SampleType::F32, 3) => (ColorType::Rgb32F, SourceColorType::Rgb32F),
         (SampleType::F16 | SampleType::F32, 4) => (ColorType::Rgba32F, SourceColorType::Rgba32F),
+        (SampleType::I16, 1) => (ColorType::L16S, SourceColorType::L16S),
+        (SampleType::I32, 1) => (ColorType::L32S, SourceColorType::L32S),
         (SampleType::I16 | SampleType::I32, _) => {
             return Err(ImgSeqError::new(
-                "a jpeg xr fixed-point image is not one this reader decodes",
+                "a jpeg xr fixed-point image with more than one channel is not one this reader decodes",
             ));
         }
         _ => {
@@ -187,12 +189,29 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
                 swap_wide(&mut buffer, channels, 4);
             }
         }
-        SampleType::I16 | SampleType::I32 => {
-            return Err(image_error(
-                "decode",
-                label,
-                "a jpeg xr fixed-point image is not one this reader decodes",
-            ));
+        SampleType::I16 => {
+            if bgr {
+                return Err(image_error(
+                    "decode",
+                    label,
+                    "a jpeg xr fixed-point colour image has no mode",
+                ));
+            }
+            for &sample in image.data.as_chunks::<2>().0.iter() {
+                buffer.extend_from_slice(&(i16::from_le_bytes(sample)).to_ne_bytes());
+            }
+        }
+        SampleType::I32 => {
+            if bgr {
+                return Err(image_error(
+                    "decode",
+                    label,
+                    "a jpeg xr fixed-point colour image has no mode",
+                ));
+            }
+            for &sample in image.data.as_chunks::<4>().0.iter() {
+                buffer.extend_from_slice(&(i32::from_le_bytes(sample)).to_ne_bytes());
+            }
         }
         _ => {
             return Err(image_error(
@@ -223,5 +242,23 @@ fn swap_wide(buffer: &mut [u8], channels: usize, width: usize) {
         for byte in 0..width {
             pixel.swap(byte, 2 * width + byte);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_gray_keeps_its_width_and_sign() {
+        assert_eq!(
+            layout(SampleType::I16, 1).expect("one channel").0,
+            ColorType::L16S
+        );
+        assert_eq!(
+            layout(SampleType::I32, 1).expect("one channel").0,
+            ColorType::L32S
+        );
+        assert!(layout(SampleType::I16, 3).is_err());
     }
 }
