@@ -30,6 +30,7 @@ REFUSED = {
     "heic-yuv444p14.heic",
     "heic-yuv444p16.heic",
     "icc-srgb.icc",
+    "lossless-gray12.jpg",
     "lossy-planes.bin",
     "lossy-rgb.bin",
     "pnm-ascii-comment.pgm",

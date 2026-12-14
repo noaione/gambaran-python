@@ -18,7 +18,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
   instead of being scaled to eight; three-bit palettes; and half-float
   gray+alpha, widened exactly.
 - **JPEG:** enabled sequential and progressive arithmetic-coded JPEG decoding via
-  `zune-jpeg`'s `arith` feature.
+  `zune-jpeg`'s `arith` feature, and lossless Huffman-coded 8-bit gray and RGB.
 - **TIFF:** the container is read by this tree over `gamut-ifd`. Strips and tiles
   decode here for uncompressed, LZW, Deflate, LZMA, Zstandard, PackBits, CCITT
   G3/G4, JPEG, JPEG 2000, LERC and WebP, including planar pages, palettes, YCbCr at
