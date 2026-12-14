@@ -29,7 +29,7 @@
 //! a chunk table that covers fewer pixels than the directory states is an error
 //! rather than a picture of the right shape with the wrong samples.
 
-use std::{path::Path, sync::Arc};
+use std::{borrow::Cow, path::Path, sync::Arc};
 
 use gamut_ifd::{ByteOrder, Ifd, IfdReader, StreamSource, Value};
 use half::f16;
@@ -1322,10 +1322,25 @@ struct ChunkDecoder<'a> {
     options: u32,
 }
 
-impl ChunkDecoder<'_> {
+impl<'a> ChunkDecoder<'a> {
     /// One chunk's bytes after its codec, reversed for `FillOrder` if needed.
-    fn decode(&self, index: usize, limit: usize, columns: u32, rows: u32) -> Result<Vec<u8>> {
-        let mut raw = chunk_bytes(self.data, self.chunks, index, self.path)?.to_vec();
+    ///
+    /// An uncompressed chunk is borrowed from the file rather than copied: the
+    /// bytes are already what the caller reads, and a 12 MiB page would
+    /// otherwise pay for a copy it never changes.
+    fn decode(&self, index: usize, limit: usize, columns: u32, rows: u32) -> Result<Cow<'a, [u8]>> {
+        let slice = chunk_bytes(self.data, self.chunks, index, self.path)?;
+        if self.compression == 1 && self.fill_order != 2 {
+            if slice.len() < limit {
+                return Err(image_error(
+                    "decode",
+                    self.path,
+                    "a chunk holds less than the page states",
+                ));
+            }
+            return Ok(Cow::Borrowed(&slice[..limit]));
+        }
+        let mut raw = slice.to_vec();
         if self.fill_order == 2 {
             raw.iter_mut().for_each(|byte| *byte = byte.reverse_bits());
         }
@@ -1349,7 +1364,7 @@ impl ChunkDecoder<'_> {
             ));
         }
         unpacked.truncate(limit);
-        Ok(unpacked)
+        Ok(Cow::Owned(unpacked))
     }
 }
 
@@ -1633,7 +1648,7 @@ fn read_samples(
                 ));
             }
             let size = (bits / 8) as usize;
-            for row in raw.chunks_exact_mut(bytes) {
+            for row in raw.to_mut().chunks_exact_mut(bytes) {
                 if !tiff_codecs::unpredict(
                     row,
                     predictor,
@@ -1658,25 +1673,28 @@ fn read_samples(
             (32, true) => predictor == 3 || little == cfg!(target_endian = "little"),
             _ => false,
         };
-        let converted = if photometric != 0 && (bits == 8 || native_order) {
-            raw
+        let raw = raw.as_ref();
+        let converted: Cow<'_, [u8]> = if photometric != 0 && (bits == 8 || native_order) {
+            Cow::Borrowed(raw)
         } else {
-            convert_samples(
-                &raw,
-                &SampleShape {
-                    row_bytes: bytes,
-                    bits,
-                    float: layout.float,
-                    narrow: layout.narrow,
-                    photometric,
-                    predictor,
-                    little,
-                    chunk_width,
-                    chunk_samples,
-                    out_bytes,
-                },
+            Cow::Owned(
+                convert_samples(
+                    raw,
+                    &SampleShape {
+                        row_bytes: bytes,
+                        bits,
+                        float: layout.float,
+                        narrow: layout.narrow,
+                        photometric,
+                        predictor,
+                        little,
+                        chunk_width,
+                        chunk_samples,
+                        out_bytes,
+                    },
+                )
+                .map_err(|error| image_error("decode", path, error))?,
             )
-            .map_err(|error| image_error("decode", path, error))?
         };
         let source_row = chunk_width as usize * chunk_samples * out_bytes;
         let target_row = if planar {
@@ -1930,6 +1948,53 @@ fn ycbcr_planes(
         let row_bytes = unit_columns * unit;
         let limit = row_bytes * unit_rows;
         let raw = decoder.decode(index, limit, chunk_width, stored_rows)?;
+        // A strip that covers the screen's full width and a whole number of
+        // unit rows needs no per-sample bounds checks, which is the common
+        // TIFF-FX case. The three legal samplings are unrolled so the inner
+        // loop writes bytes rather than copying one- or two-byte slices.
+        let full_width = x0 == 0 && chunk_width == width;
+        let full_height = y0 as usize + unit_rows * down <= height as usize;
+        if full_width && full_height {
+            let width = width as usize;
+            let chroma_base = y0 as usize / down * chroma_width;
+            for unit_row in 0..unit_rows {
+                let row = &raw[unit_row * row_bytes..][..row_bytes];
+                let y = y0 as usize + unit_row * down;
+                let chroma = chroma_base + unit_row * chroma_width;
+                match (across, down) {
+                    (1, 1) => {
+                        for (unit_column, unit) in row.as_chunks::<3>().0.iter().enumerate() {
+                            let target = y * width + unit_column;
+                            luma[target] = unit[0];
+                            blue[chroma + unit_column] = unit[1];
+                            red[chroma + unit_column] = unit[2];
+                        }
+                    }
+                    (2, 1) => {
+                        for (unit_column, unit) in row.as_chunks::<4>().0.iter().enumerate() {
+                            let target = y * width + unit_column * 2;
+                            luma[target] = unit[0];
+                            luma[target + 1] = unit[1];
+                            blue[chroma + unit_column] = unit[2];
+                            red[chroma + unit_column] = unit[3];
+                        }
+                    }
+                    (2, 2) => {
+                        for (unit_column, unit) in row.as_chunks::<6>().0.iter().enumerate() {
+                            let target = y * width + unit_column * 2;
+                            luma[target] = unit[0];
+                            luma[target + 1] = unit[1];
+                            luma[target + width] = unit[2];
+                            luma[target + width + 1] = unit[3];
+                            blue[chroma + unit_column] = unit[4];
+                            red[chroma + unit_column] = unit[5];
+                        }
+                    }
+                    _ => unreachable!("the layout check admits three samplings"),
+                }
+            }
+            continue;
+        }
         for unit_row in 0..unit_rows {
             let row = &raw[unit_row * row_bytes..][..row_bytes];
             for unit_column in 0..unit_columns {
@@ -2011,7 +2076,7 @@ fn palette_indices(
                     "a predictor over packed palette indices is not one this reader undoes",
                 ));
             }
-            for row in raw.chunks_exact_mut(chunk_row) {
+            for row in raw.to_mut().chunks_exact_mut(chunk_row) {
                 if !tiff_codecs::unpredict(row, predictor, 1, 1, little, &mut scratch) {
                     return Err(image_error(
                         "decode",
