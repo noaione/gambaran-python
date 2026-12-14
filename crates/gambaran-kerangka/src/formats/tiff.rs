@@ -3158,6 +3158,23 @@ mod tests {
         assert_eq!(&buffer[last..last + 3], [112, 196, 0], "the last pixel");
     }
 
+    /// A BigTIFF is the same picture as its classic twin. Every offset and
+    /// count in its directory is 64 bit, which is the path a classic file never
+    /// takes.
+    #[test]
+    fn a_bigtiff_reads_the_same_picture_as_its_classic_twin() {
+        assert_eq!(
+            read("tiff-bigtiff.tiff"),
+            read("tiff-rgb8.tiff"),
+            "the two containers hold one picture"
+        );
+        let info = image_info_at(&fixture("tiff-bigtiff.tiff"), true, None)
+            .expect("a bigtiff is ours")
+            .expect("the fixture is taken over");
+        assert_eq!((info.width, info.height), (37, 23));
+        assert_eq!(info.format, PixelFormat::Rgb8);
+    }
+
     /// A jpeg 2000 strip is a raw codestream, not a JP2 file: `hayro-jpeg2000`
     /// reads both, and the samples come back in the file's own 8 bit layout.
     #[test]
