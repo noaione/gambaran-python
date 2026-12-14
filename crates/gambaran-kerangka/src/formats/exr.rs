@@ -34,7 +34,7 @@ use std::{
 };
 
 use exr::{
-    meta::MetaData,
+    meta::{MetaData, attribute::SampleType as ExrSample},
     prelude::{ReadChannels, ReadLayers, ReadSpecificChannel, Vec2, read},
 };
 
@@ -80,28 +80,38 @@ struct Header {
     kind: Kind,
     /// Whether the layer states an alpha channel.
     alpha: bool,
+    /// Whether the colour samples are thirty-two bit unsigned integers.
+    uint: bool,
 }
 
 impl Header {
     /// The layout a frame is written from.
     #[must_use]
     const fn color_type(&self) -> ColorType {
-        match (self.kind, self.alpha) {
-            (Kind::Rgb, false) => ColorType::Rgb32F,
-            (Kind::Rgb, true) => ColorType::Rgba32F,
-            (Kind::Gray, false) => ColorType::L32F,
-            (Kind::Gray, true) => ColorType::La32F,
+        match (self.kind, self.alpha, self.uint) {
+            (Kind::Rgb, false, false) => ColorType::Rgb32F,
+            (Kind::Rgb, true, false) => ColorType::Rgba32F,
+            (Kind::Gray, false, false) => ColorType::L32F,
+            (Kind::Gray, true, false) => ColorType::La32F,
+            (Kind::Rgb, false, true) => ColorType::Rgb32,
+            (Kind::Rgb, true, true) => ColorType::Rgba32,
+            (Kind::Gray, false, true) => ColorType::L32,
+            (Kind::Gray, true, true) => ColorType::La32F,
         }
     }
 
     /// The label property's value.
     #[must_use]
     const fn source(&self) -> SourceColorType {
-        match (self.kind, self.alpha) {
-            (Kind::Rgb, false) => SourceColorType::Rgb32F,
-            (Kind::Rgb, true) => SourceColorType::Rgba32F,
-            (Kind::Gray, false) => SourceColorType::L32F,
-            (Kind::Gray, true) => SourceColorType::La32F,
+        match (self.kind, self.alpha, self.uint) {
+            (Kind::Rgb, false, false) => SourceColorType::Rgb32F,
+            (Kind::Rgb, true, false) => SourceColorType::Rgba32F,
+            (Kind::Gray, false, false) => SourceColorType::L32F,
+            (Kind::Gray, true, false) => SourceColorType::La32F,
+            (Kind::Rgb, false, true) => SourceColorType::Rgb32,
+            (Kind::Rgb, true, true) => SourceColorType::Rgba32,
+            (Kind::Gray, false, true) => SourceColorType::L32,
+            (Kind::Gray, true, true) => SourceColorType::La32F,
         }
     }
 
@@ -112,9 +122,11 @@ impl Header {
     /// three floats wide for r,g,b and one for a flat gray layer.
     #[must_use]
     const fn format(&self) -> PixelFormat {
-        match self.kind {
-            Kind::Rgb => PixelFormat::Rgb32F,
-            Kind::Gray => PixelFormat::Gray32F,
+        match (self.kind, self.uint) {
+            (Kind::Rgb, false) => PixelFormat::Rgb32F,
+            (Kind::Gray, false) => PixelFormat::Gray32F,
+            (Kind::Rgb, true) => PixelFormat::Rgb32,
+            (Kind::Gray, true) => PixelFormat::Gray32,
         }
     }
 }
@@ -201,6 +213,24 @@ fn frame_size(width: usize, height: usize) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+/// Whether every colour channel, and an alpha channel for a colour layer, is a
+/// thirty-two bit unsigned integer. A gray and alpha layer has no `I;32` alpha
+/// mode, so it stays float.
+fn uint_channels(layer: &exr::meta::header::Header, kind: Kind, _alpha: bool) -> bool {
+    let wanted: &[&[u8]] = match kind {
+        Kind::Rgb => &COLOR_CHANNELS,
+        Kind::Gray => &GRAY_CHANNELS,
+    };
+    wanted.iter().all(|name| {
+        layer
+            .channels
+            .list
+            .iter()
+            .find(|channel| channel.name.bytes() == *name)
+            .is_some_and(|channel| channel.sample_type == ExrSample::U32)
+    }) && (kind == Kind::Rgb || !states_alpha(layer))
+}
+
 /// Reads the header of a file this module owns.
 ///
 /// Returns `Ok(None)` for a file that is not an openexr picture, and for one
@@ -229,11 +259,14 @@ fn header(file: &mut InputReader, path: &Path) -> Result<Option<Header>> {
     // The layer's own data window: see the note at the head of this file.
     let (width, height) = frame_size(layer.layer_size.width(), layer.layer_size.height())
         .map_err(|error| image_error("identify", path, error))?;
+    let alpha = states_alpha(layer);
+    let uint = uint_channels(layer, kind, alpha);
     Ok(Some(Header {
         width,
         height,
         kind,
-        alpha: states_alpha(layer),
+        alpha,
+        uint,
     }))
 }
 
@@ -332,6 +365,143 @@ fn place(
     }
 }
 
+/// Writes one pixel's unsigned channels into the plane-per-channel buffer.
+fn place_u32(
+    buffer: &mut [u8],
+    at: Vec2<usize>,
+    values: &[u32],
+    slots: usize,
+    row_bytes: usize,
+    plane_bytes: usize,
+) {
+    let Some(row) = at.y().checked_mul(row_bytes) else {
+        return;
+    };
+    let Some(pixel) = at
+        .x()
+        .checked_mul(size_of::<u32>())
+        .and_then(|column| row.checked_add(column))
+    else {
+        return;
+    };
+    for (slot, value) in values.iter().take(slots).enumerate() {
+        let from = pixel + slot * plane_bytes;
+        if let Some(target) = buffer.get_mut(from..from + size_of::<u32>()) {
+            target.copy_from_slice(&value.to_ne_bytes());
+        }
+    }
+}
+
+/// Decodes a thirty-two bit unsigned layer into a plane-per-channel buffer.
+#[inline(never)]
+fn decode_uint(info: &ImageInfo) -> Result<DecodedImage> {
+    let alpha = info.color_type.has_alpha();
+    let kind = match info.color_type {
+        ColorType::L32 => Kind::Gray,
+        _ => Kind::Rgb,
+    };
+    let slots = match kind {
+        Kind::Rgb => 3,
+        Kind::Gray => 1,
+    } + usize::from(alpha);
+    let stride = usize::try_from(info.width)
+        .map_err(|_| ImgSeqError::new("the layer states a width a frame cannot hold"))?;
+    let plane_bytes = usize::try_from(info.width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(info.height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .and_then(|pixels| pixels.checked_mul(size_of::<u32>()))
+        .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
+    let row_bytes = stride * size_of::<u32>();
+    let bytes = plane_bytes
+        .checked_mul(slots)
+        .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
+    let open_started = std::time::Instant::now();
+    let (buffer, width, height, has_alpha) = match kind {
+        Kind::Rgb => {
+            let image = read()
+                .no_deep_data()
+                .largest_resolution_level()
+                .specific_channels()
+                .required::<u32>("R")
+                .required::<u32>("G")
+                .required::<u32>("B")
+                .optional::<u32>("A", u32::MAX)
+                .collect_pixels(
+                    move |_: Vec2<usize>, _: &_| vec![0u8; bytes],
+                    move |buffer: &mut Vec<u8>,
+                          at: Vec2<usize>,
+                          (r, g, b, a): (u32, u32, u32, u32)| {
+                        place_u32(buffer, at, &[r, g, b, a], slots, row_bytes, plane_bytes);
+                    },
+                )
+                .first_valid_layer()
+                .all_attributes()
+                .from_buffered(info.source.open_reader()?)
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
+            let layer = image.layer_data;
+            let (width, height) = frame_size(layer.size.width(), layer.size.height())
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
+            (
+                layer.channel_data.pixels,
+                width,
+                height,
+                layer.channel_data.channels.3.is_some(),
+            )
+        }
+        Kind::Gray => {
+            let image = read()
+                .no_deep_data()
+                .largest_resolution_level()
+                .specific_channels()
+                .required::<u32>("Y")
+                .collect_pixels(
+                    move |_: Vec2<usize>, _: &_| vec![0u8; bytes],
+                    move |buffer: &mut Vec<u8>, at: Vec2<usize>, (y,): (u32,)| {
+                        place_u32(buffer, at, &[y], slots, row_bytes, plane_bytes);
+                    },
+                )
+                .first_valid_layer()
+                .all_attributes()
+                .from_buffered(info.source.open_reader()?)
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
+            let layer = image.layer_data;
+            let (width, height) = frame_size(layer.size.width(), layer.size.height())
+                .map_err(|error| image_error("decode", info.label_path(), error))?;
+            (layer.channel_data.pixels, width, height, false)
+        }
+    };
+    if (width, height) != (info.width, info.height) || has_alpha != alpha || buffer.len() != bytes {
+        return Err(ImgSeqError::new(format!(
+            "image '{}' changed after probing",
+            info.label_path().display()
+        )));
+    }
+    Ok(DecodedImage {
+        width,
+        height,
+        format: info.format,
+        transform: info.transform,
+        pixels: Pixels::Strided {
+            planes: slots,
+            alpha,
+            buffer,
+            row_stride: row_bytes,
+            plane_stride: plane_bytes,
+        },
+        timings: DecodeTimings {
+            open: open_started.elapsed(),
+            metadata: std::time::Duration::ZERO,
+            buffer: std::time::Duration::ZERO,
+            read: std::time::Duration::ZERO,
+        },
+        cicp: None,
+    })
+}
+
 /// Decodes a picture into one interleaved buffer of native-endian floats.
 ///
 /// The layer read is the one the probe chose: the first that holds `R`, `G` and
@@ -357,6 +527,12 @@ fn place(
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
+    if matches!(
+        info.color_type,
+        ColorType::Rgb32 | ColorType::Rgba32 | ColorType::L32
+    ) {
+        return decode_uint(info);
+    }
     let alpha = info.color_type.has_alpha();
     // A flat gray layer is one colour channel where an r,g,b one is three, and
     // the alpha channel is the last slot either way.
@@ -519,6 +695,45 @@ mod tests {
 
     fn fixture(name: &str) -> std::path::PathBuf {
         crate::fixture(name)
+    }
+
+    #[test]
+    fn uint_rgb_keeps_its_values() {
+        use exr::prelude::{Image, SpecificChannels, WritableImage};
+
+        let pixels = SpecificChannels::build()
+            .with_channel("R")
+            .with_channel("G")
+            .with_channel("B")
+            .with_pixel_fn(|_| (1_u32, 2_u32, 3_u32));
+        let path = std::env::temp_dir().join("gambaran-uint-rgb.exr");
+        Image::from_channels((2, 2), pixels)
+            .write()
+            .to_file(&path)
+            .expect("the test writes an exr");
+        let info = image_info_at(&path, true, None)
+            .expect("the file is probed")
+            .expect("the file is taken over");
+        assert_eq!(
+            (info.color_type, info.format),
+            (ColorType::Rgb32, PixelFormat::Rgb32)
+        );
+        let decoded = decode(&info).expect("the file decodes");
+        let Pixels::Strided {
+            buffer,
+            plane_stride,
+            ..
+        } = decoded.pixels
+        else {
+            panic!("the reader hands out one buffer");
+        };
+        assert_eq!(&buffer[..4], &1u32.to_ne_bytes());
+        assert_eq!(&buffer[plane_stride..plane_stride + 4], &2u32.to_ne_bytes());
+        assert_eq!(
+            &buffer[2 * plane_stride..2 * plane_stride + 4],
+            &3u32.to_ne_bytes()
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     /// One fixture's planes, from the probe to the decoded pixels.

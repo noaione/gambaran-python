@@ -603,3 +603,15 @@ def test_signed_extrema_and_plane_replacement():
     np.testing.assert_array_equal(np.asarray(replaced), [[1, 2], [3, 4]])
     with pytest.raises(ValueError, match="32-bit integer"):
         gambaran.from_array(np.array([[1]], np.uint32)).lut([0] * 65536)
+
+
+@pytest.mark.parametrize("channels", [3, 4])
+def test_unsigned_32_bit_colour_keeps_its_samples(channels: int):
+    array = np.arange(2 * 3 * channels, dtype=np.uint32).reshape(2, 3, channels) * 1_000_000_007
+    image = gambaran.from_array(array)
+    mode = "RGB" if channels == 3 else "RGBA"
+    assert (image.mode, image.bit_depth, image.is_float) == (mode, 32, False)
+    assert np.asarray(image).dtype == np.uint32
+    np.testing.assert_array_equal(np.asarray(image), array)
+    resized = image.resize((1, 1), "nearest")
+    assert (resized.mode, np.asarray(resized).dtype) == (mode, np.uint32)

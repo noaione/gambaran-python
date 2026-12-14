@@ -716,7 +716,8 @@ class Image(Buffer):
           integer gray modes. ``bit_depth`` reports the width either way.
         - ``"F"`` is 32-bit float grayscale; float RGB/RGBA/CMYK keep ``"RGB"``,
           ``"RGBA"``, ``"CMYK"``, ``"CMYKA"`` with ``bit_depth == 32`` and
-          ``is_float == True``.
+          ``is_float == True``. Unsigned 32-bit RGB/RGBA keep the same mode with
+          ``is_float == False``.
         - ``"P"`` holds 8-bit palette indices with colours in :attr:`palette`.
         - ``"LAB*"`` and ``"XYZ*"`` come from :meth:`icc_transform`, :func:`new`,
           or :func:`from_array`.

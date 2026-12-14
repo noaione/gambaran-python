@@ -81,8 +81,9 @@ pixels keep the file's layout until you call `convert()`:
 - JPEG and non-standard YCbCr TIFFs decode to RGB; animated palette and WebP
   frames compose to RGBA.
 - >8-bit unsigned integers are `uint16` or `uint32`; signed samples are `int16`
-  or `int32`. Low-bit depths keep their value in the low bits (10-bit white =
-  `1023`); floats are `float32`.
+  or `int32`. 32-bit unsigned RGB/RGBA keep `uint32` with `bit_depth == 32` and
+  `is_float == False`. Low-bit depths keep their value in the low bits (10-bit
+  white = `1023`); floats are `float32`.
 - orientation is applied by default (`apply_orientation=False` to skip), with
   `exif` updated to match.
 - `icc_profile`, `exif`, and `dpi` pass through untouched; for full metadata

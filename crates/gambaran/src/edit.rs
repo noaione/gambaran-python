@@ -261,12 +261,12 @@ fn from_array(
                 return Err(invalid("there is no integer gray and alpha mode"));
             }
             (2, _, _) => "LA",
-            (3, SampleType::Signed, _) | (3, SampleType::Integer, 32) => {
-                return Err(invalid("there is no signed or 32-bit integer rgb mode"));
+            (3, SampleType::Signed, _) => {
+                return Err(invalid("there is no signed rgb mode"));
             }
             (3, _, _) => "RGB",
-            (4, SampleType::Signed, _) | (4, SampleType::Integer, 32) => {
-                return Err(invalid("there is no signed or 32-bit integer rgba mode"));
+            (4, SampleType::Signed, _) => {
+                return Err(invalid("there is no signed rgba mode"));
             }
             (4, _, _) => "RGBA",
             _ => return Err(invalid("give the mode for this many channels")),
@@ -274,7 +274,8 @@ fn from_array(
     };
     let (space, mut alpha, mode_sample, fixed) = space_of(mode)?;
     if (space != Space::Gray || alpha)
-        && (sample == SampleType::Signed || (sample == SampleType::Integer && depth == 32))
+        && (sample == SampleType::Signed
+            || (sample == SampleType::Integer && depth == 32 && space != Space::Rgb))
     {
         return Err(invalid(format!("mode {mode} has no integer sample kind")));
     }

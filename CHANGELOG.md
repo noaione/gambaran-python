@@ -11,7 +11,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **Modes:** `I;16`, `I;16S`, `I;32` and `I;32S`, unsigned and signed 16 and
   32-bit gray, so `from_array`, `new`, `merge`, `convert`, resizing, filters and
   the buffer protocol keep integer samples instead of clamping them. `I` is
-  accepted as another name for `I;32S`.
+  accepted as another name for `I;32S`, and 32-bit unsigned `RGB`/`RGBA` keep
+  their `uint32` samples with `bit_depth == 32` and `is_float == False`.
 - **TIFF:** signed 16-bit gray pages and signed or unsigned 32-bit gray pages,
   including LERC `I16`/`I32`; one, two and four-bit gray keeps its own width
   instead of being scaled to eight; three-bit palettes; and half-float
@@ -34,6 +35,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **ICO:** DIB payloads at 16, 24 and palette depths, and PNG payloads in their
   own mode rather than forced to RGBA8.
 - **JPEG XR:** 16- and 32-bit fixed-point gray samples, as `I;16S` and `I;32S`.
+- **OpenEXR:** `UINT` channels are handed out as unsigned 32-bit gray, RGB or
+  RGBA instead of being converted to float.
 - **JPEG-LS:** lossless `.jls` stills through `pure_jpegls`, in 8- and 16-bit
   gray and RGB.
 - **JPEG XR:** `.jxr`, `.wdp` and `.hdp` stills through `openreadout-jpegxr`,

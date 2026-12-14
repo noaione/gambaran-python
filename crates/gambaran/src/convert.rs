@@ -762,7 +762,7 @@ pub fn convert(
     if alpha && sample == SampleType::Signed {
         return Err(ImgSeqError::new("there is no signed gray and alpha mode"));
     }
-    if sample == SampleType::Integer && depth == 32 && space != Space::Gray {
+    if sample == SampleType::Integer && depth == 32 && !matches!(space, Space::Gray | Space::Rgb) {
         return Err(ImgSeqError::new("a 32-bit integer image is gray"));
     }
     let first = *planes

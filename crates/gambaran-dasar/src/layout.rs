@@ -42,6 +42,10 @@ pub enum ColorType {
     Rgb16,
     /// Three sixteen-bit samples and a sixteen-bit alpha sample.
     Rgba16,
+    /// Three thirty-two-bit samples per pixel.
+    Rgb32,
+    /// Three thirty-two-bit samples and a thirty-two-bit alpha sample.
+    Rgba32,
     /// Three `f32` samples per pixel.
     Rgb32F,
     /// Three `f32` samples and an `f32` alpha sample.
@@ -80,7 +84,14 @@ impl ColorType {
             | Self::Rgba16
             | Self::Cmyk16
             | Self::Cmyka16 => 2,
-            Self::L32 | Self::L32S | Self::Rgb32F | Self::Rgba32F | Self::La32F | Self::L32F => 4,
+            Self::L32
+            | Self::L32S
+            | Self::Rgb32
+            | Self::Rgba32
+            | Self::Rgb32F
+            | Self::Rgba32F
+            | Self::La32F
+            | Self::L32F => 4,
         }
     }
 
@@ -90,8 +101,13 @@ impl ColorType {
         match self {
             Self::L8 | Self::L16 | Self::L16S | Self::L32 | Self::L32S | Self::L32F => 1,
             Self::La8 | Self::La16 | Self::La32F => 2,
-            Self::Rgb8 | Self::Rgb16 | Self::Rgb32F => 3,
-            Self::Rgba8 | Self::Rgba16 | Self::Rgba32F | Self::Cmyk8 | Self::Cmyk16 => 4,
+            Self::Rgb8 | Self::Rgb16 | Self::Rgb32 | Self::Rgb32F => 3,
+            Self::Rgba8
+            | Self::Rgba16
+            | Self::Rgba32
+            | Self::Rgba32F
+            | Self::Cmyk8
+            | Self::Cmyk16 => 4,
             Self::Cmyka8 | Self::Cmyka16 => 5,
         }
     }
@@ -101,7 +117,7 @@ impl ColorType {
     pub const fn alpha_channel(self) -> Option<usize> {
         match self {
             Self::La8 | Self::La16 | Self::La32F => Some(1),
-            Self::Rgba8 | Self::Rgba16 | Self::Rgba32F => Some(3),
+            Self::Rgba8 | Self::Rgba16 | Self::Rgba32 | Self::Rgba32F => Some(3),
             Self::Cmyka8 | Self::Cmyka16 => Some(4),
             Self::L8
             | Self::L16
@@ -110,6 +126,7 @@ impl ColorType {
             | Self::L32S
             | Self::Rgb8
             | Self::Rgb16
+            | Self::Rgb32
             | Self::Rgb32F
             | Self::L32F
             | Self::Cmyk8
@@ -174,6 +191,10 @@ pub enum SourceColorType {
     Rgb16,
     /// Sixteen-bit rgba.
     Rgba16,
+    /// Thirty-two-bit rgb.
+    Rgb32,
+    /// Thirty-two-bit rgba.
+    Rgba32,
     /// Three `f32` channels.
     Rgb32F,
     /// Three `f32` channels and an `f32` alpha channel.
@@ -219,6 +240,8 @@ impl SourceColorType {
             Self::La16 => "La16",
             Self::Rgb16 => "Rgb16",
             Self::Rgba16 => "Rgba16",
+            Self::Rgb32 => "Rgb32",
+            Self::Rgba32 => "Rgba32",
             Self::Rgb32F => "Rgb32F",
             Self::Rgba32F => "Rgba32F",
             Self::La32F => "La32F",
@@ -252,6 +275,7 @@ impl SourceColorType {
             ColorType::La16 => Self::La16,
             ColorType::Rgb16 => Self::Rgb16,
             ColorType::Rgba16 => Self::Rgba16,
+            ColorType::Rgb32 | ColorType::Rgba32 => Self::Rgb32,
             ColorType::Rgb32F => Self::Rgb32F,
             ColorType::Rgba32F => Self::Rgba32F,
             ColorType::La32F => Self::La32F,

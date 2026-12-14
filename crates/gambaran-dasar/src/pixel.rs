@@ -237,6 +237,8 @@ pub enum PixelFormat {
     Rgb14,
     Rgb15,
     Rgb16,
+    /// Three thirty-two-bit samples per pixel.
+    Rgb32,
     Rgb32F,
 }
 
@@ -254,6 +256,7 @@ impl PixelFormat {
             ColorType::Rgb16 | ColorType::Rgba16 | ColorType::Cmyk16 | ColorType::Cmyka16 => {
                 Some(Self::Rgb16)
             }
+            ColorType::Rgb32 | ColorType::Rgba32 => Some(Self::Rgb32),
             ColorType::Rgb32F | ColorType::Rgba32F => Some(Self::Rgb32F),
             ColorType::La32F => Some(Self::Gray32F),
             ColorType::L32F => Some(Self::Gray32F),
@@ -330,6 +333,7 @@ impl PixelFormat {
             Self::Gray16S => Self::Gray16S,
             Self::Gray32 => Self::Gray32,
             Self::Gray32S => Self::Gray32S,
+            Self::Rgb32 => Self::Gray32,
             Self::Gray32F | Self::Rgb32F => Self::Gray32F,
         }
     }
@@ -361,6 +365,7 @@ impl PixelFormat {
             | Self::Rgb14
             | Self::Rgb15
             | Self::Rgb16
+            | Self::Rgb32
             | Self::Rgb32F => ColorFamily::Rgb,
             Self::Yuv420P8
             | Self::Yuv420P10
@@ -403,7 +408,7 @@ impl PixelFormat {
             Self::Gray15 | Self::Rgb15 => 15,
             Self::Gray16 | Self::Rgb16 | Self::Yuv420P16 | Self::Yuv422P16 | Self::Yuv444P16 => 16,
             Self::Gray16S => 16,
-            Self::Gray32 | Self::Gray32S => 32,
+            Self::Gray32 | Self::Gray32S | Self::Rgb32 => 32,
             Self::Gray32F | Self::Rgb32F => 32,
         }
     }
@@ -419,7 +424,7 @@ impl PixelFormat {
             | Self::Yuv422P8
             | Self::Yuv444P8 => 1,
             Self::Gray16S => 2,
-            Self::Gray32 | Self::Gray32S => 4,
+            Self::Gray32 | Self::Gray32S | Self::Rgb32 => 4,
             Self::Gray32F | Self::Rgb32F => 4,
             // Every depth from nine to sixteen bits, and every depth a planar
             // yuv format names, is stored in a 16 bit word.
@@ -548,6 +553,7 @@ impl PixelFormat {
             Self::Rgb14 => "RGB42",
             Self::Rgb15 => "RGB45",
             Self::Rgb16 => "RGB48",
+            Self::Rgb32 => "RGB32",
             Self::Rgb32F => "RGBS",
             Self::Yuv420P8 => "YUV420P8",
             Self::Yuv420P10 => "YUV420P10",
@@ -1849,6 +1855,9 @@ pub fn write_alpha(
         (2, Some(4)) => {
             write_alpha_plane::<u16, 5, 4>(target, &layout, pixels, transform, depth.shift)?;
         }
+        (4, Some(3)) if layout.format.sample_type() == crate::pixel::SampleType::Integer => {
+            write_alpha_plane::<u32, 4, 3>(target, &layout, pixels, transform, depth.shift)?;
+        }
         (4, Some(3)) => {
             write_alpha_plane::<f32, 4, 3>(target, &layout, pixels, transform, depth.shift)?;
         }
@@ -1857,6 +1866,9 @@ pub fn write_alpha(
         }
         (1, None) => fill_alpha_plane::<u8>(target, &layout, transform, u8::MAX)?,
         (2, None) => fill_alpha_plane::<u16>(target, &layout, transform, depth.maximum)?,
+        (4, None) if target_format.sample_type() == crate::pixel::SampleType::Integer => {
+            fill_alpha_plane::<u32>(target, &layout, transform, u32::MAX)?;
+        }
         (4, None) => fill_alpha_plane::<f32>(target, &layout, transform, 1.0)?,
         (bytes_per_sample, channel) => {
             return Err(ImgSeqError::new(format!(
