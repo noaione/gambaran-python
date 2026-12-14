@@ -46,6 +46,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         Some(Format::Pfm) => formats::pfm::decode(info),
         Some(Format::Icns) => formats::icns::decode(info),
         Some(Format::Jls) => formats::jls::decode(info),
+        Some(Format::Jxr) => formats::jxr::decode(info),
         // Farbfeld has one spelling and no compression, so its rows
         // go straight into the frame and there is no buffered shape left.
         Some(Format::Farbfeld) => formats::farbfeld::stream(info),
@@ -546,6 +547,9 @@ fn describe(apply_rotation: bool, input: &mut Input) -> Result<Described> {
         }
         Some(Format::Jls) => {
             formats::jls::image_info(&source, apply_rotation, route, input.reader()?)?
+        }
+        Some(Format::Jxr) => {
+            formats::jxr::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         Some(Format::Pnm) => {
             formats::pnm::image_info(&source, apply_rotation, route, input.reader()?)?

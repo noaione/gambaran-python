@@ -25,6 +25,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
   32-bit ARGB elements.
 - **JPEG-LS:** lossless `.jls` stills through `pure_jpegls`, in 8- and 16-bit
   gray and RGB.
+- **JPEG XR:** `.jxr`, `.wdp` and `.hdp` stills through `openreadout-jpegxr`,
+  in 8- and 16-bit and float gray, gray+alpha, RGB and RGBA.
 - `Image.drop_alpha`, to remove the alpha channel and keep everything else.
 - **Resize:** the kernels `sinc`, `sincfast`, `jinc`, `parzen`, `cosine`,
   `lanczossharp` and `mks2021`, written here to match ImageMagick; `area` now

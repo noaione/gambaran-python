@@ -18,6 +18,7 @@ ruzstd.workspace = true
 lzma-rust2.workspace = true
 hayro-ccitt.workspace = true
 pure_jpegls.workspace = true
+openreadout-jpegxr.workspace = true
 exr.workspace = true
 hpvcd.workspace = true
 jxl.workspace = true

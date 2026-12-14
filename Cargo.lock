@@ -305,6 +305,7 @@ dependencies = [
  "hpvcd",
  "jxl",
  "lzma-rust2",
+ "openreadout-jpegxr",
  "png",
  "pure_jpegls",
  "qoi",
@@ -622,6 +623,12 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "openreadout-jpegxr"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e36e2e787cbaa846b7809c9c6ca250a97c3fe81c116eddb6c4441b988a418f9b"
 
 [[package]]
 name = "pic-scale"

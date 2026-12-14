@@ -48,6 +48,7 @@ pub enum Format {
     Jls,
     Jp2,
     Jpeg,
+    Jxr,
     Jxl,
     Png,
     Pfm,
@@ -80,6 +81,7 @@ impl Format {
             Self::Jls => &["jls"],
             Self::Jp2 => &["jp2", "j2k", "jpc", "jpf", "jpx"],
             Self::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
+            Self::Jxr => &["jxr", "wdp", "hdp"],
             Self::Jxl => &["jxl"],
             Self::Png => &["png", "apng"],
             Self::Pfm => &["pfm"],
@@ -115,7 +117,7 @@ impl Format {
 #[must_use]
 pub fn from_extension(path: &Path) -> Option<Format> {
     let extension = path.extension()?.to_str()?;
-    const ALL: [Format; 21] = [
+    const ALL: [Format; 22] = [
         Format::Avif,
         Format::Bmp,
         Format::Dds,
@@ -129,6 +131,7 @@ pub fn from_extension(path: &Path) -> Option<Format> {
         Format::Jls,
         Format::Jp2,
         Format::Jpeg,
+        Format::Jxr,
         Format::Jxl,
         Format::Png,
         Format::Pfm,
@@ -291,6 +294,9 @@ pub fn identify(head: &[u8]) -> Option<Format> {
     }
     if starts(b"icns") {
         return Some(Format::Icns);
+    }
+    if starts(b"II\xbc\x01") || starts(b"MM\x01\xbc") || starts(b"WMPHOTO") {
+        return Some(Format::Jxr);
     }
     // The netpbm magic is two bytes and then whitespace, so `P6 ` is a picture
     // where `P6x` is not.
@@ -617,6 +623,12 @@ mod tests {
         assert_eq!(identify(b"MM\x00\x2b\x00\x00"), Some(Format::Tiff));
         assert_eq!(identify(b"#?RADIANCE\n"), Some(Format::Hdr));
         assert_eq!(identify(b"#?RGBE\n"), Some(Format::Hdr));
+    }
+
+    #[test]
+    fn jpeg_xr_container_and_codestream_are_named() {
+        assert_eq!(identify(b"II\xbc\x01\x20\x00\x00\x00"), Some(Format::Jxr));
+        assert_eq!(identify(b"WMPHOTO\x00"), Some(Format::Jxr));
     }
 
     #[test]

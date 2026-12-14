@@ -43,6 +43,7 @@ pub mod jls;
 pub mod jp2;
 pub mod jpeg;
 pub mod jxl;
+pub mod jxr;
 pub mod pfm;
 pub mod png;
 pub mod pnm;
