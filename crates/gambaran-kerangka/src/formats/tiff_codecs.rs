@@ -74,6 +74,69 @@ pub(super) fn unpack(compression: u16, data: &[u8], limit: usize) -> std::io::Re
     }
 }
 
+/// Unpacks a chunk directly into the slice the frame will be written from.
+///
+/// Only the codecs whose output is the chunk's bytes in order are here; the
+/// predictors and byte-order swaps still run on the destination afterwards.
+pub(super) fn unpack_into(compression: u16, data: &[u8], dest: &mut [u8]) -> std::io::Result<()> {
+    match compression {
+        NONE => {
+            let source = data
+                .get(..dest.len())
+                .ok_or_else(|| std::io::Error::other("a chunk holds less than the page states"))?;
+            dest.copy_from_slice(source);
+            Ok(())
+        }
+        c if DEFLATE.contains(&c) => {
+            let mut decoder = flate2::read::ZlibDecoder::new(data);
+            decoder.read_exact(dest)?;
+            Ok(())
+        }
+        PACKBITS => packbits_into(data, dest),
+        other => Err(std::io::Error::other(format!(
+            "compression {other} cannot be unpacked into a slice"
+        ))),
+    }
+}
+
+fn packbits_into(data: &[u8], dest: &mut [u8]) -> std::io::Result<()> {
+    let mut at = 0;
+    let mut out = 0;
+    while at < data.len() && out < dest.len() {
+        let header = data[at] as i8;
+        at += 1;
+        if header >= 0 {
+            let count = header as usize + 1;
+            let take = count
+                .min(data.len().saturating_sub(at))
+                .min(dest.len() - out);
+            dest[out..out + take].copy_from_slice(&data[at..at + take]);
+            out += take;
+            at += take;
+            if take < count {
+                break;
+            }
+        } else if header != -128 {
+            let Some(&value) = data.get(at) else {
+                break;
+            };
+            let count = 1 + usize::from(header.unsigned_abs());
+            let take = count.min(dest.len() - out);
+            dest[out..out + take].fill(value);
+            out += take;
+            at += 1;
+            if take < count {
+                break;
+            }
+        }
+    }
+    if out == dest.len() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("a packbits chunk is short"))
+    }
+}
+
 fn packbits(data: &[u8], limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = 0;

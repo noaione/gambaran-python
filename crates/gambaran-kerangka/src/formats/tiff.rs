@@ -1577,6 +1577,30 @@ fn read_samples(
     for index in 0..chunks.len() {
         let (plane, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
         let used_columns = chunk_width.min(width - x0);
+        // A strip with no predictor, bit order or sub-byte packing is the
+        // whole picture's row bytes: unpack it straight into the frame buffer
+        // instead of through a chunk vector and a row copy.
+        if !planar
+            && !chunks.tiled
+            && chunk_width == width
+            && stored_rows == used_rows
+            && bits == 8
+            && photometric != 0
+            && fill_order == 1
+            && predictor == 1
+            && matches!(compression, 1 | 8 | 32946 | 32773)
+        {
+            let row = width as usize * samples;
+            let start = y0 as usize * row;
+            let length = used_rows as usize * row;
+            let dest = buffer
+                .get_mut(start..start + length)
+                .ok_or_else(|| image_error("decode", path, "a strip runs past the picture"))?;
+            let source = chunk_bytes(data, &chunks, index, path)?;
+            tiff_codecs::unpack_into(compression, source, dest)
+                .map_err(|error| image_error("decode", path, error))?;
+            continue;
+        }
         if matches!(compression, OLD_JPEG | MODERN_JPEG | JPEG2000 | WEBP) {
             if planar {
                 return Err(image_error(
