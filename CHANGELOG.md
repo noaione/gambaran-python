@@ -10,6 +10,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - **JPEG:** enabled sequential and progressive arithmetic-coded JPEG decoding via
   `zune-jpeg`'s `arith` feature.
+- **TIFF:** the container is read by this tree over `gamut-ifd`. Strips and tiles
+  decode here for uncompressed, LZW, Deflate, LZMA, Zstandard, PackBits, CCITT
+  G3/G4, JPEG, JPEG 2000 and WebP, including planar pages, palettes, YCbCr at
+  4:2:0/4:2:2/4:4:4, horizontal and floating predictors, reversed bit order,
+  16-bit and 32-bit float samples, and BigTIFF. JPEG 2000-in-TIFF and libtiff's
+  LZMA header are new.
+- **GIF:** the container and its LZW stream are read here: global and local
+  palettes, transparency, interlacing, disposal, timing, loop count and the ICC
+  application extension.
 - `Image.drop_alpha`, to remove the alpha channel and keep everything else.
 - **Resize:** the kernels `sinc`, `sincfast`, `jinc`, `parzen`, `cosine`,
   `lanczossharp` and `mks2021`, written here to match ImageMagick; `area` now
@@ -31,11 +40,26 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **Convert:** RGB to gray defaults to BT.709 weights `(0.2126, 0.7152, 0.0722)`,
   the primaries of sRGB, where it used Pillow's BT.601 ones. Pass
   `weights=(0.299, 0.587, 0.114)` for the old values.
+- **TIFF:** JPEG strips decode through the same `zune-jpeg` revision as standalone
+  JPEG, which moves them closer to libjpeg-turbo: at most one level of difference
+  where the old `tiff` crate differed by up to four.
+
+### Performance
+
+- **TIFF:** on a release build with 2048x2048 pages, LZW fell from 37.1 to
+  31.1 ms, tiled planar LZW from 35.4 to 27.2 ms, YCbCr from 8.0 to 2.1 ms, CMYK
+  from 63.7 to 37.7 ms, and JPEG from 13.7 to 8.9 ms. Deflate, PackBits and CCITT
+  G3 are no slower than the reader they replace.
+- **GIF:** a 20-frame 512x512 animation decodes in 11.5 ms where the old reader
+  took 17.2 ms; a 1024x1024 still in 4.1 ms from 6.6 ms; an animation probe in
+  0.09 ms from 0.18 ms.
 
 ### Build
 
 - **HEIC**: Bump hpvcd to `0.3.8` which contains the alpha bugfix
 - **Resize**: Bump `pic-scale` to `0.7.16`
+- **Decoders:** `gamut-ifd` 3.0.0 and `half` replace the `tiff` crate; `gif` is
+  gone and `weezl` is 0.2.1. `tiff_plain.rs` is deleted.
 
 ## [0.0.2] - 2026-12-08
 
