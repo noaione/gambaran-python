@@ -661,34 +661,44 @@ impl Image {
                         "a plane of shape {wanted:?} cannot take one of {shape:?}"
                     )));
                 }
-                let data = match (samples, layout.depth) {
-                    (Samples::U8(values), 8) => {
+                let data = match (samples, layout.sample, layout.depth) {
+                    (Samples::U8(values), SampleType::Integer, 8) => {
                         let entries = palette.map_or(256, |table| table.height as usize);
                         if values.iter().any(|&v| usize::from(v) >= entries) {
                             return Err(invalid("an index is past the end of the palette"));
                         }
                         values
                     }
-                    (Samples::U16(values), depth @ (10 | 12 | 16)) => {
+                    (Samples::U16(values), SampleType::Integer, depth @ (10 | 12 | 16)) => {
                         if values.iter().any(|&v| u32::from(v) >= 1 << depth) {
                             return Err(invalid(format!("a sample does not fit in {depth} bits")));
                         }
                         values.iter().flat_map(|v| v.to_ne_bytes()).collect()
                     }
-                    (Samples::F32(values), 32) => {
+                    (Samples::I16(values), SampleType::Signed, 16) => {
                         values.iter().flat_map(|v| v.to_ne_bytes()).collect()
                     }
-                    (_, depth) => {
+                    (Samples::U32(values), SampleType::Integer, 32) => {
+                        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+                    }
+                    (Samples::I32(values), SampleType::Signed, 32) => {
+                        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+                    }
+                    (Samples::F32(values), SampleType::Float, 32) => {
+                        values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+                    }
+                    (_, _, depth) => {
                         return Err(PyTypeError::new_err(format!(
                             "the type of the array does not fit a bit depth of {depth}"
                         )));
                     }
                 };
-                Ok(raster_of(
+                Ok(raster_with(
                     old.width,
                     old.height,
                     old.channels,
                     layout.depth,
+                    layout.sample,
                     data,
                 ))
             })
@@ -805,11 +815,14 @@ impl Image {
     /// keeps the depth.
     fn lut(&self, py: Python<'_>, table: &Bound<'_, PyAny>) -> PyResult<Self> {
         let (layout, raster) = raster(py, self)?;
-        if layout.depth == 32 {
+        if layout.sample == SampleType::Float {
             return Err(invalid("float samples cannot index a table"));
         }
         if layout.sample == SampleType::Signed {
             return Err(invalid("signed samples cannot index a table"));
+        }
+        if layout.depth == 32 {
+            return Err(invalid("32-bit integer samples cannot index a table"));
         }
         let entries = 1usize << layout.depth;
         let colour = colours(layout.space);
@@ -913,17 +926,17 @@ impl Image {
     /// `(lowest, highest)` for a single channel, otherwise one pair per channel.
     fn extrema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (_, planes, _) = self.pixels(py)?;
-        let float = planes.first().is_some_and(|plane| plane.float);
+        let sample = planes
+            .first()
+            .map_or(SampleType::Integer, |plane| plane.sample());
         let found: Vec<(f32, f32)> =
             py.detach(|| planes.iter().flat_map(|&p| ops::extrema(p)).collect());
         let pairs = found
             .into_iter()
-            .map(|(low, high)| {
-                if float {
-                    (low, high).into_py_any(py)
-                } else {
-                    (low as u32, high as u32).into_py_any(py)
-                }
+            .map(|(low, high)| match sample {
+                SampleType::Float => (low, high).into_py_any(py),
+                SampleType::Signed => (low as i64, high as i64).into_py_any(py),
+                SampleType::Integer => (low as u64, high as u64).into_py_any(py),
             })
             .collect::<PyResult<Vec<_>>>()?;
         match &pairs[..] {

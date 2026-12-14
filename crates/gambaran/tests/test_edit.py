@@ -593,3 +593,13 @@ def test_signed_modes_refuse_what_has_no_counterpart():
         image.tonemap()
     with pytest.raises(ValueError, match="unsigned"):
         image.icc_transform("srgb")
+
+
+def test_signed_extrema_and_plane_replacement():
+    image = gambaran.from_array(np.array([[-5, 10], [20, -30]], np.int16))
+    assert image.extrema() == (-30, 20)
+    replaced = image.with_planes([np.array([[1, 2], [3, 4]], np.int16)])
+    assert (replaced.mode, np.asarray(replaced).dtype) == ("I;16S", np.int16)
+    np.testing.assert_array_equal(np.asarray(replaced), [[1, 2], [3, 4]])
+    with pytest.raises(ValueError, match="32-bit integer"):
+        gambaran.from_array(np.array([[1]], np.uint32)).lut([0] * 65536)
