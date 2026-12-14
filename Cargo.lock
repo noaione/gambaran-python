@@ -231,12 +231,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fax"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
-
-[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -304,7 +298,9 @@ dependencies = [
  "exr",
  "flate2",
  "gambaran-dasar",
+ "gamut-ifd",
  "gif",
+ "half",
  "hayro-ccitt",
  "hayro-jpeg2000",
  "hpvcd",
@@ -314,11 +310,28 @@ dependencies = [
  "qoi",
  "ruzstd",
  "tealdust",
- "tiff",
  "weezl",
  "wpd",
- "zune-core 0.5.4 (git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a)",
- "zune-jpeg 0.5.16-rc4",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "gamut-core"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0c77286f49dd3b255466f13fc8aba931e0116288270ec7ba777012dc8a3c8a6"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "gamut-ifd"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "008b9ce93fe1da27c11082d80443d7bb808ee716c08b5e93239587ae2b676c34"
+dependencies = [
+ "gamut-core",
 ]
 
 [[package]]
@@ -736,12 +749,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quick-error"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -914,20 +921,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiff"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
-dependencies = [
- "fax",
- "flate2",
- "half",
- "quick-error",
- "weezl",
- "zune-jpeg 0.5.15",
-]
-
-[[package]]
 name = "toml"
 version = "1.1.6+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1065,12 +1058,6 @@ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 [[package]]
 name = "zune-core"
 version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
-
-[[package]]
-name = "zune-core"
-version = "0.5.4"
 source = "git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a#71dddc72b7668afc1c4b07f2a1bbfc49e327d49a"
 
 [[package]]
@@ -1084,17 +1071,8 @@ dependencies = [
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
-dependencies = [
- "zune-core 0.5.4 (registry+https://github.com/rust-lang/crates.io-index)",
-]
-
-[[package]]
-name = "zune-jpeg"
 version = "0.5.16-rc4"
 source = "git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a#71dddc72b7668afc1c4b07f2a1bbfc49e327d49a"
 dependencies = [
- "zune-core 0.5.4 (git+https://github.com/etemesi254/zune-image.git?rev=71dddc72b7668afc1c4b07f2a1bbfc49e327d49a)",
+ "zune-core",
 ]

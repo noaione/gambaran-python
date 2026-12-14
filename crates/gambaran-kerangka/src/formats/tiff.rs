@@ -1,51 +1,38 @@
-//! TIFF, read through the `tiff` crate rather than through `image`.
+//! TIFF, read from its directory by `gamut-ifd` and decoded here.
 //!
-//! The plan's row for this format promotes `tiff 0.11.3` from a dependency of
-//! `image` to a direct one, so this module is a translation layer rather than a
-//! port: the crate reads the container and this file decides what the samples
-//! mean and how they reach a frame.
+//! `gamut-ifd` owns the container: the byte order, the IFD chain, the tags and
+//! their values. Everything above that line is this module's: what the samples
+//! mean, which strip holds which rows, and which decoder turns one chunk into
+//! samples. That split is deliberate. The reader this replaces took its
+//! decompressors from a crate that also owned the directory, so a codec it did
+//! not have could only be reached by rewriting the file; here a chunk is bytes
+//! from an offset, whichever codec produced them.
 //!
-//! Five things are the rule, and the first four are places the obvious reading
-//! is wrong:
+//! The rules that survive from the old adapter:
 //!
-//! - **The decompressors are named in `Cargo.toml`, not inherited.** The crate's
-//!   defaults are `deflate`, `fax`, `jpeg` and `lzw`; this tree takes the crate
-//!   without its defaults and names all four, which is not a default.
-//!   Naming them makes what this reader can read visible in one place, and the
-//!   one feature left out is `webp`, because a tiff is never a webp.
 //! - **A four channel file maps to the format of its own depth.** `Rgba8` is
 //!   `Rgb8` and `Rgba16` is `Rgb16`; only `Rgba32F` is a float frame. The alpha
 //!   itself lands on its own clip, so the colour frame is three channels
 //!   whatever the file held.
-//! - **`Decoder::read_image` must not be used.** It calls
-//!   `result_extent_for_planes(0..1)` -- literally one plane -- so a planar file
-//!   comes back as its first sample's plane alone. That has the right shape and
-//!   the wrong colours.
-//! - **`read_image_to_buffer` is necessary and not sufficient.** It reads every
-//!   plane, and it leaves them **laid end to end**: the buffer is
-//!   `[plane 0][plane 1][plane 2]`, not `rgb rgb rgb`. The
-//!   [`BufferLayoutPreference`] it returns is what says so, through `planes` and
-//!   `plane_stride`, and [`interleave`] is what turns that back into a frame.
-//!   Reading all the planes and writing them out as if they were already
-//!   interleaved gives a picture of the right size with the wrong colours, which
-//!   is the failure this reader must not have.
 //! - **A palette page is refused by name**, which is what the reader this
 //!   replaces did. The refusal happens at *identify*, so the probe cannot
 //!   promise a frame the decode would refuse to produce.
+//! - **A probe refuses what the decode refuses.** The compression, the sample
+//!   width, the signedness and the layouts this reader does not take are all
+//!   checked in [`layout_of`], which both the probe and the decode call.
 //!
 //! A gray page whose second sample is alpha is read, at eight, sixteen and
-//! thirty-two bits. The pinned decoder names such a page `Multiband` whatever its
-//! depth, because it reports every extra sample that way, so the shape is read
-//! from the directory instead -- two samples and an `ExtraSamples` value that
-//! names alpha -- and the second sample becomes the alpha clip.
+//! thirty-two bits; the shape is read from the directory rather than from a
+//! colour type, because TIFF has no colour type beyond the tags.
 //!
-//! The sample count is checked against the header before anything is handed out.
-//! That is a guard rather than a formality: `read_image_to_buffer` falls back to
-//! one plane when the file's own size exceeds the decoder's buffer limit.
-//!
-//! [`BufferLayoutPreference`]: tiff::decoder::BufferLayoutPreference
+//! The sample count is checked against the header before anything is handed out:
+//! a chunk table that covers fewer pixels than the directory states is an error
+//! rather than a picture of the right shape with the wrong samples.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
+
+use gamut_ifd::{ByteOrder, Ifd, IfdReader, StreamSource, Value};
+use half::f16;
 
 use crate::{
     color::Cicp,
@@ -57,12 +44,50 @@ use crate::{
     pixel::{Palette, PaletteFormat, PixelFormat, Transform, cmyk_to_rgb_interleaved},
 };
 
+use super::tiff_codecs;
+
+const IMAGE_WIDTH: u16 = 256;
+const IMAGE_LENGTH: u16 = 257;
+const BITS_PER_SAMPLE: u16 = 258;
+const COMPRESSION: u16 = 259;
+const PHOTOMETRIC: u16 = 262;
+const FILL_ORDER: u16 = 266;
+const STRIP_OFFSETS: u16 = 273;
+const ORIENTATION: u16 = 274;
+const SAMPLES_PER_PIXEL: u16 = 277;
+const ROWS_PER_STRIP: u16 = 278;
+const STRIP_BYTE_COUNTS: u16 = 279;
+const X_RESOLUTION: u16 = 282;
+const Y_RESOLUTION: u16 = 283;
+const PLANAR_CONFIGURATION: u16 = 284;
+const RESOLUTION_UNIT: u16 = 296;
+const T4_OPTIONS: u16 = 292;
+const PREDICTOR: u16 = 317;
+const COLOR_MAP: u16 = 320;
+const TILE_WIDTH: u16 = 322;
+const TILE_LENGTH: u16 = 323;
+const TILE_OFFSETS: u16 = 324;
+const TILE_BYTE_COUNTS: u16 = 325;
+const EXTRA_SAMPLES: u16 = 338;
+const SAMPLE_FORMAT: u16 = 339;
+const JPEG_TABLES: u16 = 347;
+const YCBCR_COEFFICIENTS: u16 = 529;
+const YCBCR_SUBSAMPLING: u16 = 530;
+const YCBCR_POSITIONING: u16 = 531;
+const REFERENCE_BLACK_WHITE: u16 = 532;
+const ICC_PROFILE: u16 = 34675;
+
+const OLD_JPEG: u16 = 6;
+const MODERN_JPEG: u16 = 7;
+const JPEG2000: u16 = 34712;
+const WEBP: u16 = 50001;
+
 /// What a header's colour type says the samples are.
 struct Layout {
-    /// Channels one pixel holds in the buffer the decoder fills, which is not
+    /// Channels one pixel holds in the buffer this reader fills, which is not
     /// the frame's own count when the samples are separated inks.
     channels: usize,
-    /// Bytes one sample occupies.
+    /// Bytes one sample occupies in that buffer.
     sample_bytes: usize,
     /// The layout a frame is written from.
     color_type: ColorType,
@@ -74,17 +99,14 @@ struct Layout {
     /// frame holds as rgb and, when there is a fifth sample, as alpha.
     separated: bool,
     /// The width of one index, when the samples are indices into a colour table
-    /// rather than colours. The pinned decoder refuses this photometric before it
-    /// will name a colour type, so the reader expands the table itself.
+    /// rather than colours. This reader expands the table itself.
     palette: Option<u8>,
-    /// The width of one gray sample when the file states fewer than eight bits, which
-    /// is the case the pinned decoder hands over packed rather than unpacked.
-    /// `None` for every page whose samples are already a whole number of bytes.
+    /// The width of one gray sample when the file states fewer than eight bits,
+    /// which this reader widens as it reads. `None` for every page whose samples
+    /// are already a whole number of bytes.
     narrow: Option<u8>,
     /// The chroma sampling of a ycbcr page, as the two numbers the file states:
-    /// how many pixels share one chroma pair. The pinned decoder refuses a
-    /// subsampled page and upsamples the ones it does take, so the raster is read
-    /// here and handed out at the sampling the file holds.
+    /// how many pixels share one chroma pair.
     ycbcr: Option<(u8, u8)>,
     /// The colour description a ycbcr page's coefficients and reference levels
     /// state, which is what `_Matrix` and `_Range` come from.
@@ -94,230 +116,149 @@ struct Layout {
 /// Whether this module reads `path`.
 #[must_use]
 pub fn owns(path: &Path) -> bool {
-    // Content first: a file whose bytes say it is something else is that
-    // something else however it is named, and the extension is the hint a
-    // format with no signature of its own has to fall back on. See
-    // [`identify::owns`](crate::formats::identify::owns).
     crate::formats::identify::owns(crate::formats::identify::Format::Tiff, path)
 }
 
-/// Reads the layout a tiff colour type stands for.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] for a colour type this reader does not take, named
-/// so that an unported subtype is an error rather than a wrong picture.
-fn layout(kind: tiff::ColorType) -> Result<Layout> {
-    use tiff::ColorType as Tiff;
-    // The sample width is the number the colour type carries, and it is the only
-    // thing that decides how wide a sample is.
-    let (bits, channels, color_type, source, separated) = match kind {
-        // One, two and four bits a sample are expanded to eight by the pinned
-        // decoder, which is the width every other gray page here is handed out at
-        // and the only narrow width a frame can hold. The eight below is the
-        // width the samples arrive at, not the width the file states; the file's
-        // own width is what [`layout_gray`] read to decide that.
-        Tiff::Gray(1 | 2 | 4) => (8, 1, ColorType::L8, SourceColorType::L8, false),
-        Tiff::Gray(bits @ (8 | 16 | 32)) => {
-            let (color, source) = match bits {
-                8 => (ColorType::L8, SourceColorType::L8),
-                16 => (ColorType::L16, SourceColorType::L16),
-                _ => (ColorType::L32F, SourceColorType::L16),
-            };
-            (bits, 1, color, source, false)
-        }
-        Tiff::GrayA(bits @ (8 | 16)) => {
-            let (color, source) = if bits == 8 {
-                (ColorType::La8, SourceColorType::La8)
-            } else {
-                (ColorType::La16, SourceColorType::La16)
-            };
-            (bits, 2, color, source, false)
-        }
-        Tiff::RGB(bits @ (8 | 16 | 32)) => {
-            let (color, source) = match bits {
-                8 => (ColorType::Rgb8, SourceColorType::Rgb8),
-                16 => (ColorType::Rgb16, SourceColorType::Rgb16),
-                _ => (ColorType::Rgb32F, SourceColorType::Rgb32F),
-            };
-            (bits, 3, color, source, false)
-        }
-        Tiff::RGBA(bits @ (8 | 16 | 32)) => {
-            let (color, source) = match bits {
-                8 => (ColorType::Rgba8, SourceColorType::Rgba8),
-                16 => (ColorType::Rgba16, SourceColorType::Rgba16),
-                _ => (ColorType::Rgba32F, SourceColorType::Rgba32F),
-            };
-            (bits, 4, color, source, false)
-        }
-        // Separated inks: c, m, y and k, which a frame holds as three channels.
-        // The label is the ink model either way, because that is the encoding the
-        // file holds; the alpha of a five sample file is a plane of its own and
-        // not part of the label.
-        Tiff::CMYK(bits @ (8 | 16)) => {
-            let (color, source) = if bits == 8 {
-                (ColorType::Rgb8, SourceColorType::Cmyk8)
-            } else {
-                (ColorType::Rgb16, SourceColorType::Cmyk16)
-            };
-            (bits, 4, color, source, true)
-        }
-        Tiff::CMYKA(bits @ (8 | 16)) => {
-            let (color, source) = if bits == 8 {
-                (ColorType::Rgba8, SourceColorType::Cmyk8)
-            } else {
-                (ColorType::Rgba16, SourceColorType::Cmyk16)
-            };
-            (bits, 5, color, source, true)
-        }
-        Tiff::Palette(_) => {
-            return Err(ImgSeqError::new(
-                "a palette tiff is not a subtype this reader takes",
-            ));
-        }
-        other => {
-            return Err(ImgSeqError::new(format!(
-                "the tiff colour type {other:?} is not one this reader takes"
-            )));
-        }
-    };
-    Ok(Layout {
-        channels,
-        sample_bytes: if bits == 32 { 4 } else { usize::from(bits / 8) },
-        color_type,
-        source,
-        float: bits == 32,
-        separated,
-        palette: None,
-        narrow: None,
-        ycbcr: None,
-        cicp: None,
-    })
+/// One tag's first value, at whichever width the file wrote it.
+fn number(ifd: &Ifd, tag: u16, default: u64) -> u64 {
+    numbers(ifd, tag).first().copied().unwrap_or(default)
 }
 
-/// The layout a directory states, whether or not the crate will name it.
-///
-/// A palette is the one photometric the pinned decoder refuses before it names a
-/// colour type, and its whole chunk reader goes through that name, so it is
-/// recognised from the tag and described here instead.
+/// One tag's values, at whichever width the file wrote them.
+fn numbers(ifd: &Ifd, tag: u16) -> Vec<u64> {
+    ifd.get_u64_vec(tag).unwrap_or_default()
+}
+
+/// The formats the decoder above accepts.
+const COMPRESSIONS: &[u16] = &[
+    1,
+    2,
+    3,
+    4,
+    5,
+    OLD_JPEG,
+    MODERN_JPEG,
+    8,
+    32773,
+    32946,
+    JPEG2000,
+    34925,
+    50000,
+    WEBP,
+];
+
+/// The layout a directory states.
 ///
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] for a directory this reader cannot describe.
-fn layout_of<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    path: &Path,
-    action: &str,
-) -> Result<Layout> {
-    // A compression code this reader does not take is refused here rather than by
-    // the crate at the decode: a probe that described a page the decode would
-    // refuse is the one thing this reader must never do. The codes below are the
-    // ones the crate's own features decode, plus the WebP strip this reader
-    // hands to its own webp decoder.
+fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     // 2 is a signed integer, which no format here can hold.
-    if decoder
-        .get_tag_u16_vec(tiff::tags::Tag::SampleFormat)
-        .is_ok_and(|format| format.first() == Some(&2))
-    {
+    if numbers(ifd, SAMPLE_FORMAT).first() == Some(&2) {
         return Err(image_error(
             action,
             path,
             "a page of signed samples is not one this reader decodes".to_owned(),
         ));
     }
-    let compression = compression_of(decoder);
-    if !matches!(
-        compression,
-        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 32773 | 32946 | 34925 | 50000 | WEBP_COMPRESSION
-    ) {
+    let compression = number(ifd, COMPRESSION, 1) as u16;
+    if !COMPRESSIONS.contains(&compression) {
         return Err(image_error(
             action,
             path,
             format!("a page compressed with {compression} is not one this reader decodes"),
         ));
     }
-    // 3 is `RGBPalette`; see `tiff::tags::PhotometricInterpretation`.
-    // 3 is `RGBPalette` and 6 is `YCbCr`; see
-    // `tiff::tags::PhotometricInterpretation`. Neither is described by a colour
-    // type the pinned decoder names for the shapes read here: it refuses a
-    // palette outright, and it refuses a subsampled ycbcr page or upsamples the
-    // ones it does take.
-    let photometric_tag = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation)
-        .ok();
-    match photometric_tag {
-        Some(3) => return layout_palette(decoder, path, action),
-        Some(6) => return layout_ycbcr(decoder, path, action),
-        // 0 is `WhiteIsZero` and 1 is `BlackIsZero`; the narrow gray pages are
-        // recognised from the directory rather than from the colour type,
-        // because the pinned decoder's error for a predictor it cannot apply is
-        // not one this reader should hand out at the decode.
-        Some(0) | Some(1) => {
-            // The two sample case comes first: `BitsPerSample` is a two value tag
-            // there, and `layout_gray` reads it as a single one.
-            if let Some(layout) = layout_gray_alpha(decoder, path, action)? {
+    let Some(photometric) = numbers(ifd, PHOTOMETRIC).first().copied() else {
+        return Err(image_error(
+            action,
+            path,
+            "the directory states no photometric interpretation",
+        ));
+    };
+    let photometric = photometric as u16;
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
+    let bits = number(ifd, BITS_PER_SAMPLE, 1);
+    let float = numbers(ifd, SAMPLE_FORMAT).first() == Some(&3);
+    let planar = number(ifd, PLANAR_CONFIGURATION, 1) == 2 && samples > 1;
+    // A codec that carries its own channel count cannot be asked for a layout
+    // it does not have. YCbCr is handled by `layout_ycbcr` below.
+    match compression {
+        OLD_JPEG | MODERN_JPEG
+            if planar || !matches!(photometric, 0 | 1 | 2 | 6) || samples > 3 || bits != 8 =>
+        {
+            return Err(image_error(
+                action,
+                path,
+                format!(
+                    "a jpeg page of {samples} samples with photometric {photometric} is not one this reader decodes"
+                ),
+            ));
+        }
+        WEBP if planar || photometric != 2 || samples > 4 || bits != 8 => {
+            return Err(image_error(
+                action,
+                path,
+                format!(
+                    "a webp page of {samples} samples with photometric {photometric} is not one this reader decodes"
+                ),
+            ));
+        }
+        JPEG2000
+            if planar
+                || !matches!(photometric, 0..=2)
+                || samples > 4
+                || !(bits == 8 || bits == 16 || (float && bits == 32)) =>
+        {
+            return Err(image_error(
+                action,
+                path,
+                format!(
+                    "a jpeg 2000 page of {samples} samples with photometric {photometric} is not one this reader decodes"
+                ),
+            ));
+        }
+        2..=4 if bits != 1 || samples != 1 => {
+            return Err(image_error(
+                action,
+                path,
+                format!(
+                    "a fax page of {samples} samples at {bits} bits is not one this reader decodes"
+                ),
+            ));
+        }
+        _ => {}
+    }
+    match photometric {
+        3 => return layout_palette(ifd, path, action),
+        6 => return layout_ycbcr(ifd, path, action),
+        0 | 1 => {
+            // The two sample case comes first: `BitsPerSample` is a two value
+            // tag there, and `layout_gray` reads it as a single one.
+            if let Some(layout) = layout_gray_alpha(ifd, path, action)? {
                 return Ok(layout);
             }
-            if let Some(layout) = layout_gray(decoder, path, action)? {
+            if let Some(layout) = layout_gray(ifd, path, action)? {
                 return Ok(layout);
             }
         }
         _ => {}
     }
-    // 3 is a float. The colour type states only the width, so a half float is
-    // described as the float it is widened to.
-    use tiff::ColorType as Tiff;
-    let float = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::SampleFormat)
-        .is_ok_and(|format| format.first() == Some(&3));
-    let kind = match decoder
-        .colortype()
-        .map_err(|error| image_error(action, path, error))?
-    {
-        Tiff::Gray(16) if float => Tiff::Gray(32),
-        Tiff::RGB(16) if float => Tiff::RGB(32),
-        Tiff::RGBA(16) if float => Tiff::RGBA(32),
-        Tiff::Gray(32) | Tiff::RGB(32) | Tiff::RGBA(32) if !float => {
-            return Err(image_error(
-                action,
-                path,
-                "a page of 32 bit integers is not one this reader decodes".to_owned(),
-            ));
-        }
-        other => other,
-    };
-    layout(kind).map_err(|error| image_error(action, path, error))
+    layout_general(ifd, path, action)
 }
 
 /// The layout of a gray page whose second sample is alpha.
 ///
-/// The pinned decoder names such a page `Multiband` whatever its depth or its
-/// sample format, because it reports every extra sample that way, so the shape is
-/// read from the directory instead: two samples, and an `ExtraSamples` value that
-/// says the second one is alpha. `BitsPerSample` is a two value tag here, which is
-/// why this runs before [`layout_gray`], which reads it as a single value.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] for a two sample gray page that does not say its
-/// second sample is alpha, or whose samples are a width this reader does not
-/// take.
-fn layout_gray_alpha<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    path: &Path,
-    action: &str,
-) -> Result<Option<Layout>> {
-    let samples = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::SamplesPerPixel)
-        .unwrap_or(1);
+/// The shape is read from the directory rather than from a colour type: two
+/// samples, and an `ExtraSamples` value that says the second one is alpha.
+fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
     if samples != 2 {
         return Ok(None);
     }
     // One is associated alpha and two is unassociated alpha; anything else is an
     // extra sample that is not alpha, and this reader does not guess at one.
-    let extra = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::ExtraSamples)
-        .map_err(|error| image_error(action, path, error))?;
+    let extra = numbers(ifd, EXTRA_SAMPLES);
     if !matches!(extra.first(), Some(1 | 2)) {
         return Err(image_error(
             action,
@@ -327,9 +268,7 @@ fn layout_gray_alpha<R: std::io::Read + std::io::Seek>(
             ),
         ));
     }
-    let bits = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::BitsPerSample)
-        .map_err(|error| image_error(action, path, error))?;
+    let bits = numbers(ifd, BITS_PER_SAMPLE);
     let (color_type, source) = match bits.as_slice() {
         [8, 8] => (ColorType::La8, SourceColorType::La8),
         [16, 16] => (ColorType::La16, SourceColorType::La16),
@@ -345,9 +284,12 @@ fn layout_gray_alpha<R: std::io::Read + std::io::Seek>(
     // `SampleFormat` defaults to unsigned when the file states none, and a
     // thirty-two bit page that is not float is one the raster reader cannot
     // hand over, so the probe refuses it rather than the decode.
-    let sample_format = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::SampleFormat)
-        .unwrap_or_else(|_| vec![1]);
+    let sample_format = numbers(ifd, SAMPLE_FORMAT);
+    let sample_format = if sample_format.is_empty() {
+        vec![1]
+    } else {
+        sample_format
+    };
     let expected = if bits[0] == 32 { 3 } else { 1 };
     if sample_format.iter().any(|value| *value != expected) {
         return Err(image_error(
@@ -363,7 +305,7 @@ fn layout_gray_alpha<R: std::io::Read + std::io::Seek>(
         sample_bytes: if bits[0] == 32 {
             4
         } else {
-            usize::from(bits[0] / 8)
+            (bits[0] / 8) as usize
         },
         color_type,
         source,
@@ -379,37 +321,13 @@ fn layout_gray_alpha<R: std::io::Read + std::io::Seek>(
 /// The layout of a gray page of one, two or four bits a sample.
 ///
 /// Returns `None` for a page eight bits or wider, which is left to
-/// [`layout`] because the pinned decoder names those without help and this has
-/// nothing to add to them.
-///
-/// `PhotometricInterpretation` decides which end of the range is black, and the
-/// pinned decoder applies that itself while it unpacks, so the two fixtures that
-/// differ only in this tag differ only in their picture -- which is what makes
-/// the tag worth a fixture rather than a comment.
-///
-/// `Predictor` is the reason this exists as its own function. A horizontal
-/// predictor over a page narrower than a byte is a thing the pinned decoder
-/// refuses, and a probe that described it would be promising a frame the decode
-/// would not deliver, so it is refused here where the error can name the tag.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] for a narrow gray page that states a predictor this
-/// reader cannot read, or a width of zero.
-fn layout_gray<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    path: &Path,
-    action: &str,
-) -> Result<Option<Layout>> {
-    let bits = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::BitsPerSample)
-        .map_err(|error| image_error(action, path, error))?;
+/// [`layout_general`].
+fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
+    let bits = number(ifd, BITS_PER_SAMPLE, 1) as u16;
     if !matches!(bits, 1 | 2 | 4) {
         return Ok(None);
     }
-    let samples = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::SamplesPerPixel)
-        .unwrap_or(1);
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
     if samples != 1 {
         return Err(image_error(
             action,
@@ -417,9 +335,7 @@ fn layout_gray<R: std::io::Read + std::io::Seek>(
             format!("a gray page of {samples} samples at {bits} bits is not one this reader reads"),
         ));
     }
-    let predictor = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::Predictor)
-        .unwrap_or(1);
+    let predictor = number(ifd, PREDICTOR, 1) as u16;
     if predictor != 1 {
         return Err(image_error(
             action,
@@ -431,7 +347,6 @@ fn layout_gray<R: std::io::Read + std::io::Seek>(
     }
     Ok(Some(Layout {
         channels: 1,
-        // The unpacking is to eight bits, whatever the file states.
         sample_bytes: 1,
         color_type: ColorType::L8,
         source: SourceColorType::L8,
@@ -445,20 +360,8 @@ fn layout_gray<R: std::io::Read + std::io::Seek>(
 }
 
 /// The layout of a palette page, from the two tags that describe it.
-///
-/// `BitsPerSample` is the width of one index and `ColorMap` holds three tables
-/// of `2**bits` sixteen-bit entries, red first, so the table has to be exactly
-/// three times the entry count. A table of another length states an index that
-/// has no colour, which is refused rather than read as though the entries a file
-/// left out were black.
-fn layout_palette<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    path: &Path,
-    action: &str,
-) -> Result<Layout> {
-    let bits = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::BitsPerSample)
-        .map_err(|error| image_error(action, path, error))?;
+fn layout_palette(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
+    let bits = number(ifd, BITS_PER_SAMPLE, 1);
     let bits = u8::try_from(bits).unwrap_or(0);
     if !palette_supported(bits) {
         return Err(image_error(
@@ -468,9 +371,7 @@ fn layout_palette<R: std::io::Read + std::io::Seek>(
         ));
     }
     let entries = 1usize << bits;
-    let colour_map = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::ColorMap)
-        .map_err(|error| image_error(action, path, error))?;
+    let colour_map = numbers(ifd, COLOR_MAP);
     if colour_map.len() != 3 * entries {
         return Err(image_error(
             action,
@@ -482,16 +383,12 @@ fn layout_palette<R: std::io::Read + std::io::Seek>(
         ));
     }
     let depth = palette_depth(bits);
-    // The label is the layout the samples decode to rather than the indices the
-    // file holds, which is what a palette png already reports: the png reader this
-    // tree replaced did not override the type its samples expanded to either.
     let (color_type, source) = if depth == 8 {
         (ColorType::Rgb8, SourceColorType::Rgb8)
     } else {
         (ColorType::Rgb16, SourceColorType::Rgb16)
     };
     Ok(Layout {
-        // One index a pixel, which this reader expands itself.
         channels: 1,
         sample_bytes: 1,
         color_type,
@@ -506,47 +403,24 @@ fn layout_palette<R: std::io::Read + std::io::Seek>(
 }
 
 /// The widths of one index this reader takes.
-///
-/// One, two, four and eight are the widths a byte divides into and the widths
-/// libtiff reads a palette at, and every writer to hand produces one of them:
-/// `ImageMagick` writes one bit for two colours, two for four, four for sixteen
-/// and eight for anything larger. Three, five, six and seven are widths a byte
-/// does not divide into and no writer here produces.
-///
-/// Sixteen is a legal width and is refused too. No tool on hand writes one, and
-/// the one written by hand was refused by libtiff, so the byte order of a
-/// sixteen-bit index stream has no reference to be checked against and a wrong
-/// answer there would still look like a picture. The same goes for nine to
-/// fifteen. Widening this is what makes a wider palette readable, and
-/// [`palette_depth`] already names the depth each of those would be handed out
-/// at.
 fn palette_supported(bits: u8) -> bool {
     matches!(bits, 1 | 2 | 4 | 8)
 }
 
+/// The depth a palette of `bits`-wide indices is handed out at.
+fn palette_depth(bits: u8) -> u32 {
+    match bits {
+        0..=8 => 8,
+        9..=10 => 10,
+        11..=12 => 12,
+        _ => 16,
+    }
+}
+
 /// The layout of a ycbcr page, from the tags that describe its raster.
-///
-/// A page states how many pixels share one chroma pair in `ChromaSubsampling`,
-/// and the specification's default when it states none is two by two. The pinned
-/// decoder refuses a subsampled page unless its compression is JPEG and upsamples
-/// the chroma of the ones it does take, so a page is read here at the sampling it
-/// holds rather than at the sampling a decoder would leave behind.
-fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    path: &Path,
-    action: &str,
-) -> Result<Layout> {
-    // A page states the width of each of its three samples, or one width for all
-    // of them, so this is a list rather than a single number.
-    let bits = decoder
-        .find_tag_unsigned_vec::<u16>(tiff::tags::Tag::BitsPerSample)
-        .map_err(|error| image_error(action, path, error))?
-        .unwrap_or_default();
-    let samples = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::SamplesPerPixel)
-        .map_err(|error| image_error(action, path, error))?;
-    // One sample a byte and three samples a pixel. A page of any other shape is
-    // one this reader has not been taught and will not guess at.
+fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
+    let bits = numbers(ifd, BITS_PER_SAMPLE);
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
     if bits.is_empty() || bits.iter().any(|width| *width != 8) || samples != 3 {
         return Err(image_error(
             action,
@@ -556,11 +430,7 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
             ),
         ));
     }
-    // The specification requires one image plane for ycbcr, so a page that says
-    // otherwise is not one this reader has to walk.
-    let planar = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::PlanarConfiguration)
-        .unwrap_or(1);
+    let planar = number(ifd, PLANAR_CONFIGURATION, 1);
     if planar != 1 {
         return Err(image_error(
             action,
@@ -568,38 +438,25 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
             "a planar ycbcr page is not one this reader takes",
         ));
     }
-    // A ycbcr page is decoded here when it is uncompressed, and by the crate when
-    // its strip is a jpeg: the crate's chunk reader refuses this photometric, but
-    // its whole-picture decode takes it, and what it hands back is ycbcr at full
-    // resolution. Any other compression is refused here rather than at the decode,
-    // because a probe that described a page the decode would refuse is the one
-    // thing this reader must never do.
-    let compression = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::Compression)
-        .unwrap_or(1);
+    let compression = number(ifd, COMPRESSION, 1) as u16;
     // Anything but JPEG is unpacked into plain units, which the predictor would
     // still have to be taken off, and is not.
-    let predicted = decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::Predictor)
-        .unwrap_or(1)
-        != 1;
+    let predicted = number(ifd, PREDICTOR, 1) != 1;
     let unpacked = matches!(compression, 5 | 8 | 32773 | 32946 | 34925 | 50000) && !predicted;
-    if !matches!(compression, 1 | 6 | 7) && !unpacked {
+    if !matches!(compression, 1 | OLD_JPEG | MODERN_JPEG) && !unpacked {
         return Err(image_error(
             action,
             path,
             format!("a ycbcr page compressed with {compression} is not one this reader decodes"),
         ));
     }
-    // A jpeg page's chroma is upsampled by the decoder, so the sampling this reader
-    // hands out is one sample a pixel whatever the page states its encoder used.
-    let subsampling = if matches!(compression, 6 | 7) {
+    // A jpeg page's chroma is upsampled by the decoder, so the sampling this
+    // reader hands out is one sample a pixel whatever the page states its
+    // encoder used.
+    let subsampling = if matches!(compression, OLD_JPEG | MODERN_JPEG) {
         (1, 1)
     } else {
-        let stated = decoder
-            .find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ChromaSubsampling)
-            .map_err(|error| image_error(action, path, error))?
-            .unwrap_or_default();
+        let stated = numbers(ifd, YCBCR_SUBSAMPLING);
         match stated.as_slice() {
             // The specification's default for a page that states nothing.
             [] => (2, 2),
@@ -616,8 +473,6 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
             }
         }
     };
-    // One by one, two by one and two by two are the samplings the format
-    // defines. Anything else is a page this reader will not read.
     if !matches!(subsampling, (1, 1) | (2, 1) | (2, 2)) {
         return Err(image_error(
             action,
@@ -628,17 +483,10 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
             ),
         ));
     }
-    // A subsampled format's chroma planes are the picture divided down, so a
-    // picture that is not a whole number of units is one whose last chroma
-    // column or row has nowhere to land: VapourSynth gives a thirty-seven wide
-    // yuv422p8 frame eighteen chroma samples a row while the raster stores a
-    // whole nineteenth unit. Refused rather than handed out at a size the frame
-    // does not have.
-    let (width, height) = decoder
-        .dimensions()
-        .map_err(|error| image_error(action, path, error))?;
+    let width = number(ifd, IMAGE_WIDTH, 0) as u32;
+    let height = number(ifd, IMAGE_LENGTH, 0) as u32;
     let (across, down) = (u32::from(subsampling.0), u32::from(subsampling.1));
-    if width % across != 0 || height % down != 0 {
+    if !width.is_multiple_of(across) || !height.is_multiple_of(down) {
         return Err(image_error(
             action,
             path,
@@ -647,16 +495,13 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
             ),
         ));
     }
-    // A page whose coefficients name no matrix VapourSynth can name is handed
-    // out as rgb: `None` here is what says to convert, and it is the only thing
-    // that tells the two paths apart.
-    let cicp = ycbcr_cicp(decoder, path, action)?;
+    let cicp = ycbcr_cicp(ifd, path, action)?;
     // A page whose coefficients cannot be named is converted here, and that
     // conversion is the coefficients applied to a full range byte. A page that
     // leaves headroom would need a rescaling this reader has no reference for,
     // so the pair is refused rather than converted at the wrong range.
     if cicp.is_none() {
-        let levels = tag_fractions(decoder, 532, path, action)?;
+        let levels = tag_fractions(ifd, REFERENCE_BLACK_WHITE);
         let headroom = match levels.as_slice() {
             [y_black, y_white, ..] => {
                 fraction(y_black.0, y_black.1) != 0.0 || fraction(y_white.0, y_white.1) != 255.0
@@ -674,9 +519,6 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
     Ok(Layout {
         channels: 3,
         sample_bytes: 1,
-        // The label names the three channel arrangement the page holds rather
-        // than a colour space, which is what this tree's readers report for
-        // another container's planes too.
         color_type: ColorType::Rgb8,
         source: SourceColorType::Rgb8,
         float: false,
@@ -689,21 +531,8 @@ fn layout_ycbcr<R: std::io::Read + std::io::Seek>(
 }
 
 /// The colour description a ycbcr page's coefficients and reference levels state.
-///
-/// The specification gives a page that states neither the bt.601 coefficients nor
-/// the range of its reference levels the bt.601 pair and the full range, so an
-/// absent tag is that rather than an unknown. A page whose coefficients are not
-/// one VapourSynth names is refused here: this reader hands the frame out as its
-/// own planes, and a plane labelled with a matrix no graph can read would be a
-/// guess written into a property.
-fn ycbcr_cicp<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    path: &Path,
-    action: &str,
-) -> Result<Option<Cicp>> {
-    // 529 is `YCbCrCoefficients` and 532 is `ReferenceBlackWhite`; the tag enum
-    // names neither, which is why `image_info` reads the profile by number too.
-    let coefficients = tag_fractions(decoder, 529, path, action)?;
+fn ycbcr_cicp(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Cicp>> {
+    let coefficients = tag_fractions(ifd, YCBCR_COEFFICIENTS);
     let matrix = match coefficients.as_slice() {
         // The specification's default is the bt.601 pair of equations.
         [] => 5,
@@ -720,9 +549,6 @@ fn ycbcr_cicp<R: std::io::Read + std::io::Seek>(
             } else if near(red, 0.2126) && near(green, 0.7152) && near(blue, 0.0722) {
                 1
             } else {
-                // No matrix VapourSynth names, so the caller converts the page
-                // to rgb with these coefficients rather than labelling planes
-                // nothing can read. `None` is what says so.
                 return Ok(None);
             }
         }
@@ -734,10 +560,7 @@ fn ycbcr_cicp<R: std::io::Read + std::io::Seek>(
             ));
         }
     };
-    let levels = tag_fractions(decoder, 532, path, action)?;
-    // The three pairs are luma, cb and cr, each a reference black and a
-    // reference white. A page that states nothing has no headroom at all, which
-    // is the specification's default pair of zero and the maximum sample.
+    let levels = tag_fractions(ifd, REFERENCE_BLACK_WHITE);
     let full_range = if levels.is_empty() {
         true
     } else if levels.len() == 6 {
@@ -749,8 +572,6 @@ fn ycbcr_cicp<R: std::io::Read + std::io::Seek>(
             "the reference levels of a ycbcr page are not three pairs",
         ));
     };
-    // Nothing here states primaries or a transfer function, so those are left
-    // for the graph to decide and the matrix is the one this page does state.
     Ok(Some(Cicp {
         primaries: 2,
         transfer: 2,
@@ -759,7 +580,15 @@ fn ycbcr_cicp<R: std::io::Read + std::io::Seek>(
     }))
 }
 
-/// One rational tag value as the number it stands for.
+/// One rational tag's values, in the order the file wrote them.
+fn tag_fractions(ifd: &Ifd, tag: u16) -> Vec<(u32, u32)> {
+    ifd.get(tag)
+        .and_then(Value::as_rationals)
+        .map(<[(u32, u32)]>::to_vec)
+        .unwrap_or_default()
+}
+
+/// One rational value as the number it stands for.
 fn fraction(numerator: u32, denominator: u32) -> f64 {
     if denominator == 0 {
         return 0.0;
@@ -772,96 +601,190 @@ fn near(value: f64, named: f64) -> bool {
     (value - named).abs() < 0.005
 }
 
-/// One tag's values as fractions, for a tag whose type is rational.
-fn tag_fractions<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    tag: u16,
-    path: &Path,
-    action: &str,
-) -> Result<Vec<(u32, u32)>> {
-    let value = decoder
-        .find_tag(tiff::tags::Tag::Unknown(tag))
-        .map_err(|error| image_error(action, path, error))?;
-    let mut fractions = Vec::new();
-    if let Some(value) = value {
-        collect_fractions(&value, &mut fractions);
+/// The layout of a page whose photometric is a colour model.
+fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
+    let bits = number(ifd, BITS_PER_SAMPLE, 1) as u16;
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
+    let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
+    let float = numbers(ifd, SAMPLE_FORMAT).first() == Some(&3);
+    match photometric {
+        0 | 1 => {
+            if samples != 1 {
+                return Err(image_error(
+                    action,
+                    path,
+                    format!(
+                        "a gray page of {samples} samples at {bits} bits is not one this reader reads"
+                    ),
+                ));
+            }
+            gray_layout(bits, float, path, action)
+        }
+        2 => match samples {
+            3 => rgb_layout(bits, float, path, action),
+            4 => rgba_layout(bits, float, path, action),
+            _ => Err(image_error(
+                action,
+                path,
+                format!("an rgb page of {samples} samples is not one this reader reads"),
+            )),
+        },
+        5 => match samples {
+            4 => cmyk_layout(bits, path, action),
+            5 => cmyka_layout(bits, path, action),
+            _ => Err(image_error(
+                action,
+                path,
+                format!("a cmyk page of {samples} samples is not one this reader reads"),
+            )),
+        },
+        other => Err(image_error(
+            action,
+            path,
+            format!("a page with photometric {other} is not one this reader reads"),
+        )),
     }
-    Ok(fractions)
 }
 
-/// Every fraction inside one tag value, in the order the file wrote them.
-fn collect_fractions(value: &tiff::decoder::ifd::Value, out: &mut Vec<(u32, u32)>) {
-    use tiff::decoder::ifd::Value;
-    match value {
-        Value::Rational(numerator, denominator) => out.push((*numerator, *denominator)),
-        Value::List(items) => items.iter().for_each(|item| collect_fractions(item, out)),
-        // A tag of another type is not one of the two read here, and the caller
-        // sees the value it did not get.
-        _ => {}
-    }
+fn gray_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layout> {
+    let (color_type, source, sample_bytes) = match (bits, float) {
+        (8, false) => (ColorType::L8, SourceColorType::L8, 1),
+        (16, false) => (ColorType::L16, SourceColorType::L16, 2),
+        // A half float is widened, and a float gray page carries the label the
+        // old adapter gave it.
+        (16, true) | (32, true) => (ColorType::L32F, SourceColorType::L16, 4),
+        _ => {
+            return Err(image_error(
+                action,
+                path,
+                format!("a gray page of {bits} bits is not one this reader decodes"),
+            ));
+        }
+    };
+    Ok(Layout {
+        channels: 1,
+        sample_bytes,
+        color_type,
+        source,
+        float,
+        separated: false,
+        palette: None,
+        narrow: None,
+        ycbcr: None,
+        cicp: None,
+    })
 }
 
-/// The depth a palette of `bits`-wide indices is handed out at.
-///
-/// The colormap holds sixteen-bit values whatever the width of an index is, so
-/// a frame is written at the narrowest depth that names the entries: eight for
-/// indices of eight bits or fewer, then ten, twelve and sixteen for the widths
-/// between. Only the first is reachable while [`palette_supported`] admits the
-/// widths a byte divides into, which is the point of keeping the answer here:
-/// admitting a width needs no other change.
-fn palette_depth(bits: u8) -> u32 {
-    match bits {
-        0..=8 => 8,
-        9..=10 => 10,
-        11..=12 => 12,
-        _ => 16,
-    }
+fn rgb_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layout> {
+    let (color_type, source, sample_bytes) = match (bits, float) {
+        (8, false) => (ColorType::Rgb8, SourceColorType::Rgb8, 1),
+        (16, false) => (ColorType::Rgb16, SourceColorType::Rgb16, 2),
+        (16, true) | (32, true) => (ColorType::Rgb32F, SourceColorType::Rgb32F, 4),
+        _ => {
+            return Err(image_error(
+                action,
+                path,
+                format!("an rgb page of {bits} bits is not one this reader decodes"),
+            ));
+        }
+    };
+    Ok(Layout {
+        channels: 3,
+        sample_bytes,
+        color_type,
+        source,
+        float,
+        separated: false,
+        palette: None,
+        narrow: None,
+        ycbcr: None,
+        cicp: None,
+    })
 }
 
-/// One tag's values as numbers, at whichever width the file wrote them.
-///
-/// A tiff may state an offset or a count as a short or as a long, so the value
-/// is flattened rather than asked for at one width.
-fn tag_numbers<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    tag: tiff::tags::Tag,
-    path: &Path,
-    action: &str,
-) -> Result<Vec<u64>> {
-    let value = decoder
-        .get_tag(tag)
-        .map_err(|error| image_error(action, path, error))?;
-    let mut numbers = Vec::new();
-    flatten(&value, &mut numbers);
-    Ok(numbers)
+fn rgba_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layout> {
+    let (color_type, source, sample_bytes) = match (bits, float) {
+        (8, false) => (ColorType::Rgba8, SourceColorType::Rgba8, 1),
+        (16, false) => (ColorType::Rgba16, SourceColorType::Rgba16, 2),
+        (16, true) | (32, true) => (ColorType::Rgba32F, SourceColorType::Rgba32F, 4),
+        _ => {
+            return Err(image_error(
+                action,
+                path,
+                format!("an rgba page of {bits} bits is not one this reader decodes"),
+            ));
+        }
+    };
+    Ok(Layout {
+        channels: 4,
+        sample_bytes,
+        color_type,
+        source,
+        float,
+        separated: false,
+        palette: None,
+        narrow: None,
+        ycbcr: None,
+        cicp: None,
+    })
 }
 
-/// Every number inside one tag value, in the order the file wrote them.
-fn flatten(value: &tiff::decoder::ifd::Value, out: &mut Vec<u64>) {
-    use tiff::decoder::ifd::Value;
-    match value {
-        Value::Byte(number) => out.push(u64::from(*number)),
-        Value::Short(number) => out.push(u64::from(*number)),
-        Value::Unsigned(number) => out.push(u64::from(*number)),
-        Value::UnsignedBig(number) => out.push(*number),
-        Value::List(items) => items.iter().for_each(|item| flatten(item, out)),
-        // A rational or a float in a tag this reads is a directory that does not
-        // describe a raster, and the caller sees the value it did not get.
-        _ => {}
-    }
+fn cmyk_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
+    let (color_type, source, sample_bytes) = match bits {
+        8 => (ColorType::Rgb8, SourceColorType::Cmyk8, 1),
+        16 => (ColorType::Rgb16, SourceColorType::Cmyk16, 2),
+        _ => {
+            return Err(image_error(
+                action,
+                path,
+                format!("a cmyk page of {bits} bits is not one this reader decodes"),
+            ));
+        }
+    };
+    Ok(Layout {
+        channels: 4,
+        sample_bytes,
+        color_type,
+        source,
+        float: false,
+        separated: true,
+        palette: None,
+        narrow: None,
+        ycbcr: None,
+        cicp: None,
+    })
+}
+
+fn cmyka_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
+    let (color_type, source, sample_bytes) = match bits {
+        8 => (ColorType::Rgba8, SourceColorType::Cmyk8, 1),
+        16 => (ColorType::Rgba16, SourceColorType::Cmyk16, 2),
+        _ => {
+            return Err(image_error(
+                action,
+                path,
+                format!("a cmyka page of {bits} bits is not one this reader decodes"),
+            ));
+        }
+    };
+    Ok(Layout {
+        channels: 5,
+        sample_bytes,
+        color_type,
+        source,
+        float: false,
+        separated: true,
+        palette: None,
+        narrow: None,
+        ycbcr: None,
+        cicp: None,
+    })
 }
 
 /// The format a frame is written from.
-///
-/// A four channel source is separated into a three channel frame and an alpha
-/// clip, so the alpha's existence does not make the colour frame a wider one.
 fn format(layout: &Layout) -> PixelFormat {
-    // A ycbcr page is handed out as its own planes at the sampling it holds,
-    // which is one of the three formats below rather than a combination of them.
     if let (Some((horiz, vert)), Some(_)) = (layout.ycbcr, layout.cicp) {
         return match (horiz, vert) {
-            // A unit of one pixel holds a chroma pair of its own, so all three
-            // planes are the size of the picture.
             (1, _) => PixelFormat::Yuv444P8,
             (2, 1) => PixelFormat::Yuv422P8,
             _ => PixelFormat::Yuv420P8,
@@ -875,8 +798,6 @@ fn format(layout: &Layout) -> PixelFormat {
         (ColorType::Rgb16 | ColorType::Rgba16, _) => PixelFormat::Rgb16,
         _ => PixelFormat::Rgb32F,
     };
-    // A palette's indices are their own width whatever the table holds, so the
-    // depth a frame is written at comes from the table rather than the sample.
     match layout.palette {
         Some(bits) => base.at_depth(palette_depth(bits)),
         None => base,
@@ -902,11 +823,6 @@ pub fn image_info(
     ) {
         return Ok(None);
     }
-    // The file itself, not a header buffer: a tiff's IFD can sit anywhere in the
-    // file and the crate seeks to it, so a truncated head reads as "failed to
-    // fill whole buffer". Handing it the reader means the crate reads only the
-    // directory and the tags it needs, which is less work than a whole-file read
-    // and less than this module could work out for itself.
     use std::io::{Read, Seek};
     file.rewind()
         .map_err(|error| image_error("open", label, error))?;
@@ -914,33 +830,37 @@ pub fn image_info(
     let _ = file.read(&mut signature);
     file.rewind()
         .map_err(|error| image_error("open", label, error))?;
-    // The signature is what decides, not the extension, so a `.tiff` that is
-    // not one is declined rather than refused.
-    // The central table, not a second copy of it: this gate accepted only the
-    // classic signature, so a BigTIFF -- which the pinned crate decodes -- was
-    // declined here however `identify` had routed it. A separate table is a
-    // separate answer, which is how a probe and a decode drift apart.
     if crate::formats::identify::identify(&signature)
         != Some(crate::formats::identify::Format::Tiff)
     {
         return Ok(None);
     }
 
-    let mut decoder = tiff::decoder::Decoder::new(&mut *file)
+    // The directory, not the picture: `IfdReader` reads the header, one
+    // directory body per page, and the values this probe asks for, so a large
+    // file costs kilobytes rather than its own size.
+    let mut reader = IfdReader::open(StreamSource::new(&mut *file))
         .map_err(|error| image_error("identify", label, error))?;
-    let mut info = describe(&mut decoder, source, apply_rotation)?;
-    info.extra.pages = pages(&mut decoder);
-    Ok(Some(info))
-}
-
-/// How many directories the chain holds. Zero when there is only one.
-fn pages<R: std::io::Read + std::io::Seek>(decoder: &mut tiff::decoder::Decoder<R>) -> usize {
+    let first = reader.first_ifd_offset();
+    let raw = reader
+        .read_ifd(first)
+        .map_err(|error| image_error("identify", label, error))?;
+    let ifd = reader
+        .decode_ifd(&raw)
+        .map_err(|error| image_error("identify", label, error))?;
+    let mut info = describe(&ifd, source, apply_rotation)?;
     // The crate refuses a chain that loops; the limit bounds a very long one.
-    let mut count = 1;
-    while count < 65_536 && decoder.more_images() && decoder.next_image().is_ok() {
+    let mut count = 1usize;
+    let mut next = raw.next;
+    while count < 65_536 && next != 0 {
+        let page = reader
+            .read_ifd(next)
+            .map_err(|error| image_error("identify", label, error))?;
+        next = page.next;
         count += 1;
     }
-    if count > 1 { count } else { 0 }
+    info.extra.pages = if count > 1 { count } else { 0 };
+    Ok(Some(info))
 }
 
 /// What page `index` of the file `first` describes states. Pages are pictures of
@@ -952,12 +872,27 @@ fn pages<R: std::io::Read + std::io::Seek>(decoder: &mut tiff::decoder::Decoder<
 pub fn page_info(first: &ImageInfo, index: usize, apply_rotation: bool) -> Result<ImageInfo> {
     let label = first.label_path();
     let mut file = first.source.open_reader()?;
-    let mut decoder = tiff::decoder::Decoder::new(&mut file)
+    let mut reader = IfdReader::open(StreamSource::new(&mut file))
         .map_err(|error| image_error("identify", label, error))?;
-    decoder
-        .seek_to_image(index)
+    let mut raw = reader
+        .read_ifd(reader.first_ifd_offset())
         .map_err(|error| image_error("identify", label, error))?;
-    let mut info = describe(&mut decoder, &first.source, apply_rotation)?;
+    for _ in 0..index {
+        if raw.next == 0 {
+            return Err(image_error(
+                "identify",
+                label,
+                format!("the file has no page {index}"),
+            ));
+        }
+        raw = reader
+            .read_ifd(raw.next)
+            .map_err(|error| image_error("identify", label, error))?;
+    }
+    let ifd = reader
+        .decode_ifd(&raw)
+        .map_err(|error| image_error("identify", label, error))?;
+    let mut info = describe(&ifd, &first.source, apply_rotation)?;
     info.route = first.route;
     info.subimage = Some(index);
     info.extra.pages = first.extra.pages;
@@ -966,52 +901,32 @@ pub fn page_info(first: &ImageInfo, index: usize, apply_rotation: bool) -> Resul
     Ok(info)
 }
 
-/// What the directory the decoder is at states.
-fn describe<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    source: &Source,
-    apply_rotation: bool,
-) -> Result<ImageInfo> {
+/// What the directory states.
+fn describe(ifd: &Ifd, source: &Source, apply_rotation: bool) -> Result<ImageInfo> {
     let label = source.label_path();
-    let (width, height) = decoder
-        .dimensions()
-        .map_err(|error| image_error("identify", label, error))?;
-    let layout = layout_of(decoder, label, "identify")?;
+    let width = ifd
+        .get_u32(IMAGE_WIDTH)
+        .ok_or_else(|| image_error("identify", label, "the directory states no width"))?;
+    let height = ifd
+        .get_u32(IMAGE_LENGTH)
+        .ok_or_else(|| image_error("identify", label, "the directory states no height"))?;
     if width == 0 || height == 0 {
         return Err(ImgSeqError::new("the header states no pixels"));
     }
+    let layout = layout_of(ifd, label, "identify")?;
 
-    // The orientation tag and the ICC profile are already in the directory the
-    // crate read for the dimensions, so neither costs a second pass. Both were
-    // being dropped: the plan records a file that states orientation 6 and
-    // carries a profile coming out as orientation 1 with no profile.
-    let orientation = decoder
-        .get_tag_u32(tiff::tags::Tag::Orientation)
-        .ok()
+    let orientation = ifd
+        .get_u32(ORIENTATION)
         .and_then(|code| u8::try_from(code).ok())
         .and_then(Orientation::from_exif)
         .unwrap_or(Orientation::NoTransforms);
-    // 34675 is `InterColorProfile`, which the tag enum does not name.
-    // The crate hands a byte array back as a list of single bytes, and a
-    // one-byte profile as the byte itself.
-    let icc_profile: Option<std::sync::Arc<[u8]>> = decoder
-        .get_tag(tiff::tags::Tag::Unknown(34675))
-        .ok()
-        .and_then(|value| match value {
-            tiff::decoder::ifd::Value::List(items) => items
-                .into_iter()
-                .map(|item| match item {
-                    tiff::decoder::ifd::Value::Byte(byte) => Some(byte),
-                    _ => None,
-                })
-                .collect::<Option<Vec<u8>>>(),
-            tiff::decoder::ifd::Value::Byte(byte) => Some(vec![byte]),
-            _ => None,
-        })
+    // 34675 is `InterColorProfile`, which is an `UNDEFINED` byte array.
+    let icc_profile: Option<Arc<[u8]>> = ifd
+        .get(ICC_PROFILE)
+        .and_then(Value::as_bytes)
         .filter(|bytes| !bytes.is_empty())
-        .map(std::sync::Arc::from);
-
-    let dpi = tiff_dpi(decoder);
+        .map(Arc::from);
+    let dpi = tiff_dpi(ifd);
 
     Ok(ImageInfo {
         extra: Default::default(),
@@ -1033,13 +948,11 @@ fn describe<R: std::io::Read + std::io::Seek>(
         exif: None,
         cicp: layout.cicp,
         // 531 is `YCbCrPositioning`: 2 is cosited, and centred is the default.
-        chroma_location: Some(
-            if decoder.get_tag_u32(tiff::tags::Tag::Unknown(531)).ok() == Some(2) {
-                crate::color::ChromaLocation::TopLeft
-            } else {
-                crate::color::ChromaLocation::Center
-            },
-        ),
+        chroma_location: Some(if let Some(2) = ifd.get_u32(YCBCR_POSITIONING) {
+            crate::color::ChromaLocation::TopLeft
+        } else {
+            crate::color::ChromaLocation::Center
+        }),
         orientation,
         transform: if apply_rotation {
             Transform::from_orientation(orientation)
@@ -1050,33 +963,18 @@ fn describe<R: std::io::Read + std::io::Seek>(
     })
 }
 
-/// Reads horizontal and vertical DPI from TIFF IFD tags 282, 283, and 296.
-fn tiff_dpi<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-) -> Option<(f64, f64)> {
-    let rational = |decoder: &mut tiff::decoder::Decoder<R>, tag| -> Option<f64> {
-        match decoder.get_tag(tag).ok()? {
-            tiff::decoder::ifd::Value::Rational(num, den) if den != 0 => {
-                Some(f64::from(num) / f64::from(den))
-            }
-            tiff::decoder::ifd::Value::List(items) => match items.first()? {
-                tiff::decoder::ifd::Value::Rational(num, den) if *den != 0 => {
-                    Some(f64::from(*num) / f64::from(*den))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+/// Reads horizontal and vertical DPI from the resolution tags.
+fn tiff_dpi(ifd: &Ifd) -> Option<(f64, f64)> {
+    let resolution = |tag| -> Option<f64> {
+        let (numerator, denominator) = *ifd.get(tag)?.as_rationals()?.first()?;
+        (denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
     };
-    let x = rational(decoder, tiff::tags::Tag::XResolution)?;
-    let y = rational(decoder, tiff::tags::Tag::YResolution)?;
+    let x = resolution(X_RESOLUTION)?;
+    let y = resolution(Y_RESOLUTION)?;
     if !(x > 0.0 && y > 0.0 && x.is_finite() && y.is_finite()) {
         return None;
     }
-    let unit = decoder
-        .get_tag_u32(tiff::tags::Tag::ResolutionUnit)
-        .ok()
-        .unwrap_or(2);
+    let unit = ifd.get_u32(RESOLUTION_UNIT).unwrap_or(2);
     let factor = match unit {
         2 => 1.0,
         3 => 2.54,
@@ -1098,7 +996,7 @@ pub fn image_info_at(
     image_info(&source, apply_rotation, route, &mut reader)
 }
 
-/// Decodes a tiff into one interleaved buffer.
+/// Decodes a tiff into one interleaved buffer, or the planes it already holds.
 ///
 /// # Errors
 ///
@@ -1110,26 +1008,35 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let data = info.source.read_all()?;
     let open = open_started.elapsed();
 
-    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&*data))
+    let mut reader =
+        IfdReader::open(&data[..]).map_err(|error| image_error("decode", label, error))?;
+    let mut raw = reader
+        .read_ifd(reader.first_ifd_offset())
         .map_err(|error| image_error("decode", label, error))?;
-    if let Some(page) = info.subimage {
-        decoder
-            .seek_to_image(page)
+    let page = info.subimage.unwrap_or(0);
+    for _ in 0..page {
+        if raw.next == 0 {
+            return Err(image_error(
+                "decode",
+                label,
+                format!("the file has no page {page}"),
+            ));
+        }
+        raw = reader
+            .read_ifd(raw.next)
             .map_err(|error| image_error("decode", label, error))?;
     }
-    // A page the crate cannot read as it stands is read from a copy that has it
-    // unpacked, as that copy's only page.
-    let rewritten = super::tiff_plain::plain(&mut decoder, &data, label)?;
-    let data: &[u8] = rewritten.as_deref().unwrap_or(&data);
-    let mut decoder = match &rewritten {
-        Some(_) => tiff::decoder::Decoder::new(std::io::Cursor::new(data))
-            .map_err(|error| image_error("decode", label, error))?,
-        None => decoder,
-    };
-    let (width, height) = decoder
-        .dimensions()
+    let ifd = reader
+        .decode_ifd(&raw)
         .map_err(|error| image_error("decode", label, error))?;
-    let layout = layout_of(&mut decoder, label, "decode")?;
+
+    let width = ifd
+        .get_u32(IMAGE_WIDTH)
+        .ok_or_else(|| image_error("decode", label, "the directory states no width"))?;
+    let height = ifd
+        .get_u32(IMAGE_LENGTH)
+        .ok_or_else(|| image_error("decode", label, "the directory states no height"))?;
+    let layout = layout_of(&ifd, label, "decode")?;
     if (width, height) != (info.width, info.height) {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing (was {}x{}, now {}x{})",
@@ -1144,11 +1051,9 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     let read_started = std::time::Instant::now();
     // A ycbcr page is handed out as its own planes at the sampling it holds,
     // which is a different shape of answer from the interleaved one below.
-    // A page whose coefficients name no matrix VapourSynth can name is converted
-    // to rgb here, because a frame of planes nothing can label is of no use.
     if let (Some((horiz, vert)), None) = (layout.ycbcr, layout.cicp) {
-        let planes = ycbcr_planes(&mut decoder, data, label, width, height, horiz, vert)?;
-        let coefficients = tag_fractions(&mut decoder, 529, label, "decode")?;
+        let planes = ycbcr_planes(&ifd, &data, label, width, height, horiz, vert)?;
+        let coefficients = tag_fractions(&ifd, YCBCR_COEFFICIENTS);
         let buffer = ycbcr_to_rgb(
             &planes,
             width as usize,
@@ -1176,7 +1081,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         });
     }
     if let Some((horiz, vert)) = layout.ycbcr {
-        let planes = ycbcr_planes(&mut decoder, data, label, width, height, horiz, vert)?;
+        let planes = ycbcr_planes(&ifd, &data, label, width, height, horiz, vert)?;
         return Ok(DecodedImage {
             width,
             height,
@@ -1195,14 +1100,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             cicp: None,
         });
     }
-    // A palette and a WebP strip are both read here rather than by the decoder: the
-    // crate refuses the photometric of the first and has no reader for the
-    // compression of the second.
     if let Some(bits) = layout.palette
         && demand.preserve_palette
         && bits <= 8
     {
-        let pixels = palette_indexed(&mut decoder, data, label, width, height, bits)?;
+        let pixels = palette_indexed(&ifd, &data, reader.order(), label, width, height, bits)?;
         let read = read_started.elapsed();
         return Ok(DecodedImage {
             width,
@@ -1219,96 +1121,50 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             cicp: None,
         });
     }
-    let mut buffer = if let Some(bits) = layout.palette {
-        palette_buffer(&mut decoder, data, label, width, height, bits)?
-    } else if compression_of(&mut decoder) == WEBP_COMPRESSION {
-        webp_buffer(&mut decoder, data, label, width, height, layout.channels)?
+    let (mut buffer, planes, stride) = if let Some(bits) = layout.palette {
+        (
+            palette_buffer(&ifd, &data, reader.order(), label, width, height, bits)?,
+            1,
+            0,
+        )
     } else {
-        // Every plane, not the first one: see the note at the head of the file.
-        let mut result = match (layout.sample_bytes, layout.float) {
-            (1, _) => tiff::decoder::DecodingResult::U8(Vec::new()),
-            (2, _) => tiff::decoder::DecodingResult::U16(Vec::new()),
-            _ => tiff::decoder::DecodingResult::F32(Vec::new()),
-        };
-        let preference = decoder
-            .read_image_to_buffer(&mut result)
-            .map_err(|error| image_error("decode", label, error))?;
-        let expected = (width as usize) * (height as usize) * layout.channels;
-        // Half floats are widened, as there is no half format to hand out.
-        let (result, widened) = match result {
-            tiff::decoder::DecodingResult::F16(half) => (
-                tiff::decoder::DecodingResult::F32(
-                    half.into_iter().map(|value| value.to_f32()).collect(),
-                ),
-                2,
-            ),
-            other => (other, 1),
-        };
-        let result = match layout.narrow {
-            None => result,
-            Some(bits) => expand_narrow(
-                result,
-                bits,
+        read_samples(&ifd, &data, reader.order(), &layout, label, width, height)?
+    };
+    if planes > 1 {
+        // A frame is written from either planes or one interleaved buffer. The
+        // planes are already one per channel, so a three channel file is handed
+        // over with the reader's own stride: the frame writer takes each plane
+        // out of the buffer where it already is.
+        if layout.channels == 3 && !layout.separated {
+            let in_place = planes_in_place(&buffer, &layout, stride, height)
+                .map_err(|error| image_error("decode", label, error))?;
+            return Ok(DecodedImage {
                 width,
                 height,
-                preference.row_stride.map_or(0, std::num::NonZeroUsize::get),
-                label,
-            )?,
-        };
-        let mut buffer = to_bytes(result, &layout, expected)
-            .map_err(|error| image_error("decode", label, error))?;
-        if preference.planes > 1 {
-            let stride = preference
-                .plane_stride
-                .map_or(0, std::num::NonZeroUsize::get)
-                * widened;
-            // A frame is written from either planes or one interleaved buffer.
-            // The planes the decoder laid out are already one per channel, so a
-            // three channel file is handed over with the decoder's own stride:
-            // the frame writer takes each plane out of the buffer where it
-            // already is, which is where splitting it into a buffer a plane and
-            // then copying that was costing a whole picture of allocation and a
-            // whole picture of traffic. Interleaving the planes instead and letting
-            // the frame writer separate the channels again is a transpose either
-            // way, so neither shape pays twice. The separated inks of a four
-            // channel file are not three channels and still take that route.
-            if layout.channels == 3 && !layout.separated {
-                let in_place = planes_in_place(&buffer, &layout, stride, height)
-                    .map_err(|error| image_error("decode", label, error))?;
-                return Ok(DecodedImage {
-                    width,
-                    height,
-                    format: info.format,
-                    transform: info.transform,
-                    pixels: Pixels::Strided {
-                        planes: layout.channels,
-                        alpha: false,
-                        buffer,
-                        row_stride: in_place.row_stride,
-                        plane_stride: in_place.plane_stride,
-                    },
-                    timings: DecodeTimings {
-                        open,
-                        metadata: std::time::Duration::ZERO,
-                        buffer: std::time::Duration::ZERO,
-                        read: read_started.elapsed(),
-                    },
-                    cicp: None,
-                });
-            }
-            // The planes arrive one after another, and a frame is interleaved.
-            // This is the step that separates a correct picture from one of the
-            // right size.
-            buffer = interleave(&buffer, &layout, stride)
-                .map_err(|error| image_error("decode", label, error))?;
+                format: info.format,
+                transform: info.transform,
+                pixels: Pixels::Strided {
+                    planes: layout.channels,
+                    alpha: false,
+                    buffer,
+                    row_stride: in_place.row_stride,
+                    plane_stride: in_place.plane_stride,
+                },
+                timings: DecodeTimings {
+                    open,
+                    metadata: std::time::Duration::ZERO,
+                    buffer: std::time::Duration::ZERO,
+                    read: read_started.elapsed(),
+                },
+                cicp: None,
+            });
         }
-        buffer
-    };
+        buffer = interleave(&buffer, &layout, stride)
+            .map_err(|error| image_error("decode", label, error))?;
+    }
     // Associated alpha has the colour multiplied into it already, and every
     // image here carries the two apart.
-    let associated = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::ExtraSamples)
-        .is_ok_and(|extra| extra.first() == Some(&1));
+    let associated = numbers(&ifd, EXTRA_SAMPLES).first() == Some(&1);
     let alpha = crate::pixel::alpha_channel(layout.color_type).is_some()
         || (layout.separated && layout.channels == 5);
     if associated && alpha {
@@ -1346,127 +1202,865 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     })
 }
 
-/// Expands a gray page of fewer than eight bits a sample to eight.
-///
-/// The pinned decoder hands such a page over **packed**: a 16x8 bilevel page
-/// arrives as sixteen bytes, one per eight pixels, where a hundred and twenty
-/// eight samples belong. `target/bench/probe-agreement.py` says so in its own
-/// words -- "the raster holds 16 samples where 128 belong" -- which is what makes
-/// this a row walk rather than a match arm in [`layout`].
-///
-/// A sample of `n` bits is widened by `value * 255 / (2**n - 1)`, which is what
-/// puts one bit at 0 or 255 rather than 0 or 1. libtiff widens the same way, and
-/// it is the only widening that leaves the two values of a bilevel page where a
-/// viewer expects them.
-///
-/// `PhotometricInterpretation` needs nothing here. The pinned decoder inverts a
-/// page that says zero is white on this path as on every other, and an earlier
-/// version of this function inverted a second time on the belief that it did
-/// not -- which `tests/fixtures/tiff-gray1-white.tiff` caught, because that
-/// fixture differs from its black-is-zero twin in this tag alone.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] when the packed buffer is shorter than the stride and
-/// the row count account for, or when the decoder hands such a page over as
-/// something other than bytes.
-fn expand_narrow(
-    result: tiff::decoder::DecodingResult,
-    bits: u8,
+/// One strip or tile table, in the order the directory lists the chunks.
+struct Chunks {
+    offsets: Vec<u64>,
+    counts: Vec<u64>,
+    tiled: bool,
+    chunk_width: u32,
+    chunk_height: u32,
+    across: u32,
+    down: u32,
+    height: u32,
+}
+
+impl Chunks {
+    fn new(ifd: &Ifd, width: u32, height: u32, samples: usize, planar: bool) -> Result<Self> {
+        let tiled = ifd.get(TILE_OFFSETS).is_some();
+        let (offsets, counts, chunk_width, chunk_height) = if tiled {
+            (
+                numbers(ifd, TILE_OFFSETS),
+                numbers(ifd, TILE_BYTE_COUNTS),
+                number(ifd, TILE_WIDTH, 0) as u32,
+                number(ifd, TILE_LENGTH, 0) as u32,
+            )
+        } else {
+            let rows = number(ifd, ROWS_PER_STRIP, u64::from(height)).max(1) as u32;
+            (
+                numbers(ifd, STRIP_OFFSETS),
+                numbers(ifd, STRIP_BYTE_COUNTS),
+                width,
+                rows.min(height).max(1),
+            )
+        };
+        // A tile is no business being far larger than its picture.
+        if chunk_width == 0
+            || chunk_height == 0
+            || chunk_width > width.saturating_mul(4).max(4096)
+            || chunk_height > height.saturating_mul(4).max(4096)
+        {
+            return Err(ImgSeqError::new(
+                "the page states chunks of an impossible size",
+            ));
+        }
+        let across = if tiled {
+            width.div_ceil(chunk_width)
+        } else {
+            1
+        };
+        let down = height.div_ceil(chunk_height);
+        let planes = if planar { samples } else { 1 };
+        let expected = u64::from(across) * u64::from(down) * planes as u64;
+        let expected = usize::try_from(expected)
+            .map_err(|_| ImgSeqError::new("the page states more chunks than fit in memory"))?;
+        if offsets.len() < expected || counts.len() < expected {
+            return Err(ImgSeqError::new(
+                "the page lists fewer chunks than it needs",
+            ));
+        }
+        Ok(Self {
+            offsets: offsets[..expected].to_vec(),
+            counts: counts[..expected].to_vec(),
+            tiled,
+            chunk_width,
+            chunk_height,
+            across,
+            down,
+            height,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    /// `(plane, x, y, stored rows, used rows, width)` for one chunk.
+    fn chunk(&self, index: usize) -> (usize, u32, u32, u32, u32, u32) {
+        let per_plane = self.across as usize * self.down as usize;
+        let plane = index / per_plane;
+        let within = index % per_plane;
+        let across = self.across as usize;
+        let x0 = (within % across) as u32 * self.chunk_width;
+        let y0 = (within / across) as u32 * self.chunk_height;
+        let used_rows = self.chunk_height.min(self.height.saturating_sub(y0));
+        let stored_rows = if self.tiled {
+            self.chunk_height
+        } else {
+            used_rows
+        };
+        (plane, x0, y0, stored_rows, used_rows, self.chunk_width)
+    }
+}
+
+/// The bytes one chunk points at.
+fn chunk_bytes<'a>(data: &'a [u8], chunks: &Chunks, index: usize, path: &Path) -> Result<&'a [u8]> {
+    let offset = usize::try_from(chunks.offsets[index])
+        .map_err(|_| image_error("decode", path, "a chunk offset does not fit in memory"))?;
+    let count = usize::try_from(chunks.counts[index])
+        .map_err(|_| image_error("decode", path, "a chunk length does not fit in memory"))?;
+    let end = offset
+        .checked_add(count)
+        .ok_or_else(|| image_error("decode", path, "a chunk runs past the end of the file"))?;
+    data.get(offset..end)
+        .ok_or_else(|| image_error("decode", path, "a chunk runs past the end of the file"))
+}
+
+/// The bytes one row of a chunk occupies at the file's sample width.
+fn row_bytes(chunk_width: u32, samples: usize, bits: u32) -> Result<usize> {
+    let bits = u64::from(chunk_width) * samples as u64 * u64::from(bits);
+    usize::try_from(bits.div_ceil(8))
+        .map_err(|_| ImgSeqError::new("a chunk row is larger than this platform can count"))
+}
+
+/// The state one chunk decoder needs, gathered so the call sites stay legible.
+struct ChunkDecoder<'a> {
+    data: &'a [u8],
+    chunks: &'a Chunks,
+    path: &'a Path,
+    compression: u16,
+    fill_order: u16,
+    options: u32,
+}
+
+impl ChunkDecoder<'_> {
+    /// One chunk's bytes after its codec, reversed for `FillOrder` if needed.
+    fn decode(&self, index: usize, limit: usize, columns: u32, rows: u32) -> Result<Vec<u8>> {
+        let mut raw = chunk_bytes(self.data, self.chunks, index, self.path)?.to_vec();
+        if self.fill_order == 2 {
+            raw.iter_mut().for_each(|byte| *byte = byte.reverse_bits());
+        }
+        let mut unpacked = if matches!(self.compression, 2..=4) {
+            let fax = tiff_codecs::Fax {
+                compression: self.compression,
+                options: self.options,
+                columns,
+            };
+            tiff_codecs::unfax(&raw, &fax, rows)
+                .ok_or_else(|| image_error("decode", self.path, "a fax chunk is cut short"))?
+        } else {
+            tiff_codecs::unpack(self.compression, &raw, limit)
+                .map_err(|error| image_error("decode", self.path, error))?
+        };
+        if unpacked.len() < limit {
+            return Err(image_error(
+                "decode",
+                self.path,
+                "a chunk holds less than the page states",
+            ));
+        }
+        unpacked.truncate(limit);
+        Ok(unpacked)
+    }
+}
+
+/// The shape one chunk's samples have, as the directory and the layout state.
+struct SampleShape {
+    row_bytes: usize,
+    bits: u32,
+    float: bool,
+    narrow: Option<u8>,
+    photometric: u16,
+    predictor: u16,
+    little: bool,
+    chunk_width: u32,
+    chunk_samples: usize,
+    out_bytes: usize,
+}
+
+/// Expands and byte-swaps one chunk's samples into the bytes a frame holds.
+fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() / shape.out_bytes.max(1) * shape.out_bytes);
+    for row in raw.chunks_exact(shape.row_bytes) {
+        match (shape.bits, shape.float) {
+            (8, false) => {
+                let count = shape.chunk_width as usize * shape.chunk_samples;
+                for &byte in &row[..count] {
+                    out.push(if shape.photometric == 0 { !byte } else { byte });
+                }
+            }
+            (16, false) => {
+                let count = shape.chunk_width as usize * shape.chunk_samples;
+                for sample in row[..count * 2].as_chunks::<2>().0 {
+                    let value = if shape.little {
+                        u16::from_le_bytes([sample[0], sample[1]])
+                    } else {
+                        u16::from_be_bytes([sample[0], sample[1]])
+                    };
+                    let value = if shape.photometric == 0 {
+                        0xffff - value
+                    } else {
+                        value
+                    };
+                    out.extend_from_slice(&value.to_ne_bytes());
+                }
+            }
+            (16, true) => {
+                // The floating point predictor already assembled a native
+                // half; without it the half is in the file's order.
+                let order_little = if shape.predictor == 3 {
+                    cfg!(target_endian = "little")
+                } else {
+                    shape.little
+                };
+                let count = shape.chunk_width as usize * shape.chunk_samples;
+                for sample in row[..count * 2].as_chunks::<2>().0 {
+                    let value = if order_little {
+                        u16::from_le_bytes([sample[0], sample[1]])
+                    } else {
+                        u16::from_be_bytes([sample[0], sample[1]])
+                    };
+                    out.extend_from_slice(&f16::from_bits(value).to_f32().to_ne_bytes());
+                }
+            }
+            (32, true) => {
+                let count = shape.chunk_width as usize * shape.chunk_samples;
+                for sample in row[..count * 4].as_chunks::<4>().0 {
+                    let value = if shape.predictor == 3 {
+                        f32::from_ne_bytes([sample[0], sample[1], sample[2], sample[3]])
+                    } else {
+                        let value = if shape.little {
+                            u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]])
+                        } else {
+                            u32::from_be_bytes([sample[0], sample[1], sample[2], sample[3]])
+                        };
+                        f32::from_bits(value)
+                    };
+                    let value = if shape.photometric == 0 {
+                        1.0 - value
+                    } else {
+                        value
+                    };
+                    out.extend_from_slice(&value.to_ne_bytes());
+                }
+            }
+            (1 | 2 | 4, false) => {
+                let bits = shape.narrow.unwrap_or(shape.bits as u8);
+                let count = shape.chunk_width as usize;
+                let mut indices = Vec::with_capacity(count);
+                unpack_row(row, count, bits, &mut indices);
+                let max = (1u16 << bits) - 1;
+                for value in indices {
+                    let wide = (value * 255 / max) as u8;
+                    out.push(if shape.photometric == 0 {
+                        255 - wide
+                    } else {
+                        wide
+                    });
+                }
+            }
+            _ => {
+                return Err(ImgSeqError::new(
+                    "the page's samples are a width this reader cannot expand",
+                ));
+            }
+        }
+    }
+    let rows = raw.len() / shape.row_bytes.max(1);
+    let expected = rows * shape.chunk_width as usize * shape.chunk_samples * shape.out_bytes;
+    if out.len() != expected {
+        return Err(ImgSeqError::new(
+            "the samples do not fill the shape the header states",
+        ));
+    }
+    Ok(out)
+}
+
+/// A raster a codec decoded for itself, already interleaved and native-endian.
+struct Raster {
     width: u32,
     height: u32,
-    row_stride: usize,
-    path: &Path,
-) -> Result<tiff::decoder::DecodingResult> {
-    use tiff::decoder::DecodingResult as D;
+    channels: usize,
+    sample_bytes: usize,
+    bytes: Vec<u8>,
+}
 
-    let D::U8(packed) = result else {
+/// Reads every strip or tile into the buffer a frame is written from.
+///
+/// The answer is `(buffer, planes, plane stride)`: one interleaved buffer for a
+/// chunky page, and one plane after another for a separate-planar one.
+fn read_samples(
+    ifd: &Ifd,
+    data: &[u8],
+    order: ByteOrder,
+    layout: &Layout,
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, usize, usize)> {
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 1).max(1) as usize;
+    let planar = number(ifd, PLANAR_CONFIGURATION, 1) == 2 && samples > 1;
+    let compression = number(ifd, COMPRESSION, 1) as u16;
+    let bits = number(ifd, BITS_PER_SAMPLE, 1) as u32;
+    let fill_order = number(ifd, FILL_ORDER, 1) as u16;
+    let predictor = number(ifd, PREDICTOR, 1) as u16;
+    let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
+    let little = order == ByteOrder::LittleEndian;
+    let chunks = Chunks::new(ifd, width, height, samples, planar)?;
+    let chunk_samples = if planar { 1 } else { samples };
+    let out_bytes = layout.sample_bytes;
+    let pixels = width as usize * height as usize;
+    let plane_bytes = pixels * out_bytes;
+    let planes = if planar { samples } else { 1 };
+    let stride = if planar { plane_bytes } else { 0 };
+    let mut buffer = vec![0u8; plane_bytes * samples];
+    let decoder = ChunkDecoder {
+        data,
+        chunks: &chunks,
+        path,
+        compression,
+        fill_order,
+        options: number(ifd, T4_OPTIONS, 0) as u32,
+    };
+
+    for index in 0..chunks.len() {
+        let (plane, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
+        let used_columns = chunk_width.min(width - x0);
+        if matches!(compression, OLD_JPEG | MODERN_JPEG | JPEG2000 | WEBP) {
+            if planar {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a planar page compressed this way is not decoded",
+                ));
+            }
+            let skip = chunk_bytes(data, &chunks, index, path)?;
+            let raster = match compression {
+                OLD_JPEG | MODERN_JPEG => jpeg_raster(ifd, skip, photometric, path)?,
+                JPEG2000 => jpeg2000_raster(skip, samples, bits, layout.float, path)?,
+                _ => {
+                    let (strip_width, strip_height, pixels) = crate::formats::webp::decode_packed(
+                        skip,
+                        samples,
+                        chunk_width.saturating_mul(stored_rows),
+                    )
+                    .map_err(|error| image_error("decode", path, error))?;
+                    Raster {
+                        width: strip_width,
+                        height: strip_height,
+                        channels: samples,
+                        sample_bytes: 1,
+                        bytes: pixels,
+                    }
+                }
+            };
+            if raster.channels != samples || raster.sample_bytes != out_bytes {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a chunk decoded to a layout the directory did not describe",
+                ));
+            }
+            if raster.width < used_columns || raster.height < used_rows {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a chunk decoded to fewer samples than the page states",
+                ));
+            }
+            let source_row = raster.width as usize * samples * out_bytes;
+            let target_row = width as usize * samples * out_bytes;
+            for row in 0..used_rows as usize {
+                let from = &raster.bytes[row * source_row..];
+                let to = (y0 as usize + row) * target_row + x0 as usize * samples * out_bytes;
+                let len = used_columns as usize * samples * out_bytes;
+                buffer[to..to + len].copy_from_slice(&from[..len]);
+            }
+            continue;
+        }
+
+        let bytes = row_bytes(chunk_width, chunk_samples, bits)?;
+        let limit = bytes.checked_mul(stored_rows as usize).ok_or_else(|| {
+            image_error(
+                "decode",
+                path,
+                "a chunk is larger than this platform can hold",
+            )
+        })?;
+        let mut raw = decoder.decode(index, limit, chunk_width, stored_rows)?;
+        if predictor != 1 {
+            if bits <= 4 {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a predictor over a sub-byte page is not one this reader undoes",
+                ));
+            }
+            let size = (bits / 8) as usize;
+            for row in raw.chunks_exact_mut(bytes) {
+                if !tiff_codecs::unpredict(row, predictor, size, chunk_samples, little) {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "the predictor is not one this reader undoes",
+                    ));
+                }
+            }
+        }
+        let converted = convert_samples(
+            &raw,
+            &SampleShape {
+                row_bytes: bytes,
+                bits,
+                float: layout.float,
+                narrow: layout.narrow,
+                photometric,
+                predictor,
+                little,
+                chunk_width,
+                chunk_samples,
+                out_bytes,
+            },
+        )
+        .map_err(|error| image_error("decode", path, error))?;
+        let source_row = chunk_width as usize * chunk_samples * out_bytes;
+        let target_row = if planar {
+            width as usize * out_bytes
+        } else {
+            width as usize * samples * out_bytes
+        };
+        let target_base = if planar { plane * plane_bytes } else { 0 };
+        for row in 0..used_rows as usize {
+            let from = &converted[row * source_row..];
+            let to = target_base
+                + (y0 as usize + row) * target_row
+                + x0 as usize * chunk_samples * out_bytes;
+            let len = used_columns as usize * chunk_samples * out_bytes;
+            buffer[to..to + len].copy_from_slice(&from[..len]);
+        }
+    }
+    Ok((buffer, planes, stride))
+}
+
+/// Decodes one jpeg strip into interleaved samples.
+fn jpeg_raster(ifd: &Ifd, strip: &[u8], photometric: u16, path: &Path) -> Result<Raster> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    use zune_jpeg::JpegDecoder;
+
+    let tables = ifd.get(JPEG_TABLES).and_then(Value::as_bytes);
+    let data = match tables {
+        // The tables end with EOI and the strip starts with SOI; either one
+        // confuses a decoder that sees both, so one of each is dropped.
+        Some(tables) if tables.len() >= 2 && strip.len() >= 2 => {
+            let mut joined = Vec::with_capacity(tables.len() - 2 + strip.len() - 2);
+            joined.extend_from_slice(&tables[..tables.len() - 2]);
+            joined.extend_from_slice(&strip[2..]);
+            joined
+        }
+        _ => strip.to_vec(),
+    };
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&data), options);
+    decoder
+        .decode_headers()
+        .map_err(|error| image_error("decode", path, error))?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| image_error("decode", path, "the jpeg states no dimensions"))?;
+    let output = match photometric {
+        // The ycbcr path asks for the samples the file holds, not rgb.
+        6 => ColorSpace::YCbCr,
+        0 | 1 => ColorSpace::Luma,
+        _ => ColorSpace::RGB,
+    };
+    decoder.set_options(decoder.options().jpeg_set_out_colorspace(output));
+    let size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| image_error("decode", path, "the jpeg is too large for this platform"))?;
+    let mut pixels = vec![0u8; size];
+    decoder
+        .decode_into(&mut pixels)
+        .map_err(|error| image_error("decode", path, error))?;
+    Ok(Raster {
+        width: width as u32,
+        height: height as u32,
+        channels: if output == ColorSpace::Luma { 1 } else { 3 },
+        sample_bytes: 1,
+        bytes: pixels,
+    })
+}
+
+/// Decodes one JPEG 2000 codestream or JP2 strip.
+fn jpeg2000_raster(
+    strip: &[u8],
+    channels: usize,
+    bits: u32,
+    float: bool,
+    path: &Path,
+) -> Result<Raster> {
+    use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image};
+
+    let settings = DecodeSettings {
+        resolve_palette_indices: false,
+        ..Default::default()
+    };
+    let image = Image::new(strip, &settings).map_err(|error| image_error("decode", path, error))?;
+    let mut context = DecoderContext::default();
+    let decoded = image
+        .decode(&mut context)
+        .map_err(|error| image_error("decode", path, error))?;
+    let components = decoded.components();
+    if components.len() != channels {
         return Err(image_error(
             "decode",
             path,
-            format!("a page of {bits} bit samples is not handed over as bytes"),
+            "a jpeg 2000 strip holds a different channel count than the page states",
+        ));
+    }
+    let depth = components[0].bit_depth();
+    if components
+        .iter()
+        .any(|component| component.bit_depth() != depth)
+    {
+        return Err(image_error(
+            "decode",
+            path,
+            "a jpeg 2000 strip mixes sample widths",
+        ));
+    }
+    let (width, height) = (image.width(), image.height());
+    let pixels = width as usize * height as usize;
+    let (sample_bytes, expected) = if float && depth == 32 {
+        (4, 32)
+    } else if depth == 16 {
+        (2, 16)
+    } else if depth == 8 {
+        (1, 8)
+    } else {
+        return Err(image_error(
+            "decode",
+            path,
+            format!("a jpeg 2000 strip of {depth} bits is not one this reader decodes"),
         ));
     };
-    let pixels = usize::try_from(width).unwrap_or(0);
-    let rows = usize::try_from(height).unwrap_or(0);
-    let per_byte = usize::from(8 / bits);
-    let row_bytes = pixels.div_ceil(per_byte).max(1).min(row_stride);
-    if packed.len() < row_bytes * rows {
-        return Err(ImgSeqError::new(format!(
-            "a page of {bits} bit samples is {} bytes where {} belong",
-            packed.len(),
-            row_bytes * rows
-        )));
+    if expected != bits {
+        return Err(image_error(
+            "decode",
+            path,
+            "a jpeg 2000 strip does not match the sample width the page states",
+        ));
     }
-    let max = (1u16 << bits) - 1;
-    let mut samples = Vec::with_capacity(pixels * rows);
-    for row in 0..rows {
-        let start = row * row_stride;
-        for pixel in 0..pixels {
-            let byte = packed[start + pixel / per_byte];
-            let offset = u32::try_from(pixel % per_byte).unwrap_or(0);
-            let shift = 8 - u32::from(bits) * (offset + 1);
-            let value = (u16::from(byte) >> shift) & max;
-            let wide = (value * 255 / max) as u8;
-            samples.push(wide);
+    if components[0].samples().len() < pixels {
+        return Err(image_error(
+            "decode",
+            path,
+            "a jpeg 2000 strip holds fewer samples than its header states",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(pixels * channels * sample_bytes);
+    for pixel in 0..pixels {
+        for component in components {
+            let value = component.samples()[pixel];
+            if float && depth == 32 {
+                bytes.extend_from_slice(&value.to_ne_bytes());
+            } else if depth == 16 {
+                let value = value.round().clamp(0.0, 65535.0) as u16;
+                bytes.extend_from_slice(&value.to_ne_bytes());
+            } else {
+                let value = value.round().clamp(0.0, 255.0) as u8;
+                bytes.push(value);
+            }
         }
     }
-    Ok(D::U8(samples))
+    Ok(Raster {
+        width,
+        height,
+        channels,
+        sample_bytes,
+        bytes,
+    })
 }
 
-/// Turns the crate samples into the native-endian bytes a frame is written
-/// from.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] when the samples are a type or a count the header did
-/// not describe, which means the reader fell back to one plane.
-fn to_bytes(
-    result: tiff::decoder::DecodingResult,
-    layout: &Layout,
-    expected: usize,
-) -> Result<Vec<u8>> {
-    use tiff::decoder::DecodingResult as D;
-    let counted = match &result {
-        D::U8(samples) => samples.len(),
-        D::U16(samples) => samples.len(),
-        D::F32(samples) => samples.len(),
-        _ => 0,
+/// The three planes of a ycbcr page, at the sampling the file states.
+fn ycbcr_planes(
+    ifd: &Ifd,
+    data: &[u8],
+    path: &Path,
+    width: u32,
+    height: u32,
+    horiz: u8,
+    vert: u8,
+) -> Result<Vec<Vec<u8>>> {
+    let compression = number(ifd, COMPRESSION, 1) as u16;
+    let chunks = Chunks::new(ifd, width, height, 3, false)?;
+    let (across, down) = (usize::from(horiz), usize::from(vert));
+    let chroma_width = width as usize / across;
+    let chroma_height = height as usize / down;
+    let mut luma = vec![0u8; width as usize * height as usize];
+    let mut blue = vec![0u8; chroma_width * chroma_height];
+    let mut red = vec![0u8; chroma_width * chroma_height];
+
+    if matches!(compression, OLD_JPEG | MODERN_JPEG) {
+        for index in 0..chunks.len() {
+            let (_, x0, y0, _, used_rows, chunk_width) = chunks.chunk(index);
+            let used_columns = chunk_width.min(width - x0);
+            let strip = chunk_bytes(data, &chunks, index, path)?;
+            let raster = jpeg_raster(ifd, strip, 6, path)?;
+            if raster.channels != 3 || raster.width < used_columns || raster.height < used_rows {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a jpeg strip decoded to fewer samples than the page states",
+                ));
+            }
+            let source_row = raster.width as usize * 3;
+            let target_row = width as usize;
+            for row in 0..used_rows as usize {
+                let y = y0 as usize + row;
+                let from = &raster.bytes[row * source_row..];
+                for column in 0..used_columns as usize {
+                    let x = x0 as usize + column;
+                    luma[y * target_row + x] = from[column * 3];
+                    blue[y * target_row + x] = from[column * 3 + 1];
+                    red[y * target_row + x] = from[column * 3 + 2];
+                }
+            }
+        }
+        return Ok(vec![luma, blue, red]);
+    }
+
+    let fill_order = number(ifd, FILL_ORDER, 1) as u16;
+    let bits = number(ifd, BITS_PER_SAMPLE, 8) as u32;
+    if bits != 8 {
+        return Err(image_error(
+            "decode",
+            path,
+            "a ycbcr page that is not eight bits a sample is not one this reader decodes",
+        ));
+    }
+    let unit = across * down + 2;
+    let decoder = ChunkDecoder {
+        data,
+        chunks: &chunks,
+        path,
+        compression,
+        fill_order,
+        options: number(ifd, T4_OPTIONS, 0) as u32,
     };
-    if counted != expected {
-        return Err(ImgSeqError::new(format!(
-            "the raster holds {counted} samples where {expected} belong, so it was read as one plane"
-        )));
+    for index in 0..chunks.len() {
+        let (_, x0, y0, stored_rows, _, chunk_width) = chunks.chunk(index);
+        if !(chunk_width as usize).is_multiple_of(across) {
+            return Err(image_error(
+                "decode",
+                path,
+                "the chunks do not hold whole chroma units",
+            ));
+        }
+        let unit_columns = (chunk_width as usize) / across;
+        let unit_rows = if chunks.tiled {
+            if !(stored_rows as usize).is_multiple_of(down) {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "the chunks do not hold whole chroma units",
+                ));
+            }
+            stored_rows as usize / down
+        } else {
+            (stored_rows as usize).div_ceil(down)
+        };
+        let row_bytes = unit_columns * unit;
+        let limit = row_bytes * unit_rows;
+        let raw = decoder.decode(index, limit, chunk_width, stored_rows)?;
+        for unit_row in 0..unit_rows {
+            let row = &raw[unit_row * row_bytes..][..row_bytes];
+            for unit_column in 0..unit_columns {
+                let unit = &row[unit_column * unit..][..unit];
+                let base_x = x0 as usize + unit_column * across;
+                let base_y = y0 as usize + unit_row * down;
+                for dy in 0..down {
+                    for dx in 0..across {
+                        let x = base_x + dx;
+                        let y = base_y + dy;
+                        if x < width as usize && y < height as usize {
+                            luma[y * width as usize + x] = unit[dy * across + dx];
+                        }
+                    }
+                }
+                let chroma_x = x0 as usize / across + unit_column;
+                let chroma_y = y0 as usize / down + unit_row;
+                if chroma_x < chroma_width && chroma_y < chroma_height {
+                    blue[chroma_y * chroma_width + chroma_x] = unit[across * down];
+                    red[chroma_y * chroma_width + chroma_x] = unit[across * down + 1];
+                }
+            }
+        }
     }
-    match (result, layout.sample_bytes, layout.float) {
-        (D::U8(samples), 1, false) => Ok(samples),
-        (D::U16(samples), 2, false) => Ok(samples
-            .into_iter()
-            .flat_map(u16::to_ne_bytes)
-            .collect::<Vec<u8>>()),
-        (D::F32(samples), 4, true) => Ok(samples
-            .into_iter()
-            .flat_map(f32::to_ne_bytes)
-            .collect::<Vec<u8>>()),
-        (other, _, _) => Err(ImgSeqError::new(format!(
-            "the raster holds samples the header did not describe: {other:?}"
-        ))),
+    Ok(vec![luma, blue, red])
+}
+
+/// One index a pixel, in row order, from the strips of a palette page.
+fn palette_indices(
+    ifd: &Ifd,
+    data: &[u8],
+    order: ByteOrder,
+    path: &Path,
+    width: u32,
+    height: u32,
+    bits: u8,
+) -> Result<Vec<u16>> {
+    let compression = number(ifd, COMPRESSION, 1) as u16;
+    if matches!(compression, OLD_JPEG | MODERN_JPEG | JPEG2000 | WEBP) {
+        return Err(image_error(
+            "decode",
+            path,
+            "a palette page compressed this way is not one this reader decodes",
+        ));
     }
+    let fill_order = number(ifd, FILL_ORDER, 1) as u16;
+    let predictor = number(ifd, PREDICTOR, 1) as u16;
+    let little = order == ByteOrder::LittleEndian;
+    let chunks = Chunks::new(ifd, width, height, 1, false)?;
+    let mut indices = vec![0u16; width as usize * height as usize];
+    let decoder = ChunkDecoder {
+        data,
+        chunks: &chunks,
+        path,
+        compression,
+        fill_order,
+        options: number(ifd, T4_OPTIONS, 0) as u32,
+    };
+    for index in 0..chunks.len() {
+        let (_, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
+        let used_columns = chunk_width.min(width - x0);
+        let chunk_row = (u64::from(chunk_width) * u64::from(bits)).div_ceil(8);
+        let chunk_row = usize::try_from(chunk_row)
+            .map_err(|_| ImgSeqError::new("a row of indices is too wide for this platform"))?;
+        let limit = chunk_row.checked_mul(stored_rows as usize).ok_or_else(|| {
+            image_error(
+                "decode",
+                path,
+                "a chunk is larger than this platform can hold",
+            )
+        })?;
+        let mut raw = decoder.decode(index, limit, chunk_width, stored_rows)?;
+        if predictor != 1 {
+            if bits != 8 {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a predictor over packed palette indices is not one this reader undoes",
+                ));
+            }
+            for row in raw.chunks_exact_mut(chunk_row) {
+                if !tiff_codecs::unpredict(row, predictor, 1, 1, little) {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "the predictor is not one this reader undoes",
+                    ));
+                }
+            }
+        }
+        let mut row_values = Vec::with_capacity(chunk_width as usize);
+        for row in 0..used_rows as usize {
+            row_values.clear();
+            unpack_row(
+                &raw[row * chunk_row..][..chunk_row],
+                chunk_width as usize,
+                bits,
+                &mut row_values,
+            );
+            let target = (y0 as usize + row) * width as usize + x0 as usize;
+            indices[target..target + used_columns as usize]
+                .copy_from_slice(&row_values[..used_columns as usize]);
+        }
+    }
+    Ok(indices)
+}
+
+/// Expands a palette page's indices into the channels a frame holds.
+fn palette_indexed(
+    ifd: &Ifd,
+    data: &[u8],
+    order: ByteOrder,
+    path: &Path,
+    width: u32,
+    height: u32,
+    bits: u8,
+) -> Result<Pixels> {
+    let indices = palette_indices(ifd, data, order, path, width, height, bits)?;
+    let indices: Vec<u8> = indices
+        .into_iter()
+        .map(|index| u8::try_from(index).expect("<= 8-bit palette index fits in u8"))
+        .collect();
+    let colour_map = numbers(ifd, COLOR_MAP);
+    let entries = 1usize << bits;
+    if colour_map.len() != 3 * entries {
+        return Err(image_error(
+            "decode",
+            path,
+            "the colour table is not three times the entries the palette states",
+        ));
+    }
+    let depth = palette_depth(bits);
+    let sample_bytes = if depth == 8 { 1 } else { 2 };
+    let shift = 16 - depth;
+    let format = if sample_bytes == 1 {
+        PaletteFormat::Rgb8
+    } else {
+        PaletteFormat::Rgb16
+    };
+    let mut table = Vec::with_capacity(entries * 3 * sample_bytes);
+    for index in 0..entries {
+        for channel in 0..3 {
+            let value = (colour_map[channel * entries + index] >> shift) as u16;
+            if sample_bytes == 1 {
+                table.push(u8::try_from(value).expect("eight bits of a sixteen bit entry"));
+            } else {
+                table.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+    }
+    let palette = Palette::new(format, table)?;
+    Ok(Pixels::Indexed { palette, indices })
+}
+
+fn palette_buffer(
+    ifd: &Ifd,
+    data: &[u8],
+    order: ByteOrder,
+    path: &Path,
+    width: u32,
+    height: u32,
+    bits: u8,
+) -> Result<Vec<u8>> {
+    let indices = palette_indices(ifd, data, order, path, width, height, bits)?;
+    let indices: Vec<u8> = indices
+        .into_iter()
+        .map(|index| u8::try_from(index).expect("<= 8-bit palette index fits in u8"))
+        .collect();
+    let colour_map = numbers(ifd, COLOR_MAP);
+    let entries = 1usize << bits;
+    if colour_map.len() != 3 * entries {
+        return Err(image_error(
+            "decode",
+            path,
+            "the colour table is not three times the entries the palette states",
+        ));
+    }
+    let depth = palette_depth(bits);
+    let sample_bytes = if depth == 8 { 1 } else { 2 };
+    let shift = 16 - depth;
+    let mut out = Vec::with_capacity(indices.len() * 3 * sample_bytes);
+    for index in &indices {
+        let index = usize::from(*index);
+        for channel in 0..3 {
+            let value = (colour_map[channel * entries + index] >> shift) as u16;
+            if sample_bytes == 1 {
+                out.push(u8::try_from(value).expect("eight bits of a sixteen bit entry"));
+            } else {
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Reorders plane-major samples into the interleaved order a frame is written
 /// from.
-///
-/// The buffer holds one plane after another, each `stride` bytes of samples in
-/// row-major order, and a frame holds the channels of one pixel together. For a
-/// three channel picture the first reads `rrr...ggg...bbb...` and the second
-/// wants `rgb rgb rgb ...`, which is a transpose of the sample grid rather than
-/// a copy.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] when a plane does not hold a whole picture, which
-/// means the stride and the header disagree.
 fn interleave(buffer: &[u8], layout: &Layout, stride: usize) -> Result<Vec<u8>> {
     let channels = layout.channels;
     let width = layout.sample_bytes;
@@ -1488,19 +2082,12 @@ fn interleave(buffer: &[u8], layout: &Layout, stride: usize) -> Result<Vec<u8>> 
     Ok(out)
 }
 
-/// The strides a separate-planar page is read with, when the decoder's buffer
-/// already holds it in that shape.
-///
-/// The stride the decoder reports is the size of one plane when the planes it
-/// laid out are contiguous, which is what makes the buffer a whole picture of
-/// planes with nothing copied out of it. This is [`interleave`]'s other half:
-/// where that one turns a plane-major buffer into an interleaved one, this one
-/// says the buffer already is the planes and the frame writer can read it.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] when a plane does not hold a whole picture, which
-/// means the stride and the header disagree.
+/// The two strides one plane-major buffer is read with.
+struct PlaneStrides {
+    row_stride: usize,
+    plane_stride: usize,
+}
+
 fn planes_in_place(
     buffer: &[u8],
     layout: &Layout,
@@ -1526,385 +2113,6 @@ fn planes_in_place(
         row_stride: stride / height,
         plane_stride: stride,
     })
-}
-
-/// The two strides one plane-major buffer is read with.
-struct PlaneStrides {
-    row_stride: usize,
-    plane_stride: usize,
-}
-
-/// Expands a palette page's indices into the channels a frame holds.
-///
-/// The indices come from the strips here because the decoder refuses this
-/// photometric before it can describe a chunk. A row of them is padded to a byte
-/// boundary, and the colormap's entries are sixteen-bit values, so a frame at
-/// eight bits takes the high byte of each -- which is what libtiff hands out and
-/// what Pillow reads from the same file -- while a frame at a wider depth keeps
-/// the whole value for the frame writer to move down.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] when the raster cannot be read or the table does not
-/// describe every entry.
-fn palette_indexed<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    data: &[u8],
-    path: &Path,
-    width: u32,
-    height: u32,
-    bits: u8,
-) -> Result<Pixels> {
-    let indices = palette_indices(decoder, data, path, width, height, bits)?;
-    let indices: Vec<u8> = indices
-        .into_iter()
-        .map(|index| u8::try_from(index).expect("<= 8-bit palette index fits in u8"))
-        .collect();
-    let colour_map = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::ColorMap)
-        .map_err(|error| image_error("decode", path, error))?;
-    let entries = 1usize << bits;
-    if colour_map.len() != 3 * entries {
-        return Err(image_error(
-            "decode",
-            path,
-            "the colour table is not three times the entries the palette states",
-        ));
-    }
-    let depth = palette_depth(bits);
-    let sample_bytes = if depth == 8 { 1 } else { 2 };
-    let shift = 16 - depth;
-    let format = if sample_bytes == 1 {
-        PaletteFormat::Rgb8
-    } else {
-        PaletteFormat::Rgb16
-    };
-    let mut table = Vec::with_capacity(entries * 3 * sample_bytes);
-    for index in 0..entries {
-        for channel in 0..3 {
-            let value = colour_map[channel * entries + index] >> shift;
-            if sample_bytes == 1 {
-                table.push(u8::try_from(value).expect("eight bits of a sixteen bit entry"));
-            } else {
-                table.extend_from_slice(&value.to_ne_bytes());
-            }
-        }
-    }
-    let palette = Palette::new(format, table)?;
-    Ok(Pixels::Indexed { palette, indices })
-}
-
-fn palette_buffer<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    data: &[u8],
-    path: &Path,
-    width: u32,
-    height: u32,
-    bits: u8,
-) -> Result<Vec<u8>> {
-    let indices = palette_indices(decoder, data, path, width, height, bits)?;
-    let indices: Vec<u8> = indices
-        .into_iter()
-        .map(|index| u8::try_from(index).expect("<= 8-bit palette index fits in u8"))
-        .collect();
-    let colour_map = decoder
-        .get_tag_u16_vec(tiff::tags::Tag::ColorMap)
-        .map_err(|error| image_error("decode", path, error))?;
-    let entries = 1usize << bits;
-    if colour_map.len() != 3 * entries {
-        return Err(image_error(
-            "decode",
-            path,
-            "the colour table is not three times the entries the palette states",
-        ));
-    }
-    let depth = palette_depth(bits);
-    let sample_bytes = if depth == 8 { 1 } else { 2 };
-    // An entry is sixteen bits and the frame names the depth it is written at,
-    // so the bits at or above that depth are the ones a frame holds.
-    let shift = 16 - depth;
-    let mut out = Vec::with_capacity(indices.len() * 3 * sample_bytes);
-    for index in &indices {
-        // An index is `bits` wide and the table is three tables of `entries`,
-        // so both reads below are inside it.
-        let index = usize::from(*index);
-        for channel in 0..3 {
-            let value = colour_map[channel * entries + index] >> shift;
-            if sample_bytes == 1 {
-                out.push(u8::try_from(value).expect("eight bits of a sixteen bit entry"));
-            } else {
-                out.extend_from_slice(&value.to_ne_bytes());
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The compression code a page states, or `1` when it states none.
-fn compression_of<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-) -> u16 {
-    decoder
-        .get_tag_unsigned::<u16>(tiff::tags::Tag::Compression)
-        .unwrap_or(1)
-}
-
-/// The compression code libtiff gives a strip that holds a webp bitstream.
-const WEBP_COMPRESSION: u16 = 50001;
-
-/// Decodes the WebP strips of a page into one interleaved buffer.
-///
-/// A strip holds a whole webp bitstream, and the crate has no reader for one: each
-/// strip is handed to the webp module's own decode here, which is the decoder
-/// the webp files already go through. The samples are the ones the uncompressed
-/// spelling of the same page holds, because the strips are read at the depth the
-/// page states.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] for a strip table that does not match the file, a
-/// strip that runs past its end, and a strip the decoder refuses.
-fn webp_buffer<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    data: &[u8],
-    path: &Path,
-    width: u32,
-    height: u32,
-    channels: usize,
-) -> Result<Vec<u8>> {
-    let offsets = tag_numbers(decoder, tiff::tags::Tag::StripOffsets, path, "decode")?;
-    let counts = tag_numbers(decoder, tiff::tags::Tag::StripByteCounts, path, "decode")?;
-    if offsets.is_empty() || offsets.len() != counts.len() {
-        return Err(image_error(
-            "decode",
-            path,
-            "the strip table does not hold one count for every offset",
-        ));
-    }
-    let rows_per_strip = decoder
-        .get_tag_unsigned::<u32>(tiff::tags::Tag::RowsPerStrip)
-        .unwrap_or(height)
-        .max(1);
-    let row = usize::try_from(width)
-        .ok()
-        .and_then(|width| width.checked_mul(channels))
-        .ok_or_else(|| image_error("decode", path, "the image row is too large"))?;
-    let rows = usize::try_from(height).unwrap_or(0);
-    let mut buffer = vec![0u8; row.saturating_mul(rows)];
-    let mut at = 0usize;
-    for (offset, count) in offsets.iter().zip(&counts) {
-        if at >= rows {
-            break;
-        }
-        let start = usize::try_from(*offset).unwrap_or(usize::MAX);
-        let end = start.saturating_add(usize::try_from(*count).unwrap_or(usize::MAX));
-        let Some(strip) = data.get(start..end) else {
-            return Err(image_error(
-                "decode",
-                path,
-                "a strip runs past the end of the file",
-            ));
-        };
-        let covered = usize::try_from(rows_per_strip)
-            .unwrap_or(rows)
-            .min(rows - at);
-        let size = row.saturating_mul(covered);
-        let Some(target) = buffer.get_mut(at * row..at * row + size) else {
-            return Err(image_error(
-                "decode",
-                path,
-                "the strips hold more rows than the image states",
-            ));
-        };
-        // A strip is decoded into a buffer of its own and its rows are copied
-        // from there, because the page's row length is this buffer's: the
-        // decoder's own row is exactly `row` bytes for the channels the page
-        // states, so the two line up sample for sample.
-        let (strip_width, strip_height, pixels) =
-            crate::formats::webp::decode_packed(strip, channels, width.saturating_mul(height))
-                .map_err(|error| image_error("decode", path, error))?;
-        if usize::try_from(strip_width).unwrap_or(usize::MAX)
-            != usize::try_from(width).unwrap_or(usize::MAX)
-        {
-            return Err(image_error(
-                "decode",
-                path,
-                "a webp strip is not the width of the page",
-            ));
-        }
-        if usize::try_from(strip_height).unwrap_or(0) < covered {
-            return Err(image_error(
-                "decode",
-                path,
-                "a webp strip holds fewer rows than the page states",
-            ));
-        }
-        for index in 0..covered {
-            let Some(source) = pixels.get(index * row..index * row + row) else {
-                return Err(image_error(
-                    "decode",
-                    path,
-                    "a webp strip is shorter than the rows it covers",
-                ));
-            };
-            target[index * row..index * row + row].copy_from_slice(source);
-        }
-        at += covered;
-    }
-    if at != rows {
-        return Err(image_error(
-            "decode",
-            path,
-            "the strips hold fewer rows than the image states",
-        ));
-    }
-    Ok(buffer)
-}
-
-/// One index a pixel, in row order, from the strips of a palette page.
-///
-/// The raster is read here rather than by the decoder, which refuses this
-/// photometric, so only an uncompressed strip is read: a compression this
-/// reader does not decode is refused rather than read as though it were not
-/// compressed. The strips are walked in the order the directory lists them and
-/// the last one is not required to be full, which is what a file whose height
-/// does not divide by its rows a strip states looks like.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] for a compressed or tiled palette, a strip that runs
-/// past the end of the file, and a raster with fewer rows than the image states.
-fn palette_indices<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    data: &[u8],
-    path: &Path,
-    width: u32,
-    height: u32,
-    bits: u8,
-) -> Result<Vec<u16>> {
-    // Plain strips are read here; anything compressed or tiled is the crate's.
-    if compression_of(decoder) != 1
-        || decoder
-            .find_tag(tiff::tags::Tag::TileOffsets)
-            .is_ok_and(|tag| tag.is_some())
-    {
-        let page = decoder.ifd_pointer().map(|pointer| pointer.0);
-        return packed_indices(data, page, path, width, height, bits);
-    }
-    let offsets = tag_numbers(decoder, tiff::tags::Tag::StripOffsets, path, "decode")?;
-    let counts = tag_numbers(decoder, tiff::tags::Tag::StripByteCounts, path, "decode")?;
-    if offsets.is_empty() || offsets.len() != counts.len() {
-        return Err(image_error(
-            "decode",
-            path,
-            "the strip table does not hold one count for every offset",
-        ));
-    }
-    let rows_per_strip = decoder
-        .get_tag_unsigned::<u32>(tiff::tags::Tag::RowsPerStrip)
-        .unwrap_or(height)
-        .max(1) as usize;
-    // A row of indices is padded to a byte boundary, however narrow an index is.
-    let row_bits = (width as usize)
-        .checked_mul(usize::from(bits))
-        .ok_or_else(|| {
-            image_error(
-                "decode",
-                path,
-                "a row of indices is wider than this platform can count",
-            )
-        })?;
-    let row_bytes = row_bits.div_ceil(8);
-    let mut indices = Vec::new();
-    let mut row = 0usize;
-    for (offset, count) in offsets.iter().zip(&counts) {
-        if row >= height as usize {
-            break;
-        }
-        let offset = usize::try_from(*offset).unwrap_or(usize::MAX);
-        let count = usize::try_from(*count).unwrap_or(usize::MAX);
-        let strip = data
-            .get(offset..offset.saturating_add(count))
-            .ok_or_else(|| image_error("decode", path, "a strip runs past the end of the file"))?;
-        let rows = rows_per_strip.min(height as usize - row);
-        let needed = rows.checked_mul(row_bytes).ok_or_else(|| {
-            image_error(
-                "decode",
-                path,
-                "a strip is larger than this platform can count",
-            )
-        })?;
-        if strip.len() < needed {
-            return Err(image_error(
-                "decode",
-                path,
-                "a strip holds fewer rows than the directory says it covers",
-            ));
-        }
-        for inside in 0..rows {
-            let start = inside * row_bytes;
-            unpack_row(
-                &strip[start..start + row_bytes],
-                width as usize,
-                bits,
-                &mut indices,
-            );
-            row += 1;
-        }
-    }
-    if row < height as usize {
-        return Err(image_error(
-            "decode",
-            path,
-            "the strips hold fewer rows than the image states",
-        ));
-    }
-    Ok(indices)
-}
-
-/// Appends one row of packed indices, most significant bit first.
-///
-/// An index narrower than a byte is packed into the bits above the one before
-/// it and the row is padded to a byte boundary, which is the order the
-/// specification gives a one bit fax. The caller sized the row to hold every
-/// index, so the reads below are inside it and a row that was shorter would read
-/// as zero rather than panicking.
-/// The indices of a palette page the crate has to unpack. It reads no palettes,
-/// but they are stored exactly as gray is, so it is given a copy of the file in
-/// which this page calls itself gray.
-fn packed_indices(
-    data: &[u8],
-    page: Option<u64>,
-    path: &Path,
-    width: u32,
-    height: u32,
-    bits: u8,
-) -> Result<Vec<u16>> {
-    let gray = page
-        .and_then(|page| super::tiff_plain::as_gray(data, page))
-        .ok_or_else(|| image_error("decode", path, "the palette page cannot be rewritten"))?;
-    let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(gray))
-        .map_err(|error| image_error("decode", path, error))?;
-    let tiff::decoder::DecodingResult::U8(packed) = decoder
-        .read_image()
-        .map_err(|error| image_error("decode", path, error))?
-    else {
-        return Err(image_error("decode", path, "the indices are not bytes"));
-    };
-    // A row of indices is padded to a byte boundary.
-    let row_bytes = (width as usize * usize::from(bits)).div_ceil(8);
-    if row_bytes == 0 || packed.len() != row_bytes * height as usize {
-        return Err(image_error(
-            "decode",
-            path,
-            "the page holds a different number of indices than it states",
-        ));
-    }
-    let mut indices = Vec::new();
-    for row in packed.chunks_exact(row_bytes) {
-        unpack_row(row, width as usize, bits, &mut indices);
-    }
-    Ok(indices)
 }
 
 /// Divides the colour of every pixel by its alpha, the last channel. Where there
@@ -1960,192 +2168,7 @@ fn unpack_row(row: &[u8], width: usize, bits: u8, out: &mut Vec<u16>) {
     }
 }
 
-/// The three planes of a jpeg-compressed ycbcr page.
-///
-/// The crate decodes the strip's jpeg and hands back interleaved ycbcr at full
-/// resolution: the sampling the page states is the encoder's, and the samples this
-/// reader gets have already been upsampled, which is why the format the probe
-/// records for such a page is one sample a pixel.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] when the strip does not decode or does not hold three
-/// eight bit samples for every pixel the directory states.
-fn jpeg_ycbcr_planes<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    path: &Path,
-    width: u32,
-    height: u32,
-) -> Result<Vec<Vec<u8>>> {
-    let image = decoder
-        .read_image()
-        .map_err(|error| image_error("decode", path, error))?;
-    let tiff::decoder::DecodingResult::U8(samples) = image else {
-        return Err(image_error(
-            "decode",
-            path,
-            "a jpeg ycbcr page did not decode to eight bit samples",
-        ));
-    };
-    let pixels = usize::try_from(width)
-        .ok()
-        .and_then(|width| width.checked_mul(usize::try_from(height).ok()?))
-        .ok_or_else(|| image_error("decode", path, "the image is too large to decode"))?;
-    if samples.len() < pixels.saturating_mul(3) {
-        return Err(image_error(
-            "decode",
-            path,
-            "a jpeg ycbcr page holds fewer samples than its directory states",
-        ));
-    }
-    let mut planes: Vec<Vec<u8>> = (0..3).map(|_| Vec::with_capacity(pixels)).collect();
-    for pixel in samples.as_chunks::<3>().0.iter().take(pixels) {
-        for (plane, value) in planes.iter_mut().zip(*pixel) {
-            plane.push(value);
-        }
-    }
-    Ok(planes)
-}
-
-/// The three planes of a ycbcr page, at the sampling the file states.
-///
-/// A coding unit holds every luma sample it covers and then one chroma pair.
-/// The units of one unit row are walked left to right, and a unit that hangs off
-/// the right or bottom edge of the picture holds samples with no pixel to land in
-/// which are read and dropped rather than written out of a plane. The chroma
-/// planes are one horizontal factor and one vertical factor smaller than the luma
-/// one, one horizontal factor and one vertical factor down, which is the size a
-/// subsampled VapourSynth format gives a plane.
-///
-/// The raster is read here because the decoder refuses this shape of page, so
-/// only an uncompressed strip is read: a compression this reader does not decode
-/// is refused rather than read as though it were not compressed.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] for a compressed page, a strip that runs past the end
-/// of the file, and a raster with fewer unit rows than the image states.
-fn ycbcr_planes<R: std::io::Read + std::io::Seek>(
-    decoder: &mut tiff::decoder::Decoder<R>,
-    data: &[u8],
-    path: &Path,
-    width: u32,
-    height: u32,
-    horiz: u8,
-    vert: u8,
-) -> Result<Vec<Vec<u8>>> {
-    // A jpeg strip is not a raster this reader can walk: the crate decodes it and
-    // hands back interleaved ycbcr, so that is where its planes come from.
-    if matches!(compression_of(decoder), 6 | 7) {
-        return jpeg_ycbcr_planes(decoder, path, width, height);
-    }
-    let offsets = tag_numbers(decoder, tiff::tags::Tag::StripOffsets, path, "decode")?;
-    let counts = tag_numbers(decoder, tiff::tags::Tag::StripByteCounts, path, "decode")?;
-    if offsets.is_empty() || offsets.len() != counts.len() {
-        return Err(image_error(
-            "decode",
-            path,
-            "the strip table does not hold one count for every offset",
-        ));
-    }
-    let rows_per_strip = decoder
-        .get_tag_unsigned::<u32>(tiff::tags::Tag::RowsPerStrip)
-        .unwrap_or(height)
-        .max(1) as usize;
-    let (picture_width, picture_height) = (width as usize, height as usize);
-    let (across, down) = (usize::from(horiz), usize::from(vert));
-    // The chroma planes are the picture divided down, which is what a subsampled
-    // VapourSynth format names, and the caller refuses a picture that is not a
-    // whole number of units so the two are the same size. A unit is `across *
-    // down` luma samples and a chroma pair, and every sample is one byte, so a
-    // unit row is already a whole number of bytes and needs no padding.
-    let chroma_width = picture_width.div_ceil(across);
-    let chroma_height = picture_height.div_ceil(down);
-    let unit = across * down + 2;
-    let rows_of_units = picture_height.div_ceil(down);
-    let unit_row_bytes = picture_width.div_ceil(across) * unit;
-    let mut luma = vec![0u8; picture_width * picture_height];
-    let mut blue = vec![0u8; chroma_width * chroma_height];
-    let mut red = vec![0u8; chroma_width * chroma_height];
-    let mut picture_row = 0usize;
-    let mut unit_row = 0usize;
-    for (offset, count) in offsets.iter().zip(&counts) {
-        if unit_row >= rows_of_units {
-            break;
-        }
-        let offset = usize::try_from(*offset).unwrap_or(usize::MAX);
-        let count = usize::try_from(*count).unwrap_or(usize::MAX);
-        let strip = data
-            .get(offset..offset.saturating_add(count))
-            .ok_or_else(|| image_error("decode", path, "a strip runs past the end of the file"))?;
-        let rows = rows_per_strip.min(picture_height - picture_row);
-        let units = rows.div_ceil(down).min(rows_of_units - unit_row);
-        let needed = units.checked_mul(unit_row_bytes).ok_or_else(|| {
-            image_error(
-                "decode",
-                path,
-                "a strip is larger than this platform can count",
-            )
-        })?;
-        if strip.len() < needed {
-            return Err(image_error(
-                "decode",
-                path,
-                "a strip holds fewer rows than the directory says it covers",
-            ));
-        }
-        let mut at = 0usize;
-        for _ in 0..units {
-            let top = unit_row * down;
-            for unit_x in 0..picture_width.div_ceil(across) {
-                let x0 = unit_x * across;
-                for dy in 0..down {
-                    for dx in 0..across {
-                        let sample = strip.get(at).copied().unwrap_or(0);
-                        at += 1;
-                        let (x, y) = (x0 + dx, top + dy);
-                        if x < picture_width && y < picture_height {
-                            luma[y * picture_width + x] = sample;
-                        }
-                    }
-                }
-                for plane in [&mut blue, &mut red] {
-                    let sample = strip.get(at).copied().unwrap_or(0);
-                    at += 1;
-                    let (x, y) = (unit_x, unit_row);
-                    if x < chroma_width && y < chroma_height {
-                        plane[y * chroma_width + x] = sample;
-                    }
-                }
-            }
-            unit_row += 1;
-            if unit_row >= rows_of_units {
-                break;
-            }
-        }
-        picture_row += rows;
-    }
-    if unit_row < rows_of_units {
-        return Err(image_error(
-            "decode",
-            path,
-            "the strips hold fewer rows than the image states",
-        ));
-    }
-    Ok(vec![luma, blue, red])
-}
-
 /// One rgb frame from a ycbcr page whose matrix no VapourSynth code names.
-///
-/// The coefficients a page states are the pair of equations its samples are
-/// defined by, and the arithmetic below is the one libtiff uses: `tiff2rgba` on
-/// the same files reproduces it sample for sample, at all three samplings and for
-/// the coefficients of both named matrices alike. That is what says this is the
-/// format's own conversion rather than one that merely looks reasonable.
-///
-/// The chroma planes are smaller than the luma one, so every pixel of a unit
-/// takes that unit's chroma sample: the planes are widened by repeating a sample,
-/// which is also what libtiff does for these pages.
 fn ycbcr_to_rgb(
     planes: &[Vec<u8>],
     width: usize,
@@ -2160,8 +2183,6 @@ fn ycbcr_to_rgb(
             fraction(*green, *green_den),
             fraction(*blue, *blue_den),
         ),
-        // The caller converts only a page whose coefficients it could read, and
-        // a page that states none is bt.601, the specification's default.
         _ => (0.299, 0.587, 0.114),
     };
     let chroma_width = width.div_ceil(horiz);
@@ -2173,8 +2194,6 @@ fn ycbcr_to_rgb(
             let at = (y / vert).min(chroma_height - 1) * chroma_width
                 + (x / horiz).min(chroma_width - 1);
             let level = f64::from(luma[y * width + x]);
-            // The two chroma channels are centred on the middle of their range,
-            // which is what a luma of the same value means: no colour at all.
             let cb = f64::from(blue[at]) - 128.0;
             let cr = f64::from(red[at]) - 128.0;
             let r = level + (2.0 - 2.0 * red_k) * cr;
@@ -2190,11 +2209,6 @@ fn ycbcr_to_rgb(
     out
 }
 
-/// One channel computed from a ycbcr page, as the byte a frame holds.
-///
-/// The value is rounded to the nearest byte and held at either end of the range
-/// rather than wrapped, which is what libtiff's tables do: a channel computed
-/// past white is white rather than black.
 fn nearest_byte(value: f64) -> u8 {
     let rounded = value.round();
     if rounded <= 0.0 {
@@ -2207,17 +2221,6 @@ fn nearest_byte(value: f64) -> u8 {
 }
 
 /// Writes separated ink samples as the channels a frame holds.
-///
-/// This is the conversion the reader this tree replaced made, in the same `f32`
-/// arithmetic and with the same truncation, so a cmyk tiff that was read before
-/// that reader went reads the same now: `channel = (maximum - ink) * (maximum -
-/// k) / maximum`, where zero is paper and the maximum is all of the ink. A fifth
-/// sample is the alpha channel, which is a plane of its own and is copied rather
-/// than converted.
-///
-/// # Errors
-///
-/// Returns [`ImgSeqError`] when the buffer does not hold whole pixels.
 fn inks_to_channels(buffer: &[u8], layout: &Layout) -> Result<Vec<u8>> {
     let cmyk_type = match (layout.sample_bytes, layout.channels) {
         (1, 5) => ColorType::Cmyka8,
@@ -2232,7 +2235,6 @@ fn inks_to_channels(buffer: &[u8], layout: &Layout) -> Result<Vec<u8>> {
     };
     Ok(cmyk_to_rgb_interleaved(cmyk_type, buffer)?.1)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3154,5 +3156,42 @@ mod tests {
         // wrong row stride lands.
         let last = (37 * 23 - 1) * 3;
         assert_eq!(&buffer[last..last + 3], [112, 196, 0], "the last pixel");
+    }
+
+    /// A jpeg 2000 strip is a raw codestream, not a JP2 file: `hayro-jpeg2000`
+    /// reads both, and the samples come back in the file's own 8 bit layout.
+    #[test]
+    fn a_jpeg2000_strip_is_decoded() {
+        let info = image_info_at(&fixture("tiff-j2k-rgb8.tiff"), true, None)
+            .expect("a jpeg 2000 tiff is ours")
+            .expect("the fixture is taken over");
+        assert_eq!((info.width, info.height), (16, 8));
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let picture = read("tiff-j2k-rgb8.tiff");
+        assert_eq!(&picture[..3], [0, 0, 0], "the first pixel");
+        assert_eq!(&picture[3..6], [16, 0, 8], "the second pixel");
+        let last = (16 * 7 + 15) * 3;
+        assert_eq!(&picture[last..last + 3], [240, 224, 176], "the last pixel");
+    }
+
+    /// The sixteen bit branch: the codestream's components arrive as floats and
+    /// are written back at the width the directory states.
+    #[test]
+    fn a_sixteen_bit_jpeg2000_strip_is_decoded() {
+        let info = image_info_at(&fixture("tiff-j2k-gray16.tiff"), true, None)
+            .expect("a jpeg 2000 tiff is ours")
+            .expect("the fixture is taken over");
+        assert_eq!((info.width, info.height), (16, 8));
+        assert_eq!(info.format, PixelFormat::Gray16);
+        let picture = read("tiff-j2k-gray16.tiff");
+        let samples: Vec<u16> = picture
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| u16::from_ne_bytes(*sample))
+            .collect();
+        assert_eq!(&samples[..3], [0, 257, 514]);
+        assert_eq!(samples[16], 4112);
+        assert_eq!(samples[16 * 8 - 1], 32639);
     }
 }
