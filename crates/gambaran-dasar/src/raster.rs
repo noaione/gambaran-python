@@ -21,7 +21,9 @@ use crate::{
 /// An interleaved picture.
 ///
 /// Samples are bytes at 8 bits, native endian words from 9 to 16 bits with the
-/// value in the low bits, and native endian `f32` when `float` is set.
+/// value in the low bits, native endian `i16` when `signed` is set at 16 bits,
+/// native endian `u32` or `i32` at 32 bits when `float` is clear, and native
+/// endian `f32` when `float` is set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Raster {
     pub width: u32,
@@ -30,6 +32,8 @@ pub struct Raster {
     pub channels: usize,
     pub bit_depth: u8,
     pub float: bool,
+    /// Whether the integer samples are signed.
+    pub signed: bool,
     pub data: Vec<u8>,
 }
 
@@ -72,7 +76,8 @@ impl Picture {
                 height,
                 channels,
                 bit_depth: depth,
-                float: false,
+                float: decoded.format.sample_type() == SampleType::Float,
+                signed: decoded.format.sample_type() == SampleType::Signed,
                 data,
             })
         };
@@ -177,6 +182,18 @@ fn buffer(size: usize) -> Result<Vec<u8>> {
 type Planes = (Vec<Vec<u8>>, Option<Vec<u8>>);
 
 impl Raster {
+    /// How the samples are stored.
+    #[must_use]
+    pub const fn sample(&self) -> SampleType {
+        if self.float {
+            SampleType::Float
+        } else if self.signed {
+            SampleType::Signed
+        } else {
+            SampleType::Integer
+        }
+    }
+
     /// # Errors
     ///
     /// Returns [`ImgSeqError`] when a streaming decode fails, or the pixels do
@@ -223,6 +240,7 @@ impl Raster {
             channels,
             bit_depth: format.bits_per_sample() as u8,
             float: format.sample_type() == SampleType::Float,
+            signed: format.sample_type() == SampleType::Signed,
             data,
         };
         raster.transformed(transform)

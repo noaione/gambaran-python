@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gambaran_dasar::{
     error::{ImgSeqError, Result},
+    pixel::SampleType,
     raster::Raster,
 };
 use pic_scale::{
@@ -12,8 +13,8 @@ use pic_scale::{
 
 use crate::{
     convert::{
-        Layout, Space, Target, convert, load_into, raster_of, reserve, sample_bytes, store_into,
-        white,
+        Layout, Space, Target, convert, load_into, raster_of, raster_with, reserve, sample_bytes,
+        store_into, top,
     },
     fixed,
     kernels::Filter,
@@ -449,13 +450,9 @@ pub(crate) fn separable_float(
 ) -> Result<Raster> {
     let channels = raster.channels;
     let (width, height) = (raster.width as usize, raster.height as usize);
-    let opaque = if raster.float {
-        1.0
-    } else {
-        white(raster.bit_depth)
-    };
+    let opaque = top(raster.sample(), raster.bit_depth);
     let mut values = Vec::with_capacity(raster.data.len() / sample_bytes(raster.bit_depth) + PAD);
-    load_into(&raster.data, raster.bit_depth, &mut values);
+    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
     // Premultiplied, so colour under transparent pixels does not bleed out.
     let scale = opaque.recip();
     if alpha {
@@ -497,8 +494,20 @@ pub(crate) fn separable_float(
         });
     }
     let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
-    store_into(raster.bit_depth, out.into_iter(), &mut data);
-    Ok(raster_of(to.0, to.1, channels, raster.bit_depth, data))
+    store_into(
+        raster.bit_depth,
+        raster.sample(),
+        out.into_iter(),
+        &mut data,
+    );
+    Ok(raster_with(
+        to.0,
+        to.1,
+        channels,
+        raster.bit_depth,
+        raster.sample(),
+        data,
+    ))
 }
 
 /// One to four interleaved channels; `alpha` says the last one is coverage.
@@ -534,8 +543,8 @@ fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Res
         ThreadingPolicy::Single
     });
     let depth = raster.bit_depth;
-    let data = match sample_bytes(depth) {
-        1 => {
+    let data = match (sample_bytes(depth), raster.sample()) {
+        (1, _) => {
             let input = raster.data.as_slice();
             match raster.channels {
                 1 => run(
@@ -568,7 +577,7 @@ fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Res
                 ),
             }?
         }
-        2 => {
+        (2, SampleType::Integer) => {
             let input: Vec<u16> = raster
                 .data
                 .as_chunks::<2>()
@@ -609,9 +618,9 @@ fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Res
             }?;
             out.iter().flat_map(|v| v.to_ne_bytes()).collect()
         }
-        _ => {
+        (_, _) => {
             let mut input = Vec::new();
-            load_into(&raster.data, 32, &mut input);
+            load_into(&raster.data, depth, raster.sample(), &mut input);
             let out = match raster.channels {
                 1 => run(
                     scaler.plan_planar_resampling_f32(source, target),
@@ -642,10 +651,19 @@ fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Res
                     depth,
                 ),
             }?;
-            out.iter().flat_map(|v| v.to_ne_bytes()).collect()
+            let mut data = Vec::new();
+            store_into(depth, raster.sample(), out.into_iter(), &mut data);
+            data
         }
     };
-    Ok(raster_of(to.0, to.1, raster.channels, depth, data))
+    Ok(raster_with(
+        to.0,
+        to.1,
+        raster.channels,
+        depth,
+        raster.sample(),
+        data,
+    ))
 }
 
 /// The transfer curve linear filtering goes through, by H.273 code.
@@ -730,13 +748,14 @@ fn linear(
     if matches!(curve, Curve::Linear) {
         return packed(raster, to, alpha, options);
     }
+    if raster.sample() == SampleType::Signed
+        || (raster.sample() == SampleType::Integer && raster.bit_depth > 16)
+    {
+        return packed(raster, to, alpha, options);
+    }
     let channels = raster.channels;
     let colour = channels - usize::from(alpha);
-    let top = if raster.float {
-        1.0
-    } else {
-        white(raster.bit_depth)
-    };
+    let top = top(raster.sample(), raster.bit_depth);
     // Integers have few enough values to look up.
     let table: Vec<f32> = if raster.float {
         Vec::new()
@@ -746,7 +765,7 @@ fn linear(
             .collect()
     };
     let mut values = Vec::new();
-    load_into(&raster.data, raster.bit_depth, &mut values);
+    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
     for pixel in values.chunks_exact_mut(channels) {
         for (index, value) in pixel.iter_mut().enumerate() {
             *value = if index < colour && raster.float {
@@ -762,7 +781,7 @@ fn linear(
     let light = raster_of(raster.width, raster.height, channels, 32, data);
     let resized = packed(&light, to, alpha, options)?;
     let mut values = Vec::new();
-    load_into(&resized.data, 32, &mut values);
+    load_into(&resized.data, 32, SampleType::Float, &mut values);
     for pixel in values.chunks_exact_mut(channels) {
         for (index, value) in pixel.iter_mut().enumerate() {
             if index < colour && raster.float {
@@ -774,8 +793,20 @@ fn linear(
         }
     }
     let mut data = reserve(values.len() * sample_bytes(raster.bit_depth))?;
-    store_into(raster.bit_depth, values.into_iter(), &mut data);
-    Ok(raster_of(to.0, to.1, channels, raster.bit_depth, data))
+    store_into(
+        raster.bit_depth,
+        raster.sample(),
+        values.into_iter(),
+        &mut data,
+    );
+    Ok(raster_with(
+        to.0,
+        to.1,
+        channels,
+        raster.bit_depth,
+        raster.sample(),
+        data,
+    ))
 }
 
 /// Five channels, which no plan takes: one channel at a time.
@@ -827,6 +858,7 @@ fn linear_yuv(
         space: Some(Space::Yuv),
         alpha: Some(layout.alpha),
         depth: Some(layout.depth),
+        sample: Some(SampleType::Integer),
         sub: Some(layout.sub),
         // Zero says the planes are already RGB, which has no matrix to restore.
         matrix: layout.cicp.map(|c| c.matrix).filter(|&matrix| matrix != 0),
@@ -918,7 +950,14 @@ pub fn centre(raster: &Raster, size: (u32, u32)) -> Raster {
         .flat_map(|line| &line[left..left + size.0 as usize * pixel])
         .copied()
         .collect();
-    raster_of(size.0, size.1, raster.channels, raster.bit_depth, data)
+    raster_with(
+        size.0,
+        size.1,
+        raster.channels,
+        raster.bit_depth,
+        raster.sample(),
+        data,
+    )
 }
 
 #[cfg(test)]

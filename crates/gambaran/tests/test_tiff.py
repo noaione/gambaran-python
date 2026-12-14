@@ -84,6 +84,35 @@ def test_half_floats_are_widened():
     np.testing.assert_allclose(np.asarray(image), full, atol=1e-3)
 
 
-def test_signed_samples_are_refused_at_open():
-    with pytest.raises(gambaran.DecodeError, match="signed"):
-        gambaran.open(FIXTURES / "tiff-signed.tiff")
+def test_signed_samples_open_as_a_signed_gray_mode():
+    image = gambaran.open(FIXTURES / "tiff-signed.tiff")
+    assert (image.mode, image.bit_depth) == ("I;16S", 16)
+    values = np.asarray(image)
+    assert values.dtype == np.int16
+    assert values.shape == (image.height, image.width)
+
+
+@pytest.mark.parametrize(
+    ("name", "mode", "dtype", "first"),
+    [
+        ("tiff-signed16-neg.tiff", "I;16S", np.int16, [-1000, -700, -400, -100, 200, 500, 800, 1100]),
+        (
+            "tiff-gray32.tiff",
+            "I;32",
+            np.uint32,
+            [0, 500_000_000, 1_000_000_000, 1_500_000_000, 2_000_000_000, 2_500_000_000, 3_000_000_000, 3_500_000_000],
+        ),
+        (
+            "tiff-gray32s.tiff",
+            "I;32S",
+            np.int32,
+            [-1_000_000_000, -800_000_000, -600_000_000, -400_000_000, -200_000_000, 0, 200_000_000, 400_000_000],
+        ),
+    ],
+)
+def test_integer_sample_pages(name: str, mode: str, dtype: type, first: list[int]):
+    image = gambaran.open(FIXTURES / name)
+    assert (image.mode, image.bit_depth) == (mode, np.dtype(dtype).itemsize * 8)
+    values = np.asarray(image)
+    assert values.dtype == dtype
+    assert values[0].tolist() == first

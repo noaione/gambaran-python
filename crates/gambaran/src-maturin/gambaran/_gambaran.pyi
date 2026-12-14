@@ -165,7 +165,24 @@ Intent = Literal["perceptual", "relative", "saturation", "absolute"]
 Interpolation = Literal["linear", "tetrahedral", "pyramid", "prism"]
 
 # Pixel modes supported by `from_array`, `new`, and `merge` (YUV is created via `Image.convert`).
-Mode = Literal["L", "LA", "F", "RGB", "RGBA", "P", "CMYK", "CMYKA", "LAB", "LABA", "XYZ", "XYZA"]
+Mode = Literal[
+    "L",
+    "I;16",
+    "I;16S",
+    "I;32",
+    "I;32S",
+    "F",
+    "LA",
+    "RGB",
+    "RGBA",
+    "P",
+    "CMYK",
+    "CMYKA",
+    "LAB",
+    "LABA",
+    "XYZ",
+    "XYZA",
+]
 
 # A scalar fills all colour channels (leaving alpha opaque, if present), or a
 # sequence gives each colour channel (and optionally alpha) in sample units
@@ -662,18 +679,41 @@ class Image(Buffer):
     @property
     def mode(
         self,
-    ) -> Literal["L", "LA", "F", "RGB", "RGBA", "P", "CMYK", "CMYKA", "YUV", "YUVA", "LAB", "LABA", "XYZ", "XYZA"]:
+    ) -> Literal[
+        "L",
+        "I;16",
+        "I;16S",
+        "I;32",
+        "I;32S",
+        "F",
+        "LA",
+        "RGB",
+        "RGBA",
+        "P",
+        "CMYK",
+        "CMYKA",
+        "YUV",
+        "YUVA",
+        "LAB",
+        "LABA",
+        "XYZ",
+        "XYZA",
+    ]:
         """Pixel mode string.
 
         Returns
         -------
         :class:`str`
-            One of ``"L"``, ``"LA"``, ``"F"``, ``"RGB"``, ``"RGBA"``, ``"P"``,
-            ``"CMYK"``, ``"CMYKA"``, ``"YUV"``, ``"YUVA"``, ``"LAB"``,
-            ``"LABA"``, ``"XYZ"``, ``"XYZA"``.
+            One of ``"L"``, ``"I;16"``, ``"I;16S"``, ``"I;32"``, ``"I;32S"``,
+            ``"F"``, ``"LA"``, ``"RGB"``, ``"RGBA"``, ``"P"``, ``"CMYK"``,
+            ``"CMYKA"``, ``"YUV"``, ``"YUVA"``, ``"LAB"``, ``"LABA"``,
+            ``"XYZ"``, ``"XYZA"``.
 
         Notes
         -----
+        - ``"L"`` is 8-bit unsigned grayscale; ``"I;16"``, ``"I;16S"``,
+          ``"I;32"`` and ``"I;32S"`` are the 16 and 32-bit signed and unsigned
+          integer gray modes. ``bit_depth`` reports the width either way.
         - ``"F"`` is 32-bit float grayscale; float RGB/RGBA/CMYK keep ``"RGB"``,
           ``"RGBA"``, ``"CMYK"``, ``"CMYKA"`` with ``bit_depth == 32`` and
           ``is_float == True``.
@@ -1859,7 +1899,25 @@ class Image(Buffer):
 
     def convert(
         self,
-        mode: Literal["L", "LA", "F", "RGB", "RGBA", "CMYK", "CMYKA", "LAB", "LABA", "XYZ", "XYZA", "YUV", "YUVA"]
+        mode: Literal[
+            "L",
+            "I;16",
+            "I;16S",
+            "I;32",
+            "I;32S",
+            "F",
+            "LA",
+            "RGB",
+            "RGBA",
+            "CMYK",
+            "CMYKA",
+            "LAB",
+            "LABA",
+            "XYZ",
+            "XYZA",
+            "YUV",
+            "YUVA",
+        ]
         | None = None,
         *,
         bit_depth: Literal[8, 10, 12, 16, 32] | None = None,
@@ -1870,15 +1928,17 @@ class Image(Buffer):
     ) -> Image:
         """Convert pixel mode, bit depth, and/or YUV layout.
 
-        With ``mode=None``, keeps gray as gray (``"L"``/``"LA"``/``"F"``) and
-        converts anything else to ``"RGB"``/``"RGBA"``. Unspecified options are
-        inherited from the source image.
+        With ``mode=None``, keeps gray as gray (``"L"``/``"I;16"``/
+        ``"I;16S"``/``"I;32"``/``"I;32S"``/``"LA"``/``"F"``) and converts
+        anything else to ``"RGB"``/``"RGBA"``. Unspecified options are inherited
+        from the source image.
 
         Parameters
         ----------
         mode: Optional[str]
-            Target mode: ``"L"``, ``"LA"``, ``"F"``, ``"RGB"``, ``"RGBA"``,
-            ``"CMYK"``, ``"CMYKA"``, ``"YUV"``, or ``"YUVA"``. ``"LAB(A)"`` and
+            Target mode: ``"L"``, ``"I;16"``, ``"I;16S"``, ``"I;32"``,
+            ``"I;32S"``, ``"F"``, ``"LA"``, ``"RGB"``, ``"RGBA"``, ``"CMYK"``,
+            ``"CMYKA"``, ``"YUV"``, or ``"YUVA"``. ``"LAB(A)"`` and
             ``"XYZ(A)"`` only change the depth or alpha of an image already in
             that space.
         bit_depth: Optional[Literal[8, 10, 12, 16, 32]]
@@ -2148,10 +2208,12 @@ def from_array(
     Parameters
     ----------
     array: Buffer
-        2D or 3D buffer of ``uint8``, ``uint16``, or ``float32`` samples.
+        2D or 3D buffer of ``uint8``, ``uint16``, ``int16``, ``uint32``,
+        ``int32`` or ``float32`` samples.
     mode: Optional[Mode]
-        Pixel mode. When omitted, inferred from channel count as ``"L"`` (or
-        ``"F"`` for float), ``"LA"``, ``"RGB"``, or ``"RGBA"``.
+        Pixel mode. When omitted, inferred from the channel count and dtype as
+        ``"L"``/``"I;16"``/``"I;16S"``/``"I;32"``/``"I;32S"``/``"F"`` (one
+        channel), ``"LA"``, ``"RGB"``, or ``"RGBA"``.
     bit_depth: Optional[Literal[8, 10, 12, 16, 32]]
         Explicit bit depth (``10`` or ``12`` for ``uint16`` holding low-bit samples).
     palette: Optional[Buffer]
@@ -2170,8 +2232,8 @@ def from_array(
     Raises
     ------
     TypeError
-        ``array`` or ``palette`` is not a ``uint8``, ``uint16``, or ``float32``
-        :class:`Buffer`.
+        ``array`` or ``palette`` is not a ``uint8``, ``uint16``, ``int16``,
+        ``uint32``, ``int32`` or ``float32`` :class:`Buffer`.
     ValueError
         Invalid shape or size (outside ``1..=65536``), incompatible ``mode`` /
         ``bit_depth`` / ``palette`` / ``profile``, or ``uint16`` sample exceeds
@@ -2203,7 +2265,8 @@ def new(
     color: Optional[Color]
         Fill colour in sample units. Defaults to zero colour channels and opaque alpha.
     bit_depth: Literal[8, 10, 12, 16, 32]
-        Bits per sample (``32`` is float). Ignored when ``mode="F"`` (always ``32``).
+        Bits per sample (``32`` is float or a 32-bit integer mode). Ignored when
+        the mode states its own width.
     profile: Optional[Union[ProfileName, Buffer, Profile]]
         Optional ICC profile matching ``mode``'s colour family.
     threads: int

@@ -36,7 +36,6 @@ REFUSED = {
     "tiff-gray1-pred.tiff",
     "tiff-graya-noalpha.tiff",
     "tiff-palette-3bit.tiff",
-    "tiff-signed.tiff",
     # Says LZW and is not.
     "tiff-ycbcr-lzw.tiff",
     "tiff-ycbcr-16bit.tiff",
@@ -69,7 +68,7 @@ def test_every_fixture_decodes_as_its_header_says(path: Path):
         assert pixels.tobytes() == image.tobytes()
 
     converted = image.convert()
-    assert converted.mode in ("L", "LA", "F", "RGB", "RGBA")
+    assert converted.mode in ("L", "LA", "I;16", "I;16S", "I;32", "I;32S", "F", "RGB", "RGBA")
     pixels = np.asarray(converted)
     assert pixels.shape == full + ((converted.channels,) if converted.channels > 1 else ())
     if image.mode == "P":
@@ -236,7 +235,8 @@ def shapes(image: gambaran.Image) -> list[tuple[int, ...]]:
 def test_every_mode_from_every_kind_of_source(name: str, mode: Any):
     source = gambaran.open(FIXTURES / name)
     image = source.convert(mode)
-    assert (image.mode, image.size) == (mode, source.size)
+    expected = "I;16" if mode == "L" and source.bit_depth in (10, 12, 16) else mode
+    assert (image.mode, image.size) == (expected, source.size)
     full = (image.height, image.width)
     if mode.startswith("YUV"):
         assert [shape[0] <= full[0] and shape[1] <= full[1] for shape in shapes(image)] == [True] * image.channels
@@ -740,7 +740,7 @@ def test_every_built_in_profile_is_a_target_and_a_source(name: Any):
     source = image_of(np.full((4, 4, 3), (200, 90, 40), np.uint8)).convert("RGB", bit_depth=16)
     there = source.icc_transform(name)
     back = there.icc_transform("srgb")
-    assert there.profile is not None and there.mode in ("RGB", "L", "LAB")
+    assert there.profile is not None and there.mode in ("RGB", "L", "I;16", "LAB")
     # gray keeps lightness only; PQ spends its codes up to 10000 nits
     if name != "gray":
         assert np.abs(np.asarray(back).astype(int) - np.asarray(source)).max() < 1500, name

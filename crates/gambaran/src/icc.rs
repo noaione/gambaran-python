@@ -8,6 +8,7 @@ use std::{
 use gambaran_dasar::{
     color::Cicp,
     error::{ImgSeqError, Result},
+    pixel::SampleType,
     raster::Raster,
 };
 use moxcms::{
@@ -389,7 +390,7 @@ impl Leg {
             }
             Executor::Float(_) => {
                 let mut floats = Vec::new();
-                load_into(&input, 32, &mut floats);
+                load_into(&input, 32, SampleType::Float, &mut floats);
                 self.floats(&floats, width, threads)?
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())
@@ -768,7 +769,7 @@ impl Pipeline {
             } => {
                 let top = if depth == 32 { 1.0 } else { white(depth) };
                 let mut values = Vec::new();
-                load_into(&colour, depth, &mut values);
+                load_into(&colour, depth, SampleType::Integer, &mut values);
                 values.iter_mut().for_each(|v| *v /= top);
                 if let Some(shift) = before {
                     shift.run(&mut values);
@@ -781,7 +782,12 @@ impl Pipeline {
                     out = second.floats(&out, width, threads)?;
                 }
                 let mut data = reserve(out.len() * bytes)?;
-                store_into(depth, out.into_iter().map(|v| v * top), &mut data);
+                store_into(
+                    depth,
+                    SampleType::Integer,
+                    out.into_iter().map(|v| v * top),
+                    &mut data,
+                );
                 data
             }
         };

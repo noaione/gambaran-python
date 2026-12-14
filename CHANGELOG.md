@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Modes:** `I;16`, `I;16S`, `I;32` and `I;32S`, unsigned and signed 16 and
+  32-bit gray, so `from_array`, `new`, `merge`, `convert`, resizing, filters and
+  the buffer protocol keep integer samples instead of clamping them. `I` is
+  accepted as another name for `I;32S`.
+- **TIFF:** signed 16-bit gray pages and signed or unsigned 32-bit gray pages,
+  including LERC `I16`/`I32`.
 - **JPEG:** enabled sequential and progressive arithmetic-coded JPEG decoding via
   `zune-jpeg`'s `arith` feature.
 - **TIFF:** the container is read by this tree over `gamut-ifd`. Strips and tiles
@@ -116,7 +122,9 @@ Initial release.
 
 ### Notes
 
-- Signed and 32-bit integer TIFF pages are refused on open.
+- 16-bit unsigned grayscale now reports `I;16` rather than `L`; `bit_depth`
+  still states the width, and `L` keeps its 8-bit and `bit_depth=32` (float)
+  behavior.
 - Decoder crates migrated from `vs-imageseqs`, replacing `libheif` with `hpvcd`
   for HEIC and `dav1d` for all AVIF decoding; AV1 inside HEIC and HEIC depths
   above 12 bits are not supported.

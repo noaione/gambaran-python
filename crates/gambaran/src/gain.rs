@@ -6,6 +6,7 @@ use gambaran_dasar::{
     color::Cicp,
     decoder::{ProbeOptions, Source},
     error::{ImgSeqError, Result},
+    pixel::SampleType,
     raster::Raster,
 };
 use gambaran_kerangka::{
@@ -49,7 +50,7 @@ fn float_rgb(layout: Layout, raster: Raster) -> Result<(Layout, Raster)> {
 
 fn floats(raster: &Raster) -> Vec<f32> {
     let mut values = Vec::new();
-    load_into(&raster.data, raster.bit_depth, &mut values);
+    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
     values
 }
 
@@ -257,7 +258,7 @@ impl Image {
                     weight,
                 );
                 let mut data = reserve(values.len() * 4)?;
-                store_into(32, values.into_iter(), &mut data);
+                store_into(32, SampleType::Float, values.into_iter(), &mut data);
                 let made = raster_of(raster.width, raster.height, raster.channels, 32, data);
                 layout.cicp = None;
                 Ok((layout, made, icc::encode(&light)?))

@@ -104,10 +104,14 @@ impl Plane {
         }
         let buffer = slf.get();
         let raster = &buffer.raster;
-        let format: &CStr = match (raster.float, raster.bit_depth) {
-            (true, _) => c"f",
-            (false, ..=8) => c"B",
-            (false, _) => c"H",
+        let format: &CStr = match (raster.float, raster.signed, raster.bit_depth) {
+            (true, _, _) => c"f",
+            (false, true, ..=8) => c"b",
+            (false, true, ..=16) => c"h",
+            (false, true, _) => c"i",
+            (false, false, ..=8) => c"B",
+            (false, false, ..=16) => c"H",
+            (false, false, _) => c"I",
         };
         // SAFETY: `view` is non-null. The data, shape and strides live in the
         // frozen object, which `obj` keeps alive, and are never written again.
@@ -225,10 +229,13 @@ impl Image {
                 ColorFamily::Rgb => Space::Rgb,
             }
         };
-        let float = info.format.sample_type() == SampleType::Float;
+        let sample = if space == Space::Palette {
+            SampleType::Integer
+        } else {
+            info.format.sample_type()
+        };
         let depth = match space {
             Space::Palette => 8,
-            _ if float => 32,
             _ => info.format.bits_per_sample() as u8,
         };
         let mut sub = (0, 0);
@@ -242,6 +249,7 @@ impl Image {
             space,
             alpha: alpha_channel(info.color_type).is_some(),
             depth,
+            sample,
             sub,
             cicp: info.cicp,
             site: info.transform.site(site_of(
@@ -609,21 +617,69 @@ fn target_of(
     full_range: Option<bool>,
 ) -> PyResult<Target> {
     let invalid = |message: String| Err(PyValueError::new_err(message));
-    let (space, alpha) = match mode {
-        None => (None, None),
-        Some("L") => (Some(Space::Gray), Some(false)),
-        Some("LA") => (Some(Space::Gray), Some(true)),
-        Some("F") => (Some(Space::Gray), Some(false)),
-        Some("RGB") => (Some(Space::Rgb), Some(false)),
-        Some("RGBA") => (Some(Space::Rgb), Some(true)),
-        Some("CMYK") => (Some(Space::Cmyk), Some(false)),
-        Some("CMYKA") => (Some(Space::Cmyk), Some(true)),
-        Some("LAB") => (Some(Space::Lab), Some(false)),
-        Some("LABA") => (Some(Space::Lab), Some(true)),
-        Some("XYZ") => (Some(Space::Xyz), Some(false)),
-        Some("XYZA") => (Some(Space::Xyz), Some(true)),
-        Some("YUV") => (Some(Space::Yuv), Some(false)),
-        Some("YUVA") => (Some(Space::Yuv), Some(true)),
+    let (space, alpha, sample, fixed) = match mode {
+        None => (None, None, None, None),
+        Some("L") => (
+            Some(Space::Gray),
+            Some(false),
+            Some(if bit_depth == Some(32) {
+                SampleType::Float
+            } else {
+                SampleType::Integer
+            }),
+            None,
+        ),
+        Some("LA") => (Some(Space::Gray), Some(true), None, None),
+        Some("F") => (
+            Some(Space::Gray),
+            Some(false),
+            Some(SampleType::Float),
+            Some(32),
+        ),
+        Some("I;16") => (
+            Some(Space::Gray),
+            Some(false),
+            Some(SampleType::Integer),
+            Some(16),
+        ),
+        Some("I;16S") => (
+            Some(Space::Gray),
+            Some(false),
+            Some(SampleType::Signed),
+            Some(16),
+        ),
+        Some("I;32") => (
+            Some(Space::Gray),
+            Some(false),
+            Some(SampleType::Integer),
+            Some(32),
+        ),
+        Some("I;32S" | "I") => (
+            Some(Space::Gray),
+            Some(false),
+            Some(SampleType::Signed),
+            Some(32),
+        ),
+        Some("RGB") => (Some(Space::Rgb), Some(false), None, None),
+        Some("RGBA") => (Some(Space::Rgb), Some(true), None, None),
+        Some("CMYK") => (Some(Space::Cmyk), Some(false), None, None),
+        Some("CMYKA") => (Some(Space::Cmyk), Some(true), None, None),
+        Some("LAB") => (Some(Space::Lab), Some(false), None, None),
+        Some("LABA") => (Some(Space::Lab), Some(true), None, None),
+        Some("XYZ") => (Some(Space::Xyz), Some(false), None, None),
+        Some("XYZA") => (Some(Space::Xyz), Some(true), None, None),
+        Some("YUV") => (
+            Some(Space::Yuv),
+            Some(false),
+            Some(SampleType::Integer),
+            None,
+        ),
+        Some("YUVA") => (
+            Some(Space::Yuv),
+            Some(true),
+            Some(SampleType::Integer),
+            None,
+        ),
         Some("P") => {
             return invalid(
                 "convert() cannot make a palette image: that needs a palette chosen first".into(),
@@ -634,10 +690,14 @@ fn target_of(
     if !matches!(bit_depth, None | Some(8 | 10 | 12 | 16 | 32)) {
         return invalid("bit_depth is 8, 10, 12, 16 or 32 (float)".into());
     }
-    let bit_depth = match (mode, bit_depth) {
-        (Some("F"), None | Some(32)) => Some(32),
-        (Some("F"), _) => return invalid("mode F is always 32-bit float".into()),
-        (_, depth) => depth,
+    let bit_depth = match (fixed, bit_depth) {
+        (Some(fixed), None) => Some(fixed),
+        (Some(fixed), Some(given)) if fixed == given => Some(fixed),
+        (Some(_), Some(_)) if mode == Some("F") => {
+            return invalid("mode F is always 32-bit float".into());
+        }
+        (Some(fixed), Some(_)) => return invalid(format!("this mode is always {fixed} bits")),
+        (None, depth) => depth,
     };
     if space == Some(Space::Yuv) {
         if !matches!(bit_depth, None | Some(8 | 10 | 12)) {
@@ -663,6 +723,7 @@ fn target_of(
     Ok(Target {
         space,
         alpha,
+        sample,
         depth: bit_depth,
         sub,
         matrix,
@@ -691,14 +752,21 @@ impl Image {
         self.size.or_else(file).unwrap_or_default()
     }
 
-    /// "L", "LA", "F", "RGB", "RGBA", "P", "CMYK", "CMYKA", "YUV" or "YUVA".
+    /// "L", "I;16", "I;16S", "I;32", "I;32S", "LA", "F", "RGB", "RGBA", "P",
+    /// "CMYK", "CMYKA", "YUV" or "YUVA".
     #[getter]
     fn mode(&self) -> &'static str {
         let layout = self.layout();
         match (layout.space, layout.alpha) {
             (Space::Palette, _) => "P",
-            (Space::Gray, false) if layout.depth == 32 => "F",
-            (Space::Gray, false) => "L",
+            (Space::Gray, false) => match (layout.depth, layout.sample) {
+                (_, SampleType::Float) => "F",
+                (32, SampleType::Signed) => "I;32S",
+                (32, SampleType::Integer) => "I;32",
+                (_, SampleType::Signed) => "I;16S",
+                (8, SampleType::Integer) => "L",
+                _ => "I;16",
+            },
             (Space::Gray, true) => "LA",
             (Space::Rgb, false) => "RGB",
             (Space::Rgb, true) => "RGBA",
@@ -759,7 +827,8 @@ impl Image {
         Ok(cicp.map(|c| (c.primaries, c.transfer, c.matrix, c.full_range)))
     }
 
-    /// Bits per sample; 9 to 16 are 16-bit with the value low, 32 is float.
+    /// Bits per sample; 9 to 16 are stored in a 16-bit word, 32 is float or an
+    /// integer word.
     #[getter]
     fn bit_depth(&self) -> u8 {
         self.layout().depth
@@ -767,7 +836,7 @@ impl Image {
 
     #[getter]
     fn is_float(&self) -> bool {
-        self.layout().depth == 32
+        self.layout().sample == SampleType::Float
     }
 
     /// The ICC profile that describes these pixels, if there is one.
@@ -1115,6 +1184,13 @@ impl Image {
             exposure,
         };
         let (layout, planes, palette) = self.pixels(py)?;
+        if layout.sample == SampleType::Signed
+            || (layout.sample == SampleType::Integer && layout.depth == 32)
+        {
+            return Err(PyValueError::new_err(
+                "tonemap() takes unsigned integer or float samples",
+            ));
+        }
         let embedded = self.icc.as_deref();
         let float_file = self.float_file();
         let threads = self.threads.get();
@@ -1152,6 +1228,7 @@ impl Image {
                 };
                 let floats = Layout {
                     depth: 32,
+                    sample: SampleType::Float,
                     cicp: None,
                     ..layout
                 };
@@ -1189,6 +1266,14 @@ impl Image {
         use_cicp: bool,
         extended_range: bool,
     ) -> PyResult<Self> {
+        let source_layout = self.layout();
+        if source_layout.sample == SampleType::Signed
+            || (source_layout.sample == SampleType::Integer && source_layout.depth == 32)
+        {
+            return Err(PyValueError::new_err(
+                "icc_transform() takes unsigned integer or float samples",
+            ));
+        }
         let options = profile::options(
             intent,
             black_point_compensation,

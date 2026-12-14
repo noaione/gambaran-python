@@ -2,10 +2,11 @@
 
 use gambaran_dasar::{
     error::{ImgSeqError, Result},
+    pixel::SampleType,
     raster::Raster,
 };
 
-use crate::convert::{load_into, raster_of, reserve, sample_bytes, store_into, white};
+use crate::convert::{load_into, raster_with, reserve, sample_bytes, store_into, white};
 
 fn pixel_bytes(raster: &Raster) -> usize {
     raster.channels * sample_bytes(raster.bit_depth)
@@ -16,20 +17,32 @@ pub(crate) fn opaque(depth: u8) -> f32 {
     if depth == 32 { 1.0 } else { white(depth) }
 }
 
-fn zeroed(width: u32, height: u32, channels: usize, depth: u8) -> Result<Raster> {
+fn zeroed(
+    width: u32,
+    height: u32,
+    channels: usize,
+    depth: u8,
+    sample: SampleType,
+) -> Result<Raster> {
     let length = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(channels * sample_bytes(depth));
     let mut data = reserve(length)?;
     data.resize(length, 0);
-    Ok(raster_of(width, height, channels, depth, data))
+    Ok(raster_with(width, height, channels, depth, sample, data))
 }
 
 /// A raster of one repeated pixel, given as one value per channel.
-pub fn filled(width: u32, height: u32, depth: u8, pixel: &[f32]) -> Result<Raster> {
+pub fn filled(
+    width: u32,
+    height: u32,
+    depth: u8,
+    sample: SampleType,
+    pixel: &[f32],
+) -> Result<Raster> {
     let mut bytes = Vec::new();
-    store_into(depth, pixel.iter().copied(), &mut bytes);
-    let mut raster = zeroed(width, height, pixel.len(), depth)?;
+    store_into(depth, sample, pixel.iter().copied(), &mut bytes);
+    let mut raster = zeroed(width, height, pixel.len(), depth, sample)?;
     for out in raster.data.chunks_exact_mut(bytes.len()) {
         out.copy_from_slice(&bytes);
     }
@@ -50,26 +63,32 @@ pub fn crop(raster: &Raster, x: u32, y: u32, width: u32, height: u32) -> Result<
     {
         data.extend_from_slice(&line[left..left + wide]);
     }
-    Ok(raster_of(
+    Ok(raster_with(
         width,
         height,
         raster.channels,
         raster.bit_depth,
+        raster.sample(),
         data,
     ))
 }
 
 /// Replaces every sample by its entry in its channel's table. A channel without
 /// a table is kept, which needs `depth` to be the raster's own.
-pub fn lut(raster: &Raster, tables: &[Option<Vec<f32>>], depth: u8) -> Result<Raster> {
+pub fn lut(
+    raster: &Raster,
+    tables: &[Option<Vec<f32>>],
+    depth: u8,
+    sample: SampleType,
+) -> Result<Raster> {
     let channels = raster.channels;
-    let mut out = zeroed(raster.width, raster.height, channels, depth)?;
+    let mut out = zeroed(raster.width, raster.height, channels, depth, sample)?;
     let (from, to) = (sample_bytes(raster.bit_depth), sample_bytes(depth));
     for (channel, table) in tables.iter().enumerate().take(channels) {
         let entries: Vec<u8> = match table {
             Some(table) => {
                 let mut bytes = Vec::new();
-                store_into(depth, table.iter().copied(), &mut bytes);
+                store_into(depth, sample, table.iter().copied(), &mut bytes);
                 bytes
             }
             None => Vec::new(),
@@ -102,6 +121,11 @@ pub fn histogram(raster: &Raster) -> Result<Vec<u64>> {
     if raster.float {
         return Err(ImgSeqError::new("float samples have no histogram"));
     }
+    if raster.sample() != SampleType::Integer || raster.bit_depth > 16 {
+        return Err(ImgSeqError::new(
+            "signed and 32-bit integer samples have no histogram",
+        ));
+    }
     let bins = 1usize << raster.bit_depth;
     let mut counts = vec![0u64; bins * raster.channels];
     let mut count = |index: usize, value: usize| {
@@ -126,7 +150,7 @@ pub fn extrema(raster: &Raster) -> Vec<(f32, f32)> {
     let row = raster.width as usize * pixel_bytes(raster);
     for line in raster.data.chunks_exact(row.max(1)) {
         values.clear();
-        load_into(line, raster.bit_depth, &mut values);
+        load_into(line, raster.bit_depth, raster.sample(), &mut values);
         for pixel in values.chunks_exact(raster.channels) {
             for (range, &value) in found.iter_mut().zip(pixel) {
                 range.0 = range.0.min(value);
@@ -144,11 +168,12 @@ pub fn extract(raster: &Raster, channel: usize) -> Result<Raster> {
     for pixel in raster.data.chunks_exact(pixel_bytes(raster)) {
         data.extend_from_slice(&pixel[channel * bytes..][..bytes]);
     }
-    Ok(raster_of(
+    Ok(raster_with(
         raster.width,
         raster.height,
         1,
         raster.bit_depth,
+        raster.sample(),
         data,
     ))
 }
@@ -159,7 +184,13 @@ pub fn merge(planes: &[Raster]) -> Result<Raster> {
         return Err(ImgSeqError::new("there is nothing to merge"));
     };
     let bytes = sample_bytes(first.bit_depth);
-    let mut out = zeroed(first.width, first.height, planes.len(), first.bit_depth)?;
+    let mut out = zeroed(
+        first.width,
+        first.height,
+        planes.len(),
+        first.bit_depth,
+        first.sample(),
+    )?;
     for (channel, plane) in planes.iter().enumerate() {
         for (pixel, sample) in out
             .data
@@ -186,6 +217,7 @@ pub fn paste(onto: &mut Raster, from: &Raster, x: i64, y: i64, mask: Option<&Ras
     }
     let wide = (right - left) as usize;
     let depth = onto.bit_depth;
+    let sample = onto.sample();
     let (mut under, mut over, mut cover) = (Vec::new(), Vec::new(), Vec::new());
     for line in top..bottom {
         let at = (line as usize * onto.width as usize + left as usize) * pixel;
@@ -200,11 +232,12 @@ pub fn paste(onto: &mut Raster, from: &Raster, x: i64, y: i64, mask: Option<&Ras
         under.clear();
         over.clear();
         cover.clear();
-        load_into(target, depth, &mut under);
-        load_into(source, depth, &mut over);
+        load_into(target, depth, sample, &mut under);
+        load_into(source, depth, sample, &mut over);
         load_into(
             &mask.data[start * bytes..][..wide * bytes],
             mask.bit_depth,
+            SampleType::Integer,
             &mut cover,
         );
         let full = opaque(mask.bit_depth);
@@ -214,7 +247,7 @@ pub fn paste(onto: &mut Raster, from: &Raster, x: i64, y: i64, mask: Option<&Ras
             *value += (new - *value) * share;
         }
         let mut out = Vec::with_capacity(target.len());
-        store_into(depth, under.iter().copied(), &mut out);
+        store_into(depth, sample, under.iter().copied(), &mut out);
         target.copy_from_slice(&out);
     }
 }
@@ -225,7 +258,7 @@ pub fn flatten(raster: &Raster, background: &[f32]) -> Result<Raster> {
     let colour = channels - 1;
     let full = opaque(raster.bit_depth);
     let mut values = Vec::new();
-    load_into(&raster.data, raster.bit_depth, &mut values);
+    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
     let samples = values.chunks_exact(channels).flat_map(|pixel| {
         let share = (pixel[colour] / full).clamp(0.0, 1.0);
         pixel[..colour]
@@ -235,12 +268,13 @@ pub fn flatten(raster: &Raster, background: &[f32]) -> Result<Raster> {
     });
     let pixels = raster.width as usize * raster.height as usize;
     let mut data = reserve(pixels * colour * sample_bytes(raster.bit_depth))?;
-    store_into(raster.bit_depth, samples, &mut data);
-    Ok(raster_of(
+    store_into(raster.bit_depth, raster.sample(), samples, &mut data);
+    Ok(raster_with(
         raster.width,
         raster.height,
         colour,
         raster.bit_depth,
+        raster.sample(),
         data,
     ))
 }
@@ -286,7 +320,7 @@ pub fn embed(
     background: &[f32],
 ) -> Result<Raster> {
     let pixel = pixel_bytes(raster);
-    let mut out = filled(width, height, raster.bit_depth, background)?;
+    let mut out = filled(width, height, raster.bit_depth, raster.sample(), background)?;
     let (wide, tall) = (i64::from(raster.width), i64::from(raster.height));
     let columns: Vec<Option<usize>> = (0..i64::from(width))
         .map(|column| inside(column - x, wide, extend))
@@ -312,6 +346,7 @@ pub fn embed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::raster_of;
 
     #[test]
     fn embed_extends_past_the_edges() {

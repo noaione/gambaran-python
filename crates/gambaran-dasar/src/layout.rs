@@ -30,6 +30,12 @@ pub enum ColorType {
     Rgba8,
     /// One sixteen-bit gray sample per pixel.
     L16,
+    /// One signed sixteen-bit gray sample per pixel.
+    L16S,
+    /// One thirty-two-bit gray sample per pixel.
+    L32,
+    /// One signed thirty-two-bit gray sample per pixel.
+    L32S,
     /// A sixteen-bit gray sample and a sixteen-bit alpha sample.
     La16,
     /// Three sixteen-bit samples per pixel.
@@ -67,8 +73,14 @@ impl ColorType {
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::L8 | Self::La8 | Self::Rgb8 | Self::Rgba8 | Self::Cmyk8 | Self::Cmyka8 => 1,
-            Self::L16 | Self::La16 | Self::Rgb16 | Self::Rgba16 | Self::Cmyk16 | Self::Cmyka16 => 2,
-            Self::Rgb32F | Self::Rgba32F | Self::La32F | Self::L32F => 4,
+            Self::L16
+            | Self::L16S
+            | Self::La16
+            | Self::Rgb16
+            | Self::Rgba16
+            | Self::Cmyk16
+            | Self::Cmyka16 => 2,
+            Self::L32 | Self::L32S | Self::Rgb32F | Self::Rgba32F | Self::La32F | Self::L32F => 4,
         }
     }
 
@@ -76,7 +88,7 @@ impl ColorType {
     #[must_use]
     pub const fn channels(self) -> usize {
         match self {
-            Self::L8 | Self::L16 | Self::L32F => 1,
+            Self::L8 | Self::L16 | Self::L16S | Self::L32 | Self::L32S | Self::L32F => 1,
             Self::La8 | Self::La16 | Self::La32F => 2,
             Self::Rgb8 | Self::Rgb16 | Self::Rgb32F => 3,
             Self::Rgba8 | Self::Rgba16 | Self::Rgba32F | Self::Cmyk8 | Self::Cmyk16 => 4,
@@ -93,6 +105,9 @@ impl ColorType {
             Self::Cmyka8 | Self::Cmyka16 => Some(4),
             Self::L8
             | Self::L16
+            | Self::L16S
+            | Self::L32
+            | Self::L32S
             | Self::Rgb8
             | Self::Rgb16
             | Self::Rgb32F
@@ -143,6 +158,12 @@ pub enum SourceColorType {
     Rgba8,
     /// Sixteen-bit luminance.
     L16,
+    /// Signed sixteen-bit luminance.
+    L16S,
+    /// Thirty-two-bit luminance.
+    L32,
+    /// Signed thirty-two-bit luminance.
+    L32S,
     /// Sixteen-bit luminance with alpha.
     La16,
     /// Sixteen-bit rgb.
@@ -186,6 +207,9 @@ impl SourceColorType {
             Self::Rgb8 => "Rgb8",
             Self::Rgba8 => "Rgba8",
             Self::L16 => "L16",
+            Self::L16S => "L16S",
+            Self::L32 => "L32",
+            Self::L32S => "L32S",
             Self::La16 => "La16",
             Self::Rgb16 => "Rgb16",
             Self::Rgba16 => "Rgba16",
@@ -216,6 +240,9 @@ impl SourceColorType {
             ColorType::Rgb8 => Self::Rgb8,
             ColorType::Rgba8 => Self::Rgba8,
             ColorType::L16 => Self::L16,
+            ColorType::L16S => Self::L16S,
+            ColorType::L32 => Self::L32,
+            ColorType::L32S => Self::L32S,
             ColorType::La16 => Self::La16,
             ColorType::Rgb16 => Self::Rgb16,
             ColorType::Rgba16 => Self::Rgba16,

@@ -34,7 +34,7 @@ def opened(array: np.ndarray, mode: str | None = None, fmt: str = "png", **optio
 def test_from_array(shape: tuple[int, ...], mode: str, dtype: type, depth: int):
     array = noise(*shape, dtype=dtype)
     image = gambaran.from_array(array)
-    expected = "F" if mode == "L" and depth == 32 else mode
+    expected = ("F" if depth == 32 else "I;16") if mode == "L" and depth > 8 else mode
     assert (image.mode, image.bit_depth, image.size) == (expected, depth, (7, 5))
     np.testing.assert_array_equal(pixels(image), array)
     assert (image.n_frames, image.is_animated, image.exif, image.dpi, image.orientation) == (1, False, None, None, 1)
@@ -552,3 +552,44 @@ def test_with_planes_refuses_what_does_not_fit():
             image.with_planes(planes)
     with pytest.raises(TypeError):
         image.with_planes([good.astype(np.uint8)])
+
+
+@pytest.mark.parametrize(
+    ("mode", "dtype", "values"),
+    [
+        ("I;16", np.uint16, [0, 1, 10, 65535]),
+        ("I;16S", np.int16, [-32768, -5, 10, 32767]),
+        ("I;32", np.uint32, [0, 1, 4_000_000_000, 4_294_967_295]),
+        ("I;32S", np.int32, [-2_147_483_648, -5, 10, 2_147_483_647]),
+    ],
+)
+def test_integer_modes_keep_their_samples(mode: str, dtype: type, values: list[int]):
+    array = np.array([values], dtype=dtype)
+    image = gambaran.from_array(array)
+    assert (image.mode, image.bit_depth, image.is_float) == (mode, np.dtype(dtype).itemsize * 8, False)
+    assert np.asarray(image).dtype == dtype
+    np.testing.assert_array_equal(np.asarray(image), array)
+    for out in (image.crop((0, 0, 4, 1)), image.resize((2, 1), "nearest"), image.blur(0.5)):
+        assert (out.mode, np.asarray(out).dtype) == (mode, dtype)
+
+
+def test_integer_modes_convert_between_widths():
+    image = gambaran.from_array(np.array([[-5, 10]], np.int16))
+    wide = image.convert("I;32S")
+    assert (wide.mode, wide.bit_depth, np.asarray(wide).dtype) == ("I;32S", 32, np.int32)
+    np.testing.assert_array_equal(np.asarray(wide), [[-327_680, 655_360]])
+    np.testing.assert_array_equal(np.asarray(wide.convert("I;16S")), [[-5, 10]])
+
+
+def test_signed_modes_refuse_what_has_no_counterpart():
+    image = gambaran.from_array(np.array([[-5, 10]], np.int16))
+    with pytest.raises(gambaran.DecodeError, match="alpha"):
+        image.convert("LA")
+    with pytest.raises(ValueError, match="signed"):
+        image.lut([0] * 65536)
+    with pytest.raises(gambaran.DecodeError, match="histogram"):
+        image.histogram()
+    with pytest.raises(ValueError, match="unsigned"):
+        image.tonemap()
+    with pytest.raises(ValueError, match="unsigned"):
+        image.icc_transform("srgb")

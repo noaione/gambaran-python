@@ -7,7 +7,10 @@
 use std::sync::Arc;
 
 use gambaran_dasar::{
-    error::ImgSeqError, layout::Orientation, pixel::Transform, raster::Raster,
+    error::ImgSeqError,
+    layout::Orientation,
+    pixel::{SampleType, Transform},
+    raster::Raster,
     upsample::upsample_plane,
 };
 use pyo3::{
@@ -20,7 +23,7 @@ use pyo3::{
 
 use crate::{
     Image, check_size,
-    convert::{self, Layout, Space, Target, raster_of},
+    convert::{self, Layout, Space, Target, raster_of, raster_with},
     error, family, filter, icc, interleaved,
     ops::{self, Extend, opaque},
     profile::Profile,
@@ -35,6 +38,9 @@ fn invalid(message: impl Into<String>) -> PyErr {
 enum Samples {
     U8(Vec<u8>),
     U16(Vec<u16>),
+    I16(Vec<i16>),
+    U32(Vec<u32>),
+    I32(Vec<i32>),
     F32(Vec<f32>),
 }
 
@@ -47,11 +53,20 @@ impl Samples {
         if let Ok(buffer) = PyBuffer::<u16>::get(object) {
             return Ok((Self::U16(buffer.to_vec(py)?), buffer.shape().to_vec()));
         }
+        if let Ok(buffer) = PyBuffer::<i16>::get(object) {
+            return Ok((Self::I16(buffer.to_vec(py)?), buffer.shape().to_vec()));
+        }
+        if let Ok(buffer) = PyBuffer::<u32>::get(object) {
+            return Ok((Self::U32(buffer.to_vec(py)?), buffer.shape().to_vec()));
+        }
+        if let Ok(buffer) = PyBuffer::<i32>::get(object) {
+            return Ok((Self::I32(buffer.to_vec(py)?), buffer.shape().to_vec()));
+        }
         if let Ok(buffer) = PyBuffer::<f32>::get(object) {
             return Ok((Self::F32(buffer.to_vec(py)?), buffer.shape().to_vec()));
         }
         Err(PyTypeError::new_err(
-            "expected an array of uint8, uint16 or float32",
+            "expected an array of uint8, uint16, int16, uint32, int32 or float32",
         ))
     }
 
@@ -59,25 +74,33 @@ impl Samples {
         match self {
             Self::U8(v) => v.into_iter().map(f32::from).collect(),
             Self::U16(v) => v.into_iter().map(f32::from).collect(),
+            Self::I16(v) => v.into_iter().map(f32::from).collect(),
+            Self::U32(v) => v.into_iter().map(|v| v as f32).collect(),
+            Self::I32(v) => v.into_iter().map(|v| v as f32).collect(),
             Self::F32(v) => v,
         }
     }
 }
 
-/// The space and alpha a mode name stands for.
-fn space_of(mode: &str) -> PyResult<(Space, bool)> {
+/// The space, alpha, sample kind and fixed depth a mode name stands for.
+fn space_of(mode: &str) -> PyResult<(Space, bool, Option<SampleType>, Option<u8>)> {
     Ok(match mode {
-        "L" | "F" => (Space::Gray, false),
-        "LA" => (Space::Gray, true),
-        "RGB" => (Space::Rgb, false),
-        "RGBA" => (Space::Rgb, true),
-        "CMYK" => (Space::Cmyk, false),
-        "CMYKA" => (Space::Cmyk, true),
-        "LAB" => (Space::Lab, false),
-        "LABA" => (Space::Lab, true),
-        "XYZ" => (Space::Xyz, false),
-        "XYZA" => (Space::Xyz, true),
-        "P" => (Space::Palette, false),
+        "L" => (Space::Gray, false, Some(SampleType::Integer), None),
+        "F" => (Space::Gray, false, Some(SampleType::Float), Some(32)),
+        "I;16" => (Space::Gray, false, Some(SampleType::Integer), Some(16)),
+        "I;16S" => (Space::Gray, false, Some(SampleType::Signed), Some(16)),
+        "I;32" => (Space::Gray, false, Some(SampleType::Integer), Some(32)),
+        "I;32S" | "I" => (Space::Gray, false, Some(SampleType::Signed), Some(32)),
+        "LA" => (Space::Gray, true, None, None),
+        "RGB" => (Space::Rgb, false, None, None),
+        "RGBA" => (Space::Rgb, true, None, None),
+        "CMYK" => (Space::Cmyk, false, None, None),
+        "CMYKA" => (Space::Cmyk, true, None, None),
+        "LAB" => (Space::Lab, false, None, None),
+        "LABA" => (Space::Lab, true, None, None),
+        "XYZ" => (Space::Xyz, false, None, None),
+        "XYZA" => (Space::Xyz, true, None, None),
+        "P" => (Space::Palette, false, Some(SampleType::Integer), Some(8)),
         other => return Err(invalid(format!("unknown mode {other:?}"))),
     })
 }
@@ -91,11 +114,12 @@ fn colours(space: Space) -> usize {
     }
 }
 
-fn plain(space: Space, alpha: bool, depth: u8) -> Layout {
+fn plain(space: Space, alpha: bool, depth: u8, sample: SampleType) -> Layout {
     Layout {
         space,
         alpha,
         depth,
+        sample,
         sub: (0, 0),
         cicp: None,
         site: (0.0, 0.5),
@@ -178,11 +202,12 @@ fn raster_as(py: Python<'_>, image: &Image, wanted: Layout) -> PyResult<Raster> 
 }
 
 /// An image from an array of shape `(height, width)` or `(height, width,
-/// channels)` holding uint8, uint16 or float32. The samples are copied.
+/// channels)` holding uint8, uint16, int16, uint32, int32 or float32. The
+/// samples are copied.
 ///
-/// `mode` is guessed from the channels as "L" ("F" for floats), "LA", "RGB" or
-/// "RGBA". `bit_depth` is for uint16 holding 10 or 12 bits. "P" takes indices
-/// and a `palette` of shape `(entries, 3 or 4)`.
+/// `mode` is guessed from the channels and dtype as "L"/"I;16"/"I;16S"/
+/// "I;32"/"I;32S"/"F", "LA", "RGB" or "RGBA". `bit_depth` is for uint16 holding
+/// 10 or 12 bits. "P" takes indices and a `palette` of shape `(entries, 3 or 4)`.
 #[pyfunction]
 #[pyo3(signature = (array, mode = None, *, bit_depth = None, palette = None, profile = None, threads = -1))]
 fn from_array(
@@ -208,32 +233,66 @@ fn from_array(
     let side = |length: usize| u32::try_from(length).unwrap_or(u32::MAX);
     let (width, height) = (side(width), side(height));
     check_size((width, height))?;
-    let depth = match (&samples, bit_depth) {
-        (Samples::U8(_), None | Some(8)) => 8,
-        (Samples::U16(_), None) => 16,
+    let (sample, depth) = match (&samples, bit_depth) {
+        (Samples::U8(_), None | Some(8)) => (SampleType::Integer, 8),
+        (Samples::U16(_), None) => (SampleType::Integer, 16),
         (Samples::U16(values), Some(depth @ (10 | 12 | 16))) => {
             if values.iter().any(|&v| u32::from(v) >= 1 << depth) {
                 return Err(invalid(format!("a sample does not fit in {depth} bits")));
             }
-            depth
+            (SampleType::Integer, depth)
         }
-        (Samples::F32(_), None | Some(32)) => 32,
+        (Samples::I16(_), None | Some(16)) => (SampleType::Signed, 16),
+        (Samples::U32(_), None | Some(32)) => (SampleType::Integer, 32),
+        (Samples::I32(_), None | Some(32)) => (SampleType::Signed, 32),
+        (Samples::F32(_), None | Some(32)) => (SampleType::Float, 32),
         _ => return Err(invalid("bit_depth does not fit the array's type")),
     };
     let mode = match mode {
         Some(mode) => mode,
-        None => match channels {
-            1 if depth == 32 => "F",
-            1 => "L",
-            2 => "LA",
-            3 => "RGB",
-            4 => "RGBA",
+        None => match (channels, sample, depth) {
+            (1, SampleType::Integer, 8) => "L",
+            (1, SampleType::Integer, 32) => "I;32",
+            (1, SampleType::Integer, _) => "I;16",
+            (1, SampleType::Signed, 16) => "I;16S",
+            (1, SampleType::Signed, 32) => "I;32S",
+            (1, SampleType::Float, _) => "F",
+            (2, SampleType::Signed | SampleType::Integer, 32) | (2, SampleType::Signed, 16) => {
+                return Err(invalid("there is no integer gray and alpha mode"));
+            }
+            (2, _, _) => "LA",
+            (3, SampleType::Signed, _) | (3, SampleType::Integer, 32) => {
+                return Err(invalid("there is no signed or 32-bit integer rgb mode"));
+            }
+            (3, _, _) => "RGB",
+            (4, SampleType::Signed, _) | (4, SampleType::Integer, 32) => {
+                return Err(invalid("there is no signed or 32-bit integer rgba mode"));
+            }
+            (4, _, _) => "RGBA",
             _ => return Err(invalid("give the mode for this many channels")),
         },
     };
-    let (space, mut alpha) = space_of(mode)?;
-    if mode == "F" && depth != 32 {
-        return Err(invalid("mode F is 32-bit float"));
+    let (space, mut alpha, mode_sample, fixed) = space_of(mode)?;
+    if (space != Space::Gray || alpha)
+        && (sample == SampleType::Signed || (sample == SampleType::Integer && depth == 32))
+    {
+        return Err(invalid(format!("mode {mode} has no integer sample kind")));
+    }
+    if let Some(fixed) = fixed {
+        let fits = match mode {
+            "I;16" => matches!(depth, 10 | 12 | 16),
+            _ => depth == fixed,
+        };
+        if !fits {
+            return Err(invalid(format!("mode {mode} is {fixed} bits")));
+        }
+    }
+    if let Some(wanted) = mode_sample
+        && wanted != sample
+    {
+        return Err(invalid(format!(
+            "mode {mode} does not fit the array's type"
+        )));
     }
     if channels != colours(space) + usize::from(alpha) {
         return Err(invalid(format!(
@@ -267,13 +326,16 @@ fn from_array(
     let data = match samples {
         Samples::U8(values) => values,
         Samples::U16(values) => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        Samples::I16(values) => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        Samples::U32(values) => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        Samples::I32(values) => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
         Samples::F32(values) => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
     };
     let icc = profile_for(profile, space)?;
-    let raster = raster_of(width, height, channels, depth, data);
+    let raster = raster_with(width, height, channels, depth, sample, data);
     Image::made(
         py,
-        plain(space, alpha, depth),
+        plain(space, alpha, depth, sample),
         vec![raster],
         table,
         icc,
@@ -296,15 +358,31 @@ fn new_image(
 ) -> PyResult<Image> {
     let threads = thread_count(threads)?;
     check_size(size)?;
-    let (space, alpha) = space_of(mode)?;
+    let (space, alpha, mut sample, mut fixed) = space_of(mode)?;
     if space == Space::Palette {
         return Err(invalid("make a palette image with from_array or quantize"));
     }
-    let depth = if mode == "F" { 32 } else { bit_depth };
+    // "L" at 32 bits is the float mode, as it always was.
+    if mode == "L" && bit_depth == 32 {
+        sample = Some(SampleType::Float);
+        fixed = Some(32);
+    }
+    let depth = fixed.unwrap_or(bit_depth);
     if !matches!(depth, 8 | 10 | 12 | 16 | 32) {
         return Err(invalid("bit_depth is 8, 10, 12, 16 or 32 (float)"));
     }
-    let layout = plain(space, alpha, depth);
+    let sample = sample.unwrap_or(if depth == 32 {
+        SampleType::Float
+    } else {
+        SampleType::Integer
+    });
+    if sample == SampleType::Float && depth != 32 {
+        return Err(invalid("a float image is 32 bits"));
+    }
+    if sample != SampleType::Float && depth == 32 && space != Space::Gray {
+        return Err(invalid("a 32-bit integer image is gray"));
+    }
+    let layout = plain(space, alpha, depth, sample);
     let pixel = match color {
         Some(color) => pixel_of(color, layout)?,
         None => {
@@ -317,7 +395,7 @@ fn new_image(
     };
     let icc = profile_for(profile, space)?;
     let raster = py
-        .detach(|| ops::filled(size.0, size.1, depth, &pixel))
+        .detach(|| ops::filled(size.0, size.1, depth, sample, &pixel))
         .map_err(error)?;
     Image::made(py, layout, vec![raster], None, icc, threads)
 }
@@ -325,7 +403,7 @@ fn new_image(
 /// Single channel images of one size and depth as the channels of one image.
 #[pyfunction]
 fn merge(py: Python<'_>, images: Vec<PyRef<'_, Image>>, mode: &str) -> PyResult<Image> {
-    let (space, alpha) = space_of(mode)?;
+    let (space, alpha, sample, fixed) = space_of(mode)?;
     let channels = colours(space) + usize::from(alpha);
     if space == Space::Palette || images.len() != channels {
         return Err(invalid(format!(
@@ -339,16 +417,31 @@ fn merge(py: Python<'_>, images: Vec<PyRef<'_, Image>>, mode: &str) -> PyResult<
             return Err(invalid("every image to merge has one channel"));
         }
         if planes.first().is_some_and(|first: &Raster| {
-            (first.width, first.height, first.bit_depth)
-                != (raster.width, raster.height, layout.depth)
+            (first.width, first.height, first.bit_depth, first.sample())
+                != (raster.width, raster.height, layout.depth, layout.sample)
         }) {
             return Err(invalid("images to merge have one size and bit depth"));
+        }
+        if let Some(wanted) = fixed
+            && layout.depth != wanted
+        {
+            return Err(invalid(format!("mode {mode} is {wanted} bits")));
+        }
+        if let Some(wanted) = sample
+            && layout.sample != wanted
+        {
+            return Err(invalid(format!("mode {mode} does not fit these images")));
         }
         planes.push(raster);
     }
     let depth = planes.first().map_or(8, |first| first.bit_depth);
     let merged = py.detach(|| ops::merge(&planes)).map_err(error)?;
-    images[0].derived(py, plain(space, alpha, depth), vec![merged], None)
+    images[0].derived(
+        py,
+        plain(space, alpha, depth, planes[0].sample()),
+        vec![merged],
+        None,
+    )
 }
 
 /// Images side by side, or stacked with `direction="vertical"`, from the top or
@@ -385,10 +478,12 @@ fn join(
     } else {
         return Err(invalid("these modes cannot be joined; convert them first"));
     };
+    let deepest = layouts.iter().max_by_key(|layout| layout.depth);
     let wanted = plain(
         space,
         layouts.iter().any(|layout| layout.alpha),
-        layouts.iter().map(|layout| layout.depth).max().unwrap_or(8),
+        deepest.map_or(8, |layout| layout.depth),
+        deepest.map_or(SampleType::Integer, |layout| layout.sample),
     );
     let total: u64 = images
         .iter()
@@ -423,7 +518,7 @@ fn join(
         None => white_of(wanted)?,
     };
     let mut canvas = py
-        .detach(|| ops::filled(size.0, size.1, wanted.depth, &pixel))
+        .detach(|| ops::filled(size.0, size.1, wanted.depth, wanted.sample, &pixel))
         .map_err(error)?;
     let mut at = 0i64;
     for image in &images {
@@ -713,6 +808,9 @@ impl Image {
         if layout.depth == 32 {
             return Err(invalid("float samples cannot index a table"));
         }
+        if layout.sample == SampleType::Signed {
+            return Err(invalid("signed samples cannot index a table"));
+        }
         let entries = 1usize << layout.depth;
         let colour = colours(layout.space);
         let (values, count, depth) = if table.is_instance_of::<PyList>()
@@ -746,6 +844,9 @@ impl Image {
                 }
                 Samples::U16(_) => 16,
                 Samples::F32(_) => 32,
+                Samples::I16(_) | Samples::U32(_) | Samples::I32(_) => {
+                    return Err(invalid("a table is uint8, uint16 or float32"));
+                }
             };
             (samples.floats(), count, depth)
         };
@@ -770,9 +871,29 @@ impl Image {
             })
             .collect();
         let made = py
-            .detach(|| ops::lut(&raster, &tables, depth))
+            .detach(|| {
+                let sample = if depth == 32 {
+                    SampleType::Float
+                } else {
+                    SampleType::Integer
+                };
+                ops::lut(&raster, &tables, depth, sample)
+            })
             .map_err(error)?;
-        self.derived(py, Layout { depth, ..layout }, vec![made], self.icc.clone())
+        self.derived(
+            py,
+            Layout {
+                depth,
+                sample: if depth == 32 {
+                    SampleType::Float
+                } else {
+                    SampleType::Integer
+                },
+                ..layout
+            },
+            vec![made],
+            self.icc.clone(),
+        )
     }
 
     /// How often each value occurs, channel after channel, as Pillow lists it.
@@ -987,7 +1108,7 @@ impl Image {
             .icc
             .clone()
             .filter(|_| family(layout.space) == Space::Rgb);
-        let layout = plain(Space::Palette, alpha, 8);
+        let layout = plain(Space::Palette, alpha, 8, SampleType::Integer);
         self.derived_with(py, layout, vec![indices], Some(table), icc)
     }
 
@@ -1037,7 +1158,12 @@ impl Image {
             .clone()
             .filter(|_| space == Space::Gray && index == 0);
         let depth = made.bit_depth;
-        self.derived(py, plain(Space::Gray, false, depth), vec![made], icc)
+        self.derived(
+            py,
+            plain(Space::Gray, false, depth, made.sample()),
+            vec![made],
+            icc,
+        )
     }
 
     /// Without alpha: laid over `background`, white unless given.

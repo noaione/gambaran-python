@@ -21,7 +21,11 @@ pub enum ColorFamily {
 /// Sample storage type of a pixel format.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SampleType {
+    /// Unsigned integer.
     Integer,
+    /// Signed integer.
+    Signed,
+    /// IEEE 754 binary32.
     Float,
 }
 /// Sample layout of each entry in a [`Palette`].
@@ -211,6 +215,12 @@ pub enum PixelFormat {
     Gray14,
     Gray15,
     Gray16,
+    /// One signed sixteen-bit gray sample per pixel.
+    Gray16S,
+    /// One thirty-two-bit gray sample per pixel.
+    Gray32,
+    /// One signed thirty-two-bit gray sample per pixel.
+    Gray32S,
     Gray32F,
     Rgb8,
     Rgb9,
@@ -229,6 +239,9 @@ impl PixelFormat {
         match color_type {
             ColorType::L8 | ColorType::La8 => Some(Self::Gray8),
             ColorType::L16 | ColorType::La16 => Some(Self::Gray16),
+            ColorType::L16S => Some(Self::Gray16S),
+            ColorType::L32 => Some(Self::Gray32),
+            ColorType::L32S => Some(Self::Gray32S),
             ColorType::Rgb8 | ColorType::Rgba8 | ColorType::Cmyk8 | ColorType::Cmyka8 => {
                 Some(Self::Rgb8)
             }
@@ -299,6 +312,9 @@ impl PixelFormat {
             Self::Gray16 | Self::Rgb16 | Self::Yuv420P16 | Self::Yuv422P16 | Self::Yuv444P16 => {
                 Self::Gray16
             }
+            Self::Gray16S => Self::Gray16S,
+            Self::Gray32 => Self::Gray32,
+            Self::Gray32S => Self::Gray32S,
             Self::Gray32F | Self::Rgb32F => Self::Gray32F,
         }
     }
@@ -314,6 +330,9 @@ impl PixelFormat {
             | Self::Gray14
             | Self::Gray15
             | Self::Gray16
+            | Self::Gray16S
+            | Self::Gray32
+            | Self::Gray32S
             | Self::Gray32F => ColorFamily::Gray,
             Self::Rgb8
             | Self::Rgb9
@@ -346,6 +365,7 @@ impl PixelFormat {
     pub const fn sample_type(self) -> SampleType {
         match self {
             Self::Gray32F | Self::Rgb32F => SampleType::Float,
+            Self::Gray16S | Self::Gray32S => SampleType::Signed,
             _ => SampleType::Integer,
         }
     }
@@ -361,6 +381,8 @@ impl PixelFormat {
             Self::Gray14 | Self::Rgb14 | Self::Yuv420P14 | Self::Yuv422P14 | Self::Yuv444P14 => 14,
             Self::Gray15 | Self::Rgb15 => 15,
             Self::Gray16 | Self::Rgb16 | Self::Yuv420P16 | Self::Yuv422P16 | Self::Yuv444P16 => 16,
+            Self::Gray16S => 16,
+            Self::Gray32 | Self::Gray32S => 32,
             Self::Gray32F | Self::Rgb32F => 32,
         }
     }
@@ -368,6 +390,8 @@ impl PixelFormat {
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::Gray8 | Self::Rgb8 | Self::Yuv420P8 | Self::Yuv422P8 | Self::Yuv444P8 => 1,
+            Self::Gray16S => 2,
+            Self::Gray32 | Self::Gray32S => 4,
             Self::Gray32F | Self::Rgb32F => 4,
             // Every depth from nine to sixteen bits, and every depth a planar
             // yuv format names, is stored in a 16 bit word.
@@ -381,12 +405,24 @@ impl PixelFormat {
     /// A ten or twelve bit format is not stored wider than its depth allows, so
     /// the two byte integer formats do not share one maximum. Float samples have
     /// no largest value, and nothing asks one for them.
-    pub const fn integer_max(self) -> u16 {
+    pub const fn integer_max(self) -> u32 {
         let bits = self.bits_per_sample();
-        if bits >= 16 {
-            u16::MAX
+        let signed = matches!(self.sample_type(), SampleType::Signed);
+        if signed {
+            (1u32 << (bits - 1)) - 1
+        } else if bits >= 32 {
+            u32::MAX
         } else {
-            ((1u32 << bits) - 1) as u16
+            (1u32 << bits) - 1
+        }
+    }
+
+    /// Smallest sample an integer format holds.
+    pub const fn integer_min(self) -> i64 {
+        if matches!(self.sample_type(), SampleType::Signed) {
+            -((1i64) << (self.bits_per_sample() - 1))
+        } else {
+            0
         }
     }
 
@@ -401,6 +437,9 @@ impl PixelFormat {
             | Self::Gray14
             | Self::Gray15
             | Self::Gray16
+            | Self::Gray16S
+            | Self::Gray32
+            | Self::Gray32S
             | Self::Gray32F => 1,
             _ => 3,
         }
@@ -462,6 +501,9 @@ impl PixelFormat {
             Self::Gray14 => "Gray14",
             Self::Gray15 => "Gray15",
             Self::Gray16 => "Gray16",
+            Self::Gray16S => "Gray16S",
+            Self::Gray32 => "Gray32",
+            Self::Gray32S => "Gray32S",
             Self::Gray32F => "GrayS",
             Self::Rgb8 => "RGB24",
             Self::Rgb9 => "RGB27",
@@ -751,6 +793,9 @@ macro_rules! native_sample {
 }
 
 native_sample!(u16, 2);
+native_sample!(i16, 2);
+native_sample!(u32, 4);
+native_sample!(i32, 4);
 
 impl Sample for f32 {
     const SIZE: usize = 4;
@@ -1691,11 +1736,14 @@ pub fn write_opaque_alpha(
         .ok_or_else(|| ImgSeqError::new("image plane row is too large"))?;
     let plane_target = plane_target(target, 0, row_bytes, height)?;
     let started = Instant::now();
-    match format.bytes_per_sample() {
-        1 => fill_plane::<u8>(plane_target, u8::MAX),
-        2 => fill_plane::<u16>(plane_target, format.integer_max()),
-        4 => fill_plane::<f32>(plane_target, 1.0),
-        bytes => {
+    match (format.bytes_per_sample(), format.sample_type()) {
+        (1, _) => fill_plane::<u8>(plane_target, u8::MAX),
+        (2, SampleType::Signed) => fill_plane::<i16>(plane_target, i16::MAX),
+        (2, _) => fill_plane::<u16>(plane_target, format.integer_max() as u16),
+        (4, SampleType::Float) => fill_plane::<f32>(plane_target, 1.0),
+        (4, SampleType::Signed) => fill_plane::<i32>(plane_target, i32::MAX),
+        (4, _) => fill_plane::<u32>(plane_target, u32::MAX),
+        (bytes, _) => {
             return Err(ImgSeqError::new(format!(
                 "unsupported alpha sample size {bytes}"
             )));
@@ -2118,9 +2166,9 @@ mod tests {
             assert_eq!(
                 gray.integer_max(),
                 if bits >= 16 {
-                    u16::MAX
+                    u32::from(u16::MAX)
                 } else {
-                    ((1u32 << bits) - 1) as u16
+                    (1u32 << bits) - 1
                 }
             );
             assert_eq!(gray.plane_count(), 1);
@@ -2166,7 +2214,7 @@ mod tests {
         assert_eq!(PixelFormat::Yuv420P10.integer_max(), 1023);
         assert_eq!(PixelFormat::Gray12.integer_max(), 4095);
         assert_eq!(PixelFormat::Yuv444P12.integer_max(), 4095);
-        assert_eq!(PixelFormat::Gray16.integer_max(), u16::MAX);
+        assert_eq!(PixelFormat::Gray16.integer_max(), u32::from(u16::MAX));
         // The fill of a format is the maximum of the alpha format it hands out.
         for format in [PixelFormat::Gray10, PixelFormat::Yuv444P12] {
             assert_eq!(format.alpha_format().integer_max(), format.integer_max());
@@ -2342,7 +2390,7 @@ mod tests {
             // Only the eight bit formats are stored in a byte.
             let word = if depth == 8 { 1 } else { 2 };
             assert_eq!(format.bytes_per_sample(), word, "{name}");
-            assert_eq!(format.integer_max(), ((1u32 << depth) - 1) as u16, "{name}");
+            assert_eq!(format.integer_max(), (1u32 << depth) - 1, "{name}");
             assert_eq!(format.alpha_format().bits_per_sample(), depth, "{name}");
             assert_eq!(
                 format.alpha_format().color_family(),

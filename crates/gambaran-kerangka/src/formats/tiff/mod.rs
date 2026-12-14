@@ -96,6 +96,8 @@ struct Layout {
     source: SourceColorType,
     /// Whether the samples are floats rather than integers.
     float: bool,
+    /// Whether the integer samples are signed.
+    signed: bool,
     /// Whether the samples are separated inks rather than channels, which a
     /// frame holds as rgb and, when there is a fifth sample, as alpha.
     separated: bool,
@@ -155,14 +157,6 @@ const COMPRESSIONS: &[u16] = &[
 ///
 /// Returns [`ImgSeqError`] for a directory this reader cannot describe.
 fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
-    // 2 is a signed integer, which no format here can hold.
-    if numbers(ifd, SAMPLE_FORMAT).first() == Some(&2) {
-        return Err(image_error(
-            action,
-            path,
-            "a page of signed samples is not one this reader decodes".to_owned(),
-        ));
-    }
     let compression = number(ifd, COMPRESSION, 1) as u16;
     if !COMPRESSIONS.contains(&compression) {
         return Err(image_error(
@@ -181,7 +175,18 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     let photometric = photometric as u16;
     let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
     let bits = number(ifd, BITS_PER_SAMPLE, 1);
-    let float = numbers(ifd, SAMPLE_FORMAT).first() == Some(&3);
+    let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
+    let float = sample_format == 3;
+    let signed = sample_format == 2;
+    if signed && !matches!(photometric, 0 | 1) {
+        return Err(image_error(
+            action,
+            path,
+            format!(
+                "a page of signed samples with photometric {photometric} is not one this reader decodes"
+            ),
+        ));
+    }
     let planar = number(ifd, PLANAR_CONFIGURATION, 1) == 2 && samples > 1;
     // A codec that carries its own channel count cannot be asked for a layout
     // it does not have. YCbCr is handled by `layout_ycbcr` below.
@@ -197,7 +202,7 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
                 ),
             ));
         }
-        LERC if !matches!(bits, 8 | 16 | 32) || (bits == 32 && !float) || photometric == 6 => {
+        LERC if !matches!(bits, 8 | 16 | 32) || photometric == 6 => {
             return Err(image_error(
                 action,
                 path,
@@ -321,6 +326,7 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
         color_type,
         source,
         float: bits[0] == 32,
+        signed: false,
         separated: false,
         palette: None,
         narrow: None,
@@ -362,6 +368,7 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
         color_type: ColorType::L8,
         source: SourceColorType::L8,
         float: false,
+        signed: false,
         separated: false,
         palette: None,
         narrow: Some(bits as u8),
@@ -405,6 +412,7 @@ fn layout_palette(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         color_type,
         source,
         float: false,
+        signed: false,
         separated: false,
         palette: Some(bits),
         narrow: None,
@@ -533,6 +541,7 @@ fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         color_type: ColorType::Rgb8,
         source: SourceColorType::Rgb8,
         float: false,
+        signed: false,
         separated: false,
         palette: None,
         narrow: None,
@@ -617,7 +626,18 @@ fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     let bits = number(ifd, BITS_PER_SAMPLE, 1) as u16;
     let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
     let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
-    let float = numbers(ifd, SAMPLE_FORMAT).first() == Some(&3);
+    let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
+    let float = sample_format == 3;
+    let signed = sample_format == 2;
+    if signed && !matches!(photometric, 0 | 1) {
+        return Err(image_error(
+            action,
+            path,
+            format!(
+                "a page of signed samples with photometric {photometric} is not one this reader decodes"
+            ),
+        ));
+    }
     match photometric {
         0 | 1 => {
             if samples != 1 {
@@ -629,7 +649,7 @@ fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
                     ),
                 ));
             }
-            gray_layout(bits, float, path, action)
+            gray_layout(bits, float, signed, path, action)
         }
         2 => match samples {
             3 => rgb_layout(bits, float, path, action),
@@ -657,13 +677,16 @@ fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     }
 }
 
-fn gray_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layout> {
-    let (color_type, source, sample_bytes) = match (bits, float) {
-        (8, false) => (ColorType::L8, SourceColorType::L8, 1),
-        (16, false) => (ColorType::L16, SourceColorType::L16, 2),
+fn gray_layout(bits: u16, float: bool, signed: bool, path: &Path, action: &str) -> Result<Layout> {
+    let (color_type, source, sample_bytes) = match (bits, float, signed) {
+        (8, false, false) => (ColorType::L8, SourceColorType::L8, 1),
+        (16, false, false) => (ColorType::L16, SourceColorType::L16, 2),
+        (16, false, true) => (ColorType::L16S, SourceColorType::L16S, 2),
+        (32, false, false) => (ColorType::L32, SourceColorType::L32, 4),
+        (32, false, true) => (ColorType::L32S, SourceColorType::L32S, 4),
         // A half float is widened, and a float gray page carries the label the
         // old adapter gave it.
-        (16, true) | (32, true) => (ColorType::L32F, SourceColorType::L16, 4),
+        (16, true, false) | (32, true, false) => (ColorType::L32F, SourceColorType::L16, 4),
         _ => {
             return Err(image_error(
                 action,
@@ -678,6 +701,7 @@ fn gray_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layo
         color_type,
         source,
         float,
+        signed,
         separated: false,
         palette: None,
         narrow: None,
@@ -705,6 +729,7 @@ fn rgb_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layou
         color_type,
         source,
         float,
+        signed: false,
         separated: false,
         palette: None,
         narrow: None,
@@ -732,6 +757,7 @@ fn rgba_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layo
         color_type,
         source,
         float,
+        signed: false,
         separated: false,
         palette: None,
         narrow: None,
@@ -758,6 +784,7 @@ fn cmyk_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
         color_type,
         source,
         float: false,
+        signed: false,
         separated: true,
         palette: None,
         narrow: None,
@@ -784,6 +811,7 @@ fn cmyka_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
         color_type,
         source,
         float: false,
+        signed: false,
         separated: true,
         palette: None,
         narrow: None,
@@ -804,6 +832,9 @@ fn format(layout: &Layout) -> PixelFormat {
     let base = match (layout.color_type, layout.sample_bytes) {
         (ColorType::L8 | ColorType::La8, _) => PixelFormat::Gray8,
         (ColorType::L16 | ColorType::La16, _) => PixelFormat::Gray16,
+        (ColorType::L16S, _) => PixelFormat::Gray16S,
+        (ColorType::L32, _) => PixelFormat::Gray32,
+        (ColorType::L32S, _) => PixelFormat::Gray32S,
         (ColorType::L32F | ColorType::La32F, _) => PixelFormat::Gray32F,
         (ColorType::Rgb8 | ColorType::Rgba8, _) => PixelFormat::Rgb8,
         (ColorType::Rgb16 | ColorType::Rgba16, _) => PixelFormat::Rgb16,
@@ -1384,6 +1415,7 @@ struct SampleShape {
     row_bytes: usize,
     bits: u32,
     float: bool,
+    signed: bool,
     narrow: Option<u8>,
     photometric: u16,
     predictor: u16,
@@ -1402,7 +1434,7 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
             (8, false) => {
                 let start = out.len();
                 out.extend_from_slice(&row[..count]);
-                if shape.photometric == 0 {
+                if shape.photometric == 0 && !shape.signed {
                     out[start..].iter_mut().for_each(|byte| *byte = !*byte);
                 }
             }
@@ -1410,7 +1442,7 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
                 if shape.little == cfg!(target_endian = "little") {
                     let start = out.len();
                     out.extend_from_slice(&row[..count * 2]);
-                    if shape.photometric == 0 {
+                    if shape.photometric == 0 && !shape.signed {
                         for sample in out[start..].as_chunks_mut::<2>().0 {
                             let value = u16::from_ne_bytes(*sample);
                             *sample = (0xffff - value).to_ne_bytes();
@@ -1430,7 +1462,7 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
                         } else {
                             u16::from_be_bytes(*source)
                         };
-                        let value = if shape.photometric == 0 {
+                        let value = if shape.photometric == 0 && !shape.signed {
                             0xffff - value
                         } else {
                             value
@@ -1462,6 +1494,39 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
                         u16::from_be_bytes(*source)
                     };
                     *target = f16::from_bits(value).to_f32().to_ne_bytes();
+                }
+            }
+            (32, false) => {
+                if shape.little == cfg!(target_endian = "little") {
+                    let start = out.len();
+                    out.extend_from_slice(&row[..count * 4]);
+                    if shape.photometric == 0 && !shape.signed {
+                        for sample in out[start..].as_chunks_mut::<4>().0 {
+                            let value = u32::from_ne_bytes(*sample);
+                            *sample = (u32::MAX - value).to_ne_bytes();
+                        }
+                    }
+                } else {
+                    let start = out.len();
+                    out.resize(start + count * 4, 0);
+                    for (target, source) in out[start..]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(row[..count * 4].as_chunks::<4>().0)
+                    {
+                        let value = if shape.little {
+                            u32::from_le_bytes(*source)
+                        } else {
+                            u32::from_be_bytes(*source)
+                        };
+                        let value = if shape.photometric == 0 && !shape.signed {
+                            u32::MAX - value
+                        } else {
+                            value
+                        };
+                        *target = value.to_ne_bytes();
+                    }
                 }
             }
             (32, true) => {
@@ -1565,6 +1630,13 @@ fn read_samples(
     let bits = number(ifd, BITS_PER_SAMPLE, 1) as u32;
     let fill_order = number(ifd, FILL_ORDER, 1) as u16;
     let predictor = number(ifd, PREDICTOR, 1) as u16;
+    if predictor == 3 && !layout.float {
+        return Err(image_error(
+            "decode",
+            path,
+            "the floating point predictor over integer samples is not one this reader undoes",
+        ));
+    }
     let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
     let little = order == ByteOrder::LittleEndian;
     let chunks = Chunks::new(ifd, width, height, samples, planar)?;
@@ -1646,6 +1718,7 @@ fn read_samples(
                 &decoded.pixels,
                 bits,
                 layout.float,
+                layout.signed,
                 photometric,
                 samples_in_blob,
                 out_bytes,
@@ -1767,6 +1840,7 @@ fn read_samples(
                         row_bytes: bytes,
                         bits,
                         float: layout.float,
+                        signed: layout.signed,
                         narrow: layout.narrow,
                         photometric,
                         predictor,
@@ -1803,6 +1877,7 @@ fn lerc_native(
     pixels: &lerc_core::PixelData,
     bits: u32,
     float: bool,
+    signed: bool,
     photometric: u16,
     expected_samples: usize,
     out_bytes: usize,
@@ -1842,6 +1917,14 @@ fn lerc_native(
                 out.extend_from_slice(&value.to_ne_bytes());
             }
         }
+        (16, false, PixelData::I16(values)) if signed => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            for &value in values {
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
         (16, false, PixelData::I16(values)) => {
             if values.len() != expected_samples {
                 return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
@@ -1852,6 +1935,27 @@ fn lerc_native(
                 } else {
                     value as u16
                 };
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        (32, false, PixelData::U32(values)) => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            for &value in values {
+                let value = if photometric == 0 && !signed {
+                    u32::MAX - value
+                } else {
+                    value
+                };
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        (32, false, PixelData::I32(values)) => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            for &value in values {
                 out.extend_from_slice(&value.to_ne_bytes());
             }
         }
@@ -3170,6 +3274,7 @@ mod tests {
     #[test]
     fn separated_samples_that_are_not_whole_pixels_are_refused() {
         let layout = Layout {
+            signed: false,
             channels: 4,
             sample_bytes: 1,
             color_type: ColorType::Rgb8,
@@ -3193,6 +3298,7 @@ mod tests {
     #[test]
     fn the_reorder_is_a_transpose_and_not_a_copy() {
         let layout = Layout {
+            signed: false,
             channels: 3,
             sample_bytes: 1,
             color_type: ColorType::Rgb8,
@@ -3500,5 +3606,43 @@ mod tests {
         assert_eq!(&samples[..3], [0, 257, 514]);
         assert_eq!(samples[16], 4112);
         assert_eq!(samples[16 * 8 - 1], 32639);
+    }
+
+    #[test]
+    fn lerc_integer_samples_stay_signed() {
+        let sixteen = lerc_native(
+            &lerc_core::PixelData::I16(vec![-1000, 2000]),
+            16,
+            false,
+            true,
+            1,
+            2,
+            2,
+        )
+        .expect("a signed sixteen bit blob is read");
+        assert_eq!(
+            sixteen,
+            [-1000i16, 2000]
+                .into_iter()
+                .flat_map(i16::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
+        let thirty_two = lerc_native(
+            &lerc_core::PixelData::I32(vec![-1_000_000_000, 2_000_000_000]),
+            32,
+            false,
+            true,
+            1,
+            2,
+            4,
+        )
+        .expect("a signed thirty-two bit blob is read");
+        assert_eq!(
+            thirty_two,
+            [-1_000_000_000i32, 2_000_000_000]
+                .into_iter()
+                .flat_map(i32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
     }
 }

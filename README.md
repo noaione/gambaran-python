@@ -70,6 +70,7 @@ pixels keep the file's layout until you call `convert()`:
 | mode | layout |
 | --- | --- |
 | `L`, `LA`, `RGB`, `RGBA` | `(height, width, channels)` buffer |
+| `I;16`, `I;16S`, `I;32`, `I;32S` | unsigned or signed 16/32-bit gray |
 | `F` | float gray, `(height, width)` |
 | `CMYK`, `CMYKA` | inks, 0 meaning none (JPEG, TIFF) |
 | `P` | `(height, width)` indices and `image.palette` |
@@ -79,8 +80,9 @@ pixels keep the file's layout until you call `convert()`:
   of YUV upsamples chroma via spline36.
 - JPEG and non-standard YCbCr TIFFs decode to RGB; animated palette and WebP
   frames compose to RGBA.
-- >8-bit integers are `uint16` in the low bits (10-bit white = `1023`); floats
-  are `float32`.
+- >8-bit unsigned integers are `uint16` or `uint32`; signed samples are `int16`
+  or `int32`. Low-bit depths keep their value in the low bits (10-bit white =
+  `1023`); floats are `float32`.
 - orientation is applied by default (`apply_orientation=False` to skip), with
   `exif` updated to match.
 - `icc_profile`, `exif`, and `dpi` pass through untouched; for full metadata
@@ -120,7 +122,7 @@ every operation returns a new immutable `Image`:
 
 ```python
 canvas = gambaran.new("L", (page.width * 2, page.height), 255).paste(page, (page.width, 0))
-img = gambaran.from_array(model_output)  # uint8, uint16, or float32
+img = gambaran.from_array(model_output)  # uint8, uint16, int16, uint32, int32, or float32
 ```
 
 | call | summary |

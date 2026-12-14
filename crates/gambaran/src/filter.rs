@@ -14,7 +14,7 @@ use libblur::{
 };
 
 use crate::{
-    convert::{load_into, raster_of, reserve, sample_bytes, store_into, white},
+    convert::{load_into, raster_with, reserve, sample_bytes, store_into, top},
     resize::{fill_blocks, fill_lines},
 };
 
@@ -62,7 +62,7 @@ pub fn median(raster: &Raster, size: usize, threads: usize) -> Result<Raster> {
     values
         .try_reserve_exact(row * height)
         .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
-    load_into(&raster.data, raster.bit_depth, &mut values);
+    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
     let mut out = vec![0.0f32; row * height];
     let margin = size / 2;
     let filter = |y: usize, line: &mut [f32]| {
@@ -103,12 +103,18 @@ pub fn median(raster: &Raster, size: usize, threads: usize) -> Result<Raster> {
         }
     });
     let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
-    store_into(raster.bit_depth, out.into_iter(), &mut data);
-    Ok(raster_of(
+    store_into(
+        raster.bit_depth,
+        raster.sample(),
+        out.into_iter(),
+        &mut data,
+    );
+    Ok(raster_with(
         raster.width,
         raster.height,
         channels,
         raster.bit_depth,
+        raster.sample(),
         data,
     ))
 }
@@ -195,25 +201,38 @@ pub fn extreme(raster: &Raster, size: usize, which: Extreme, threads: usize) -> 
     };
     if raster.bit_depth == 8 {
         let data = run(&raster.data);
-        return Ok(raster_of(raster.width, raster.height, channels, 8, data));
+        return Ok(raster_with(
+            raster.width,
+            raster.height,
+            channels,
+            8,
+            raster.sample(),
+            data,
+        ));
     }
     let mut values = Vec::new();
     values
         .try_reserve_exact(raster.data.len() / sample_bytes(raster.bit_depth))
         .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
-    load_into(&raster.data, raster.bit_depth, &mut values);
+    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
     let out = match which {
         Extreme::Min => extreme_of::<f32, true>(&values, dims, channels, size, threads),
         Extreme::Max => extreme_of::<f32, false>(&values, dims, channels, size, threads),
     };
     drop(values);
     let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
-    store_into(raster.bit_depth, out.into_iter(), &mut data);
-    Ok(raster_of(
+    store_into(
+        raster.bit_depth,
+        raster.sample(),
+        out.into_iter(),
+        &mut data,
+    );
+    Ok(raster_with(
         raster.width,
         raster.height,
         channels,
         raster.bit_depth,
+        raster.sample(),
         data,
     ))
 }
@@ -311,19 +330,22 @@ fn through(
     let weighed = premultiplied && channels.is_multiple_of(2);
     if raster.bit_depth == 8 && offset == 0.0 && !weighed {
         let data = lanes(&raster.data, size, channels, &bytes)?;
-        return Ok(raster_of(size.0, size.1, channels, 8, data));
+        return Ok(raster_with(
+            size.0,
+            size.1,
+            channels,
+            8,
+            raster.sample(),
+            data,
+        ));
     }
     let count = raster.data.len() / sample_bytes(raster.bit_depth);
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
         .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
-    load_into(&raster.data, raster.bit_depth, &mut values);
-    let top = if raster.float {
-        1.0
-    } else {
-        white(raster.bit_depth)
-    };
+    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
+    let top = top(raster.sample(), raster.bit_depth);
     if weighed {
         weigh(&mut values, channels, top, false);
     }
@@ -336,8 +358,20 @@ fn through(
         *value += offset;
     }
     let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
-    store_into(raster.bit_depth, out.into_iter(), &mut data);
-    Ok(raster_of(size.0, size.1, channels, raster.bit_depth, data))
+    store_into(
+        raster.bit_depth,
+        raster.sample(),
+        out.into_iter(),
+        &mut data,
+    );
+    Ok(raster_with(
+        size.0,
+        size.1,
+        channels,
+        raster.bit_depth,
+        raster.sample(),
+        data,
+    ))
 }
 
 /// Every channel convolved with `kernel` (`width` x `height`, odd both ways,
