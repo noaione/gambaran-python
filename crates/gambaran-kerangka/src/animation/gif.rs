@@ -2,7 +2,7 @@
 //!
 //! A gif is a sequence of *sub-rectangles* with their own palettes, their own
 //! transparency index and a disposal rule, drawn onto a logical screen.
-//! [`crate::formats::gif_decode`] decodes those sub-rectangles; the compositor
+//! [`crate::formats::gif::codecs`] decodes those sub-rectangles; the compositor
 //! here draws them.
 //!
 //! The compositor is a port of the one inside `image`'s `codecs/gif.rs` that
@@ -31,7 +31,7 @@
 
 use std::path::Path;
 
-use crate::formats::gif_decode::{DisposalMethod, Reader, Repeat};
+use crate::formats::gif::codecs::{DisposalMethod, Reader, Repeat};
 
 use crate::{
     decoder::{
@@ -469,7 +469,7 @@ fn blend_row_scalar(dispose: DisposalMethod, composed: &mut [u8], undisposed: &m
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use crate::formats::gif_decode::DisposalMethod;
+    use crate::formats::gif::codecs::DisposalMethod;
     use std::arch::aarch64::*;
 
     /// Four pixels a block, a select between the frame and the canvas.

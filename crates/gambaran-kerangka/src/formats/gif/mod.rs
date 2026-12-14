@@ -26,6 +26,8 @@
 
 use std::sync::Arc;
 
+pub(crate) mod codecs;
+
 use crate::{
     animation::gif as composite,
     decoder::{DecodedImage, Demand, ImageInfo, InputReader, Source},

@@ -44,7 +44,7 @@ use crate::{
     pixel::{Palette, PaletteFormat, PixelFormat, Transform, cmyk_to_rgb_interleaved},
 };
 
-use super::tiff_codecs;
+mod codecs;
 
 const IMAGE_WIDTH: u16 = 256;
 const IMAGE_LENGTH: u16 = 257;
@@ -1345,15 +1345,15 @@ impl<'a> ChunkDecoder<'a> {
             raw.iter_mut().for_each(|byte| *byte = byte.reverse_bits());
         }
         let mut unpacked = if matches!(self.compression, 2..=4) {
-            let fax = tiff_codecs::Fax {
+            let fax = codecs::Fax {
                 compression: self.compression,
                 options: self.options,
                 columns,
             };
-            tiff_codecs::unfax(&raw, &fax, rows)
+            codecs::unfax(&raw, &fax, rows)
                 .ok_or_else(|| image_error("decode", self.path, "a fax chunk is cut short"))?
         } else {
-            tiff_codecs::unpack(self.compression, &raw, limit)
+            codecs::unpack(self.compression, &raw, limit)
                 .map_err(|error| image_error("decode", self.path, error))?
         };
         if unpacked.len() < limit {
@@ -1597,7 +1597,7 @@ fn read_samples(
                 .get_mut(start..start + length)
                 .ok_or_else(|| image_error("decode", path, "a strip runs past the picture"))?;
             let source = chunk_bytes(data, &chunks, index, path)?;
-            tiff_codecs::unpack_into(compression, source, dest)
+            codecs::unpack_into(compression, source, dest)
                 .map_err(|error| image_error("decode", path, error))?;
             continue;
         }
@@ -1673,14 +1673,7 @@ fn read_samples(
             }
             let size = (bits / 8) as usize;
             for row in raw.to_mut().chunks_exact_mut(bytes) {
-                if !tiff_codecs::unpredict(
-                    row,
-                    predictor,
-                    size,
-                    chunk_samples,
-                    little,
-                    &mut scratch,
-                ) {
+                if !codecs::unpredict(row, predictor, size, chunk_samples, little, &mut scratch) {
                     return Err(image_error(
                         "decode",
                         path,
@@ -2101,7 +2094,7 @@ fn palette_indices(
                 ));
             }
             for row in raw.to_mut().chunks_exact_mut(chunk_row) {
-                if !tiff_codecs::unpredict(row, predictor, 1, 1, little, &mut scratch) {
+                if !codecs::unpredict(row, predictor, 1, 1, little, &mut scratch) {
                     return Err(image_error(
                         "decode",
                         path,
