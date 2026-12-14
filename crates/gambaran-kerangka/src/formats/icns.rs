@@ -9,20 +9,28 @@
 //! than handed out half-decoded.
 
 use std::{
-    io::{Cursor, Read, Seek},
+    io::{Read, Seek},
     path::Path,
 };
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
+    },
     error::{ImgSeqError, Result},
-    formats::identify,
+    formats::{identify, jp2, png},
     layout::{ColorType, Orientation, SourceColorType},
     pixel::{PixelFormat, Transform},
 };
 
 /// The eight bytes that start a PNG.
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+/// The twelve bytes that start a JPEG 2000 file.
+const JP2_SIGNATURE: &[u8; 12] = b"\0\0\0\x0cjP  \r\n\x87\n";
+
+/// The four bytes that start a bare JPEG 2000 codestream.
+const J2K_SIGNATURE: &[u8; 4] = b"\xff\x4f\xff\x51";
 
 /// The eight byte container header.
 const HEADER: usize = 8;
@@ -48,17 +56,45 @@ impl Entry<'_> {
         match &self.kind {
             b"ic04" => Some((16, 16)),
             b"ic05" => Some((32, 32)),
-            _ if self.payload.starts_with(PNG_SIGNATURE) => {
-                let decoder = png::Decoder::new(Cursor::new(self.payload));
-                let info = decoder.read_info().ok()?;
-                Some((info.info().width, info.info().height))
-            }
-            _ => None,
+            _ => payload_info(self.payload, Path::new("icns"))
+                .ok()
+                .flatten()
+                .map(|info| (info.width, info.height)),
         }
     }
 
     fn decodable(&self) -> bool {
-        matches!(&self.kind, b"ic04" | b"ic05") || self.payload.starts_with(PNG_SIGNATURE)
+        matches!(&self.kind, b"ic04" | b"ic05") || is_payload(self.payload)
+    }
+}
+
+fn is_png(payload: &[u8]) -> bool {
+    payload.starts_with(PNG_SIGNATURE)
+}
+
+fn is_jp2(payload: &[u8]) -> bool {
+    payload.starts_with(JP2_SIGNATURE) || payload.starts_with(J2K_SIGNATURE)
+}
+
+fn is_payload(payload: &[u8]) -> bool {
+    is_png(payload) || is_jp2(payload)
+}
+
+/// What a PNG or JPEG 2000 element states, in the mode that element holds.
+fn payload_info(payload: &[u8], _path: &Path) -> Result<Option<ImageInfo>> {
+    let source = Source::from_bytes(payload.to_vec());
+    let mut reader = source.open_reader()?;
+    if is_png(payload) {
+        png::image_info(
+            &source,
+            false,
+            Some(crate::formats::identify::Format::Png),
+            &mut reader,
+        )
+    } else if is_jp2(payload) {
+        Ok(Some(jp2::image_info(&source, false, &mut reader)?))
+    } else {
+        Ok(None)
     }
 }
 
@@ -109,10 +145,7 @@ fn best(entries: &[Entry<'_>]) -> Option<(usize, u32, u32)> {
     chosen.map(|(index, width, height, _)| (index, width, height))
 }
 
-fn decode_payload(entry: &Entry<'_>, path: &Path) -> Result<Vec<u8>> {
-    if entry.payload.starts_with(PNG_SIGNATURE) {
-        return crate::formats::ico::decode_png(entry.payload, path);
-    }
+fn decode_argb(entry: &Entry<'_>, path: &Path) -> Result<Vec<u8>> {
     let (width, height) = match &entry.kind {
         b"ic04" => (16usize, 16usize),
         b"ic05" => (32usize, 32usize),
@@ -167,6 +200,28 @@ pub fn image_info(
             "the icns holds no icon this reader decodes",
         )
     })?;
+    let payload = payload_info(entries[index].payload, label)?;
+    let (color_type, original_color_type, format, has_icc_profile, icc_profile, cicp) = payload
+        .map_or(
+            (
+                ColorType::Rgba8,
+                SourceColorType::Rgba8,
+                PixelFormat::Rgb8,
+                false,
+                None,
+                None,
+            ),
+            |info| {
+                (
+                    info.color_type,
+                    info.original_color_type,
+                    info.format,
+                    info.has_icc_profile,
+                    info.icc_profile,
+                    info.cicp,
+                )
+            },
+        );
     Ok(Some(ImageInfo {
         extra: Default::default(),
         route: None,
@@ -174,18 +229,18 @@ pub fn image_info(
         source: source.clone(),
         width,
         height,
-        color_type: ColorType::Rgba8,
-        original_color_type: SourceColorType::Rgba8,
-        has_icc_profile: false,
-        icc_profile: None,
+        color_type,
+        original_color_type,
+        has_icc_profile,
+        icc_profile,
         dpi: None,
         has_exif: false,
         exif: None,
-        cicp: None,
+        cicp,
         chroma_location: None,
         orientation: Orientation::NoTransforms,
         transform: Transform::IDENTITY,
-        format: PixelFormat::Rgb8,
+        format,
     }))
 }
 
@@ -224,8 +279,35 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             "the icon changed after probing",
         ));
     }
+    let entry = &entries[index];
+    if is_payload(entry.payload) {
+        let payload = payload_info(entry.payload, label)?
+            .ok_or_else(|| image_error("decode", label, "the selected element is not a payload"))?;
+        let mut decoded = if is_png(entry.payload) {
+            png::decode(
+                &payload,
+                Demand {
+                    packed: true,
+                    ..Demand::RAW
+                },
+            )
+            .map_err(|error| image_error("decode", label, error))?
+            .ok_or_else(|| image_error("decode", label, "the png payload is not a png"))?
+        } else {
+            jp2::decode(
+                &payload,
+                Demand {
+                    packed: true,
+                    ..Demand::RAW
+                },
+            )
+            .map_err(|error| image_error("decode", label, error))?
+        };
+        decoded.timings.open = open;
+        return Ok(decoded);
+    }
     let read_started = std::time::Instant::now();
-    let buffer = decode_payload(&entries[index], label)?;
+    let buffer = decode_argb(entry, label)?;
     let read = read_started.elapsed();
     Ok(DecodedImage {
         width: info.width,
@@ -251,13 +333,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jp2_payload_is_probed() {
+        let data = std::fs::read("../../tests/fixtures/alpha-jp2-rgb8.jp2").expect("fixture");
+        let info = payload_info(&data, Path::new("icon.icns"))
+            .expect("the payload is probed")
+            .expect("the payload is a jpeg 2000");
+        assert_eq!((info.width, info.height), (3, 2));
+    }
+
+    #[test]
     fn legacy_argb_is_reordered_into_rgba() {
         let payload: Vec<u8> = (0..16 * 16 * 4).map(|value| value as u8).collect();
         let entry = Entry {
             kind: *b"ic04",
             payload: &payload,
         };
-        let decoded = decode_payload(&entry, Path::new("icon.icns")).expect("the argb decodes");
+        let decoded = decode_argb(&entry, Path::new("icon.icns")).expect("the argb decodes");
         assert_eq!(
             &decoded[..4],
             [payload[1], payload[2], payload[3], payload[0]]

@@ -597,14 +597,26 @@ pub fn header(data: &[u8], start: usize, file_header: bool) -> Result<Header> {
 /// Returns [`ImgSeqError`] when the DIB is malformed or too shallow.
 pub(crate) fn header_ico(data: &[u8], start: usize) -> Result<Header> {
     let mut header = header(data, start, false)?;
-    if !matches!(header.image_type, ImageType::Rgb32 | ImageType::Bitfields32) {
+    if !matches!(
+        header.image_type,
+        ImageType::Palette
+            | ImageType::Rgb16
+            | ImageType::Rgb24
+            | ImageType::Rgb32
+            | ImageType::Bitfields16
+            | ImageType::Bitfields32
+            | ImageType::Rle8
+            | ImageType::Rle4
+    ) {
         return Err(ImgSeqError::new(format!(
             "an icon DIB payload of {} bits is not supported",
             header.bit_count
         )));
     }
     header.height /= 2;
-    header.has_alpha = true;
+    // A thirty-two bit payload carries its own alpha; the narrower ones get
+    // theirs, if any, from the AND mask, which the icon reader applies itself.
+    header.has_alpha = matches!(header.image_type, ImageType::Rgb32 | ImageType::Bitfields32);
     Ok(header)
 }
 

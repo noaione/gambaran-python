@@ -29,8 +29,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   application extension.
 - **PFM:** Portable Float Map `PF`/`Pf` files, in either byte order, read as
   32-bit float gray or RGB.
-- **ICNS:** Apple icon files, taking the largest PNG element and the legacy
-  32-bit ARGB elements.
+- **ICNS:** Apple icon files, taking the largest PNG or JPEG 2000 element at
+  its own mode and the legacy 32-bit ARGB elements.
+- **ICO:** DIB payloads at 16, 24 and palette depths, and PNG payloads in their
+  own mode rather than forced to RGBA8.
 - **JPEG-LS:** lossless `.jls` stills through `pure_jpegls`, in 8- and 16-bit
   gray and RGB.
 - **JPEG XR:** `.jxr`, `.wdp` and `.hdp` stills through `openreadout-jpegxr`,

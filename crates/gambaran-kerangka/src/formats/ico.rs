@@ -45,11 +45,13 @@ use std::{
 };
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
+    },
     error::{ImgSeqError, Result},
-    formats::bmp,
-    layout::{ColorType, Orientation, SourceColorType},
-    pixel::{PixelFormat, Transform},
+    formats::{bmp, png as png_reader},
+    layout::{ColorType, Orientation},
+    pixel::Transform,
 };
 
 /// The eight bytes that start a PNG.
@@ -299,12 +301,27 @@ pub fn image_info(
     // The payload decides the size, not the directory: a directory entry stores
     // its dimensions in one byte, and the picture is what the file really
     // holds.
-    let (width, height) = if payload.starts_with(PNG_SIGNATURE) {
-        png_dimensions(payload, label)?
-    } else {
-        let header = dib_header(payload, label)?;
-        (header.width, header.height)
-    };
+    let (width, height, color_type, original_color_type, format) =
+        if payload.starts_with(PNG_SIGNATURE) {
+            let info = png_info(payload, label)?;
+            (
+                info.width,
+                info.height,
+                info.color_type,
+                info.original_color_type,
+                info.format,
+            )
+        } else {
+            let header = dib_header(payload, label)?;
+            let color_type = header.color_type();
+            (
+                header.width,
+                header.height,
+                color_type,
+                color_type.into(),
+                header.format(),
+            )
+        };
     if !entry.matches(width, height) {
         return Err(image_error(
             "identify",
@@ -324,10 +341,8 @@ pub fn image_info(
         source: source.clone(),
         width,
         height,
-        // Every icon this reader takes is handed out as r,g,b,a: a PNG payload
-        // is required to be, and a DIB payload is forced to carry alpha.
-        color_type: ColorType::Rgba8,
-        original_color_type: SourceColorType::Rgba8,
+        color_type,
+        original_color_type,
         has_icc_profile: false,
         icc_profile: None,
         dpi: None,
@@ -337,18 +352,21 @@ pub fn image_info(
         chroma_location: None,
         orientation: Orientation::NoTransforms,
         transform: Transform::IDENTITY,
-        format: PixelFormat::Rgb8,
+        format,
     }))
 }
 
-/// The size a PNG payload states.
-fn png_dimensions(payload: &[u8], path: &Path) -> Result<(u32, u32)> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(payload));
-    let reader = decoder
-        .read_info()
-        .map_err(|error| image_error("identify", path, error))?;
-    let info = reader.info();
-    Ok((info.width, info.height))
+/// What a PNG payload states, which is the mode the icon is handed out as.
+fn png_info(payload: &[u8], path: &Path) -> Result<ImageInfo> {
+    let source = Source::from_bytes(payload.to_vec());
+    let mut reader = source.open_reader()?;
+    png_reader::image_info(
+        &source,
+        false,
+        Some(crate::formats::identify::Format::Png),
+        &mut reader,
+    )?
+    .ok_or_else(|| image_error("identify", path, "the png payload is not a png"))
 }
 
 /// The header of a DIB payload, with the two adjustments an icon needs.
@@ -395,12 +413,22 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         .ok_or_else(|| image_error("decode", label, "the selected entry is out of range"))?;
     let payload = payload(&data, entry, label)?;
 
+    if payload.starts_with(PNG_SIGNATURE) {
+        let payload_info = png_info(payload, label)?;
+        let mut decoded = png_reader::decode(
+            &payload_info,
+            Demand {
+                packed: true,
+                ..Demand::RAW
+            },
+        )
+        .map_err(|error| image_error("decode", label, error))?
+        .ok_or_else(|| image_error("decode", label, "the png payload is not a png"))?;
+        decoded.timings.open = open;
+        return Ok(decoded);
+    }
     let read_started = std::time::Instant::now();
-    let buffer = if payload.starts_with(PNG_SIGNATURE) {
-        decode_png(payload, label)?
-    } else {
-        decode_dib(payload, label)?
-    };
+    let (color_type, buffer) = decode_dib(payload, label)?;
     let read = read_started.elapsed();
 
     Ok(DecodedImage {
@@ -408,10 +436,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         height: info.height,
         format: info.format,
         transform: info.transform,
-        pixels: Pixels::Interleaved {
-            color_type: ColorType::Rgba8,
-            buffer,
-        },
+        pixels: Pixels::Interleaved { color_type, buffer },
         timings: DecodeTimings {
             open,
             metadata: std::time::Duration::ZERO,
@@ -422,38 +447,15 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     })
 }
 
-/// Decodes a PNG payload, which an icon requires to be r,g,b,a.
-pub(crate) fn decode_png(payload: &[u8], path: &Path) -> Result<Vec<u8>> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(payload));
-    let mut reader = decoder
-        .read_info()
-        .map_err(|error| image_error("decode", path, error))?;
-    let mut buffer = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
-    let info = reader
-        .next_frame(&mut buffer)
-        .map_err(|error| image_error("decode", path, error))?;
-    buffer.truncate(info.buffer_size());
-    // The icon format allows only r,g,b,a payloads, and the AND mask a DIB
-    // carries has no counterpart here: a payload that is not already four
-    // channels would otherwise be handed out with an alpha nobody stated.
-    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
-        return Err(image_error(
-            "decode",
-            path,
-            format!(
-                "a png payload is {:?} at {:?} bits, and an icon allows only r,g,b,a at eight",
-                info.color_type, info.bit_depth
-            ),
-        ));
-    }
-    Ok(buffer)
-}
-
 /// Decodes a DIB payload, then applies the AND mask that follows it.
-fn decode_dib(payload: &[u8], path: &Path) -> Result<Vec<u8>> {
+fn decode_dib(payload: &[u8], path: &Path) -> Result<(ColorType, Vec<u8>)> {
     let header = bmp::header_ico(payload, 0).map_err(|error| image_error("decode", path, error))?;
+    let color_type = header.color_type();
     let mut buffer =
         bmp::pixels(&header, payload).map_err(|error| image_error("decode", path, error))?;
+    if color_type != ColorType::Rgba8 {
+        return Ok((color_type, buffer));
+    }
 
     // The mask follows the pixel rows, one bit a pixel, padded to four bytes a
     // row, and only clears alpha: a set bit is fully transparent and a clear
@@ -487,7 +489,7 @@ fn decode_dib(payload: &[u8], path: &Path) -> Result<Vec<u8>> {
             }
         }
     }
-    Ok(buffer)
+    Ok((color_type, buffer))
 }
 
 #[cfg(test)]
@@ -502,6 +504,16 @@ mod tests {
     /// `ImageInfo` reads *that* entry rather than scoring the directory again.
     /// An `ImageInfo` built by hand has none and selects one itself, to the
     /// same picture.
+    #[test]
+    fn png_payload_probes() {
+        let data = std::fs::read("../../tests/fixtures/ico-png-rgb.ico").expect("fixture");
+        let (_, entries) = entries(&data).expect("directory");
+        let entry = best_entry(&entries).expect("entry");
+        let payload = payload(&data, entry, Path::new("ico-png-rgb.ico")).expect("payload");
+        let info = png_info(payload, Path::new("ico-png-rgb.ico")).expect("probed");
+        assert_eq!((info.width, info.height), (4, 4));
+    }
+
     #[test]
     fn the_probe_records_the_entry_its_decode_reads() {
         let path = fixture("ico-multi.ico");
@@ -627,7 +639,7 @@ mod tests {
         let entry = best_entry(&entries(&data).expect("read").1).expect("selected");
         let payload = payload(&data, entry, Path::new("ico-dib32.ico")).expect("the payload");
         let header = bmp::header_ico(payload, 0).expect("the header reads");
-        let decoded = decode_dib(payload, Path::new("ico-dib32.ico")).expect("decodes");
+        let (_, decoded) = decode_dib(payload, Path::new("ico-dib32.ico")).expect("decodes");
 
         let pixel_row = header.width as usize * 4;
         let mask_start = header.data_offset + pixel_row * header.height as usize;
@@ -662,7 +674,7 @@ mod tests {
         let pixel_row = header.width as usize * 4;
         let mask_start = header.data_offset + pixel_row * header.height as usize;
 
-        let plain = decode_dib(payload, Path::new("ico-dib32.ico")).expect("decodes");
+        let (_, plain) = decode_dib(payload, Path::new("ico-dib32.ico")).expect("decodes");
 
         // The top-left pixel is the last mask row's first bit, because both
         // the pixels and the mask run bottom to top.
@@ -670,7 +682,7 @@ mod tests {
         let last_row =
             mask_start + (header.height as usize - 1) * ((header.width as usize).div_ceil(32) * 4);
         marked[last_row] |= 0x80;
-        let cleared = decode_dib(&marked, Path::new("ico-dib32.ico")).expect("decodes");
+        let (_, cleared) = decode_dib(&marked, Path::new("ico-dib32.ico")).expect("decodes");
 
         assert_eq!(cleared[3], 0, "the marked pixel is transparent");
         assert_eq!(cleared[..3], plain[..3], "and keeps its colour");
