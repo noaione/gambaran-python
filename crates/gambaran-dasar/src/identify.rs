@@ -43,6 +43,7 @@ pub enum Format {
     Gif,
     Heif,
     Hdr,
+    Icns,
     Ico,
     Jp2,
     Jpeg,
@@ -73,6 +74,7 @@ impl Format {
             Self::Gif => &["gif"],
             Self::Heif => &["heic", "heif", "hif", "avci"],
             Self::Hdr => &["hdr", "rgbe", "pic"],
+            Self::Icns => &["icns"],
             Self::Ico => &["ico", "cur"],
             Self::Jp2 => &["jp2", "j2k", "jpc", "jpf", "jpx"],
             Self::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
@@ -111,7 +113,7 @@ impl Format {
 #[must_use]
 pub fn from_extension(path: &Path) -> Option<Format> {
     let extension = path.extension()?.to_str()?;
-    const ALL: [Format; 19] = [
+    const ALL: [Format; 20] = [
         Format::Avif,
         Format::Bmp,
         Format::Dds,
@@ -120,6 +122,7 @@ pub fn from_extension(path: &Path) -> Option<Format> {
         Format::Gif,
         Format::Heif,
         Format::Hdr,
+        Format::Icns,
         Format::Ico,
         Format::Jp2,
         Format::Jpeg,
@@ -279,6 +282,9 @@ pub fn identify(head: &[u8]) -> Option<Format> {
     // having been compared by the wrong prefix length.
     if starts(b"#?RADIANCE") || starts(b"#?RGBE") {
         return Some(Format::Hdr);
+    }
+    if starts(b"icns") {
+        return Some(Format::Icns);
     }
     // The netpbm magic is two bytes and then whitespace, so `P6 ` is a picture
     // where `P6x` is not.
@@ -605,6 +611,11 @@ mod tests {
         assert_eq!(identify(b"MM\x00\x2b\x00\x00"), Some(Format::Tiff));
         assert_eq!(identify(b"#?RADIANCE\n"), Some(Format::Hdr));
         assert_eq!(identify(b"#?RGBE\n"), Some(Format::Hdr));
+    }
+
+    #[test]
+    fn the_apple_icon_magic_is_named() {
+        assert_eq!(identify(b"icns\x00\x00\x00\x08"), Some(Format::Icns));
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub mod farbfeld;
 pub mod gif;
 pub mod hdr;
 pub mod heif;
+pub mod icns;
 pub mod ico;
 pub mod identify;
 pub mod jp2;

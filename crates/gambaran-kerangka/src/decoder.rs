@@ -44,6 +44,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         Some(Format::Jpeg) => formats::jpeg::decode(info, demand),
         Some(Format::Qoi) => formats::qoi::decode(info),
         Some(Format::Pfm) => formats::pfm::decode(info),
+        Some(Format::Icns) => formats::icns::decode(info),
         // Farbfeld has one spelling and no compression, so its rows
         // go straight into the frame and there is no buffered shape left.
         Some(Format::Farbfeld) => formats::farbfeld::stream(info),
@@ -538,6 +539,9 @@ fn describe(apply_rotation: bool, input: &mut Input) -> Result<Described> {
         // preamble, and that preamble is also where a comment is legal.
         Some(Format::Pfm) => {
             formats::pfm::image_info(&source, apply_rotation, route, input.reader()?)?
+        }
+        Some(Format::Icns) => {
+            formats::icns::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         Some(Format::Pnm) => {
             formats::pnm::image_info(&source, apply_rotation, route, input.reader()?)?

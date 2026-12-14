@@ -423,7 +423,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
 }
 
 /// Decodes a PNG payload, which an icon requires to be r,g,b,a.
-fn decode_png(payload: &[u8], path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn decode_png(payload: &[u8], path: &Path) -> Result<Vec<u8>> {
     let decoder = png::Decoder::new(std::io::Cursor::new(payload));
     let mut reader = decoder
         .read_info()
