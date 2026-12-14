@@ -70,6 +70,8 @@ lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", 
 hayro-ccitt = "0.6.0"
 pure_jpegls = "2.1.0"
 openreadout-jpegxr = "0.4.0"
+lerc-reader = { version = "0.5.2", default-features = false }
+lerc-core = "0.5.2"
 exr = "1.74.3"
 # HEIC (HEVC) stills
 hpvcd = { version = "0.3.8", default-features = false, features = [

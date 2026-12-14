@@ -12,7 +12,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `zune-jpeg`'s `arith` feature.
 - **TIFF:** the container is read by this tree over `gamut-ifd`. Strips and tiles
   decode here for uncompressed, LZW, Deflate, LZMA, Zstandard, PackBits, CCITT
-  G3/G4, JPEG, JPEG 2000 and WebP, including planar pages, palettes, YCbCr at
+  G3/G4, JPEG, JPEG 2000, LERC and WebP, including planar pages, palettes, YCbCr at
   4:2:0/4:2:2/4:4:4, horizontal and floating predictors, reversed bit order,
   16-bit and 32-bit float samples, and BigTIFF. JPEG 2000-in-TIFF and libtiff's
   LZMA header are new.

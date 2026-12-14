@@ -42,6 +42,8 @@ jxl 0.8.0: BSD-3-Clause
 jxl_simd 0.8.0: BSD-3-Clause
 jxl_transforms 0.8.0: BSD-3-Clause
 lebe 0.5.3: BSD-3-Clause
+lerc-core 0.5.2: MIT OR Apache-2.0
+lerc-reader 0.5.2: MIT OR Apache-2.0
 libblur 0.24.4: Apache-2.0 OR BSD-3-Clause
 libc 0.2.189: MIT OR Apache-2.0
 lzma-rust2 0.26.1: Apache-2.0

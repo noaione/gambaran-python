@@ -80,6 +80,7 @@ const ICC_PROFILE: u16 = 34675;
 const OLD_JPEG: u16 = 6;
 const MODERN_JPEG: u16 = 7;
 const JPEG2000: u16 = 34712;
+const LERC: u16 = 34887;
 const WEBP: u16 = 50001;
 
 /// What a header's colour type says the samples are.
@@ -143,6 +144,7 @@ const COMPRESSIONS: &[u16] = &[
     32946,
     JPEG2000,
     34925,
+    34887,
     50000,
     WEBP,
 ];
@@ -192,6 +194,15 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
                 path,
                 format!(
                     "a jpeg page of {samples} samples with photometric {photometric} is not one this reader decodes"
+                ),
+            ));
+        }
+        LERC if !matches!(bits, 8 | 16 | 32) || (bits == 32 && !float) || photometric == 6 => {
+            return Err(image_error(
+                action,
+                path,
+                format!(
+                    "a lerc page of {bits} bits with photometric {photometric} is not one this reader decodes"
                 ),
             ));
         }
@@ -1601,6 +1612,61 @@ fn read_samples(
                 .map_err(|error| image_error("decode", path, error))?;
             continue;
         }
+        if compression == LERC {
+            if fill_order != 1 || predictor != 1 {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a lerc page with a fill order or predictor is not one this reader decodes",
+                ));
+            }
+            let blob = chunk_bytes(data, &chunks, index, path)?;
+            let decoded =
+                lerc_reader::decode(blob).map_err(|error| image_error("decode", path, error))?;
+            let info = &decoded.info;
+            if info.width != chunk_width
+                || info.height != stored_rows
+                || info.depth != chunk_samples as u32
+            {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a lerc blob does not match the strip it fills",
+                ));
+            }
+            if info.has_mask() {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "a masked lerc page is not one this reader decodes",
+                ));
+            }
+            let samples_in_blob = chunk_width as usize * stored_rows as usize * chunk_samples;
+            let converted = lerc_native(
+                &decoded.pixels,
+                bits,
+                layout.float,
+                photometric,
+                samples_in_blob,
+                out_bytes,
+            )?;
+            let source_row = chunk_width as usize * chunk_samples * out_bytes;
+            let target_row = if planar {
+                width as usize * out_bytes
+            } else {
+                width as usize * samples * out_bytes
+            };
+            let target_base = if planar { plane * plane_bytes } else { 0 };
+            for row in 0..used_rows as usize {
+                let from = &converted[row * source_row..];
+                let to = target_base
+                    + (y0 as usize + row) * target_row
+                    + x0 as usize * chunk_samples * out_bytes;
+                let len = used_columns as usize * chunk_samples * out_bytes;
+                buffer[to..to + len].copy_from_slice(&from[..len]);
+            }
+            continue;
+        }
         if matches!(compression, OLD_JPEG | MODERN_JPEG | JPEG2000 | WEBP) {
             if planar {
                 return Err(image_error(
@@ -1730,6 +1796,81 @@ fn read_samples(
         }
     }
     Ok((buffer, planes, stride))
+}
+
+/// Expands LERC's native typed samples into the frame's bytes.
+fn lerc_native(
+    pixels: &lerc_core::PixelData,
+    bits: u32,
+    float: bool,
+    photometric: u16,
+    expected_samples: usize,
+    out_bytes: usize,
+) -> Result<Vec<u8>> {
+    use lerc_core::PixelData;
+    let mut out = Vec::with_capacity(expected_samples * out_bytes);
+    match (bits, float, pixels) {
+        (8, false, PixelData::U8(values)) => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            out.extend(
+                values
+                    .iter()
+                    .map(|value| if photometric == 0 { !*value } else { *value }),
+            );
+        }
+        (8, false, PixelData::I8(values)) => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            out.extend(values.iter().map(|value| {
+                let value = *value as u8;
+                if photometric == 0 { !value } else { value }
+            }));
+        }
+        (16, false, PixelData::U16(values)) => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            for &value in values {
+                let value = if photometric == 0 {
+                    0xffff - value
+                } else {
+                    value
+                };
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        (16, false, PixelData::I16(values)) => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            for &value in values {
+                let value = if photometric == 0 {
+                    0xffff - (value as u16)
+                } else {
+                    value as u16
+                };
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        (32, true, PixelData::F32(values)) => {
+            if values.len() != expected_samples {
+                return Err(ImgSeqError::new("a lerc blob has the wrong sample count"));
+            }
+            for &value in values {
+                let value = if photometric == 0 { 1.0 - value } else { value };
+                out.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        _ => {
+            return Err(ImgSeqError::new(
+                "a lerc blob's sample type is not one this reader decodes",
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Decodes one jpeg strip into interleaved samples.
@@ -2050,7 +2191,7 @@ fn palette_indices(
     bits: u8,
 ) -> Result<Vec<u16>> {
     let compression = number(ifd, COMPRESSION, 1) as u16;
-    if matches!(compression, OLD_JPEG | MODERN_JPEG | JPEG2000 | WEBP) {
+    if matches!(compression, OLD_JPEG | MODERN_JPEG | JPEG2000 | WEBP | LERC) {
         return Err(image_error(
             "decode",
             path,
