@@ -68,7 +68,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", 
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 hayro-ccitt = "0.6.0"
-pure_jpegls = "2.1.0"
+pure_jpegls = "3.0.0"
 openreadout-jpegxr = "0.4.0"
 lerc-reader = { version = "0.5.2", default-features = false }
 lerc-core = "0.5.2"
@@ -90,10 +90,10 @@ hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = [
     "std",
     "simd"
 ] }
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "5430a1707c14b129d1ced125bdd9bc9336211c58", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "e7dc0827a06a4a875fe5f477061188344874b899", default-features = false, features = [
     "std"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "5430a1707c14b129d1ced125bdd9bc9336211c58", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "e7dc0827a06a4a875fe5f477061188344874b899", default-features = false, features = [
     "std",
     "neon",
     "x86",
