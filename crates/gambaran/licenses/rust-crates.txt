@@ -63,7 +63,7 @@ openreadout-jpegxr 0.4.0: BSD-2-Clause
 pic-scale 0.7.17: BSD-3-Clause OR Apache-2.0
 png 0.18.1: MIT OR Apache-2.0
 portable-atomic 1.15.0: Apache-2.0 OR MIT
-pure_jpegls 3.0.0: MIT OR Apache-2.0
+pure_jpegls 3.1.0: MIT OR Apache-2.0
 pxfm 0.2.1: BSD-3-Clause OR Apache-2.0
 pyo3 0.30.1: MIT OR Apache-2.0
 pyo3-ffi 0.30.1: MIT OR Apache-2.0
@@ -87,7 +87,7 @@ wpd 0.2.0: BSD-2-Clause
 yuv 0.8.23: BSD-3-Clause OR Apache-2.0
 zerocopy 0.8.57: BSD-2-Clause OR Apache-2.0 OR MIT
 zlib-rs 0.6.8: Zlib
-zune-core 0.5.4: MIT OR Apache-2.0 OR Zlib
+zune-core 0.5.5: MIT OR Apache-2.0 OR Zlib
 zune-inflate 0.2.54: MIT OR Apache-2.0 OR Zlib
 zune-jpeg 0.5.16-rc4: MIT OR Apache-2.0 OR Zlib
 
@@ -2642,7 +2642,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-lzma-rust2 0.26.1, multiversion 0.8.1, static_assertions 1.1.0, target-features 0.1.6, zune-core 0.5.4, zune-jpeg 0.5.16-rc4
+lzma-rust2 0.26.1, multiversion 0.8.1, static_assertions 1.1.0, target-features 0.1.6, zune-core 0.5.5, zune-jpeg 0.5.16-rc4
 --------------------------------------------------------------------------------
 
 Apache License
@@ -4262,7 +4262,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 --------------------------------------------------------------------------------
-zune-core 0.5.4, zune-jpeg 0.5.16-rc4
+zune-core 0.5.5, zune-jpeg 0.5.16-rc4
 --------------------------------------------------------------------------------
 
 MIT License
@@ -4288,7 +4288,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
-zune-core 0.5.4, zune-jpeg 0.5.16-rc4
+zune-core 0.5.5, zune-jpeg 0.5.16-rc4
 --------------------------------------------------------------------------------
 
 zlib License

@@ -692,9 +692,9 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegls"
-version = "3.0.0"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2746d954ac0ad91be5961141a894a0ba2edde4a9409d1c599b8b573b5d4006d2"
+checksum = "cde970fca22f071be6b5f748d2f0c539922340f1f64ba61ccce2ad3b298cefef"
 dependencies = [
  "thiserror",
 ]
@@ -1081,8 +1081,8 @@ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zune-core"
-version = "0.5.4"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=e7dc0827a06a4a875fe5f477061188344874b899#e7dc0827a06a4a875fe5f477061188344874b899"
+version = "0.5.5"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=0619dc0856d32682814b2b2711e133aa5d9355e9#0619dc0856d32682814b2b2711e133aa5d9355e9"
 
 [[package]]
 name = "zune-inflate"
@@ -1096,7 +1096,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.16-rc4"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=e7dc0827a06a4a875fe5f477061188344874b899#e7dc0827a06a4a875fe5f477061188344874b899"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=0619dc0856d32682814b2b2711e133aa5d9355e9#0619dc0856d32682814b2b2711e133aa5d9355e9"
 dependencies = [
  "zune-core",
 ]
