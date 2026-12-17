@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Nothing yet!
+
+## [0.0.3] - 2026-12-17
+
 ### Added
 
 - **Modes:** `I;16`, `I;16S`, `I;32` and `I;32S`, unsigned and signed 16 and
