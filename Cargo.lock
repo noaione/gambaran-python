@@ -1082,7 +1082,7 @@ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 [[package]]
 name = "zune-core"
 version = "0.5.5"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=0619dc0856d32682814b2b2711e133aa5d9355e9#0619dc0856d32682814b2b2711e133aa5d9355e9"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=d1b94ea97e7774b5cf22f2caf5112e19ed0fa33e#d1b94ea97e7774b5cf22f2caf5112e19ed0fa33e"
 
 [[package]]
 name = "zune-inflate"
@@ -1096,7 +1096,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.16-rc4"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=0619dc0856d32682814b2b2711e133aa5d9355e9#0619dc0856d32682814b2b2711e133aa5d9355e9"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=d1b94ea97e7774b5cf22f2caf5112e19ed0fa33e#d1b94ea97e7774b5cf22f2caf5112e19ed0fa33e"
 dependencies = [
  "zune-core",
 ]
