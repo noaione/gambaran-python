@@ -60,6 +60,9 @@ const ADAM7_PASSES: [(u32, u32, u32, u32); 7] = [
     (0, 1, 1, 2),
 ];
 
+/// The deflate window fdeflate needs kept behind the current output.
+const LOOKBACK_SIZE: usize = 32 * 1024;
+
 /// The options every zune-png decoder here is built with.
 ///
 /// zune-png's default limits refuse an image wider or taller than 16384 pixels,
@@ -133,34 +136,57 @@ fn header_facts(mut file: impl Read) -> HeaderFacts {
             break;
         }
         read = next;
-        let mut payload = vec![0; length];
-        if file.read_exact(&mut payload).is_err() || file.read_exact(&mut [0; CRC_LENGTH]).is_err()
-        {
+        let wanted = match kind {
+            b"IHDR" if length == 13 => Some(13),
+            b"cICP" if length == 4 && facts.cicp.is_none() => Some(4),
+            b"cLLI" if length == 8 => Some(8),
+            b"mDCv" if length == 24 => Some(24),
+            _ => None,
+        };
+        let mut payload = [0u8; 24];
+        if let Some(wanted) = wanted {
+            if file.read_exact(&mut payload[..wanted]).is_err() {
+                break;
+            }
+            match kind {
+                b"IHDR" => {
+                    facts.bit_depth = Some(payload[8]);
+                    facts.color_type = Some(payload[9]);
+                }
+                b"cICP" => facts.cicp = cicp_chunk(&payload[..4]),
+                b"cLLI" => {
+                    facts.content_light_level = Some(u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]));
+                }
+                b"mDCv" => {
+                    facts.mastering_max_luminance = Some(u32::from_be_bytes([
+                        payload[16],
+                        payload[17],
+                        payload[18],
+                        payload[19],
+                    ]));
+                }
+                _ => {}
+            }
+        } else if discard(&mut file, length).is_err() {
             break;
         }
-        match kind {
-            b"IHDR" if payload.len() == 13 => {
-                facts.bit_depth = Some(payload[8]);
-                facts.color_type = Some(payload[9]);
-            }
-            b"cICP" if facts.cicp.is_none() => facts.cicp = cicp_chunk(&payload),
-            b"cLLI" if payload.len() == 8 => {
-                facts.content_light_level = Some(u32::from_be_bytes([
-                    payload[0], payload[1], payload[2], payload[3],
-                ]));
-            }
-            b"mDCv" if payload.len() == 24 => {
-                facts.mastering_max_luminance = Some(u32::from_be_bytes([
-                    payload[16],
-                    payload[17],
-                    payload[18],
-                    payload[19],
-                ]));
-            }
-            _ => {}
+        if file.read_exact(&mut [0; CRC_LENGTH]).is_err() {
+            break;
         }
     }
     facts
+}
+
+fn discard(file: &mut impl Read, mut remaining: usize) -> std::io::Result<()> {
+    let mut scratch = [0u8; 1024];
+    while remaining > 0 {
+        let take = remaining.min(scratch.len());
+        file.read_exact(&mut scratch[..take])?;
+        remaining -= take;
+    }
+    Ok(())
 }
 
 /// The colour a `cICP` chunk among the header chunks states, if any.
@@ -566,24 +592,57 @@ fn pass_dimensions(width: u32, height: u32, index: usize) -> (u32, u32) {
     (pass_width, pass_height)
 }
 
-fn unpack_index(row: &[u8], x: usize, bits: usize) -> u8 {
+fn row_bytes_for(width: usize, bits: usize) -> Option<usize> {
+    width
+        .checked_mul(bits)
+        .and_then(|value| value.checked_add(7))
+        .map(|value| value / 8)
+}
+
+fn unpack_line(line: &[u8], dest: &mut [u8], bits: usize) {
     match bits {
-        8 => row[x],
         4 => {
-            let byte = row[x / 2];
-            if x.is_multiple_of(2) {
-                byte >> 4
-            } else {
-                byte & 0x0F
+            let pairs = dest.len() / 2;
+            for (index, &byte) in line.iter().take(pairs).enumerate() {
+                dest[index * 2] = byte >> 4;
+                dest[index * 2 + 1] = byte & 0x0F;
+            }
+            if dest.len() % 2 == 1 {
+                dest[dest.len() - 1] = line[pairs] >> 4;
             }
         }
         2 => {
-            let byte = row[x / 4];
-            (byte >> (6 - 2 * (x % 4))) & 0b11
+            let groups = dest.len() / 4;
+            for (index, &byte) in line.iter().take(groups).enumerate() {
+                let base = index * 4;
+                dest[base] = byte >> 6;
+                dest[base + 1] = (byte >> 4) & 0b11;
+                dest[base + 2] = (byte >> 2) & 0b11;
+                dest[base + 3] = byte & 0b11;
+            }
+            let base = groups * 4;
+            if base < dest.len() {
+                let byte = line[groups];
+                for (offset, index) in (base..dest.len()).enumerate() {
+                    dest[index] = (byte >> (6 - 2 * offset)) & 0b11;
+                }
+            }
         }
         _ => {
-            let byte = row[x / 8];
-            (byte >> (7 - (x % 8))) & 1
+            let groups = dest.len() / 8;
+            for (index, &byte) in line.iter().take(groups).enumerate() {
+                let base = index * 8;
+                for bit in 0..8 {
+                    dest[base + bit] = (byte >> (7 - bit)) & 1;
+                }
+            }
+            let base = groups * 8;
+            if base < dest.len() {
+                let byte = line[groups];
+                for (offset, index) in (base..dest.len()).enumerate() {
+                    dest[index] = (byte >> (7 - offset)) & 1;
+                }
+            }
         }
     }
 }
@@ -602,41 +661,43 @@ fn paeth(left: u8, up: u8, upper_left: u8) -> u8 {
     }
 }
 
-fn unfilter_row(
+fn unfilter_into(
     filter: u8,
-    line: &mut [u8],
+    source: &[u8],
     previous: &[u8],
+    dest: &mut [u8],
     bpp: usize,
     path: &Path,
 ) -> Result<()> {
     match filter {
-        0 => {}
+        0 => dest.copy_from_slice(source),
         1 => {
-            for i in bpp..line.len() {
-                line[i] = line[i].wrapping_add(line[i - bpp]);
+            for i in 0..source.len() {
+                let left = if i >= bpp { dest[i - bpp] } else { 0 };
+                dest[i] = source[i].wrapping_add(left);
             }
         }
         2 => {
-            for (byte, &up) in line.iter_mut().zip(previous) {
-                *byte = byte.wrapping_add(up);
+            for i in 0..source.len() {
+                dest[i] = source[i].wrapping_add(previous[i]);
             }
         }
         3 => {
-            for i in 0..line.len() {
+            for i in 0..source.len() {
                 let left = if i >= bpp {
-                    u16::from(line[i - bpp])
+                    u16::from(dest[i - bpp])
                 } else {
                     0
                 };
                 let up = u16::from(previous[i]);
-                line[i] = line[i].wrapping_add(((left + up) / 2) as u8);
+                dest[i] = source[i].wrapping_add(((left + up) / 2) as u8);
             }
         }
         4 => {
-            for i in 0..line.len() {
-                let left = i.checked_sub(bpp).map_or(0, |at| line[at]);
-                let upper_left = i.checked_sub(bpp).map_or(0, |at| previous[at]);
-                line[i] = line[i].wrapping_add(paeth(left, previous[i], upper_left));
+            for i in 0..source.len() {
+                let left = if i >= bpp { dest[i - bpp] } else { 0 };
+                let upper_left = if i >= bpp { previous[i - bpp] } else { 0 };
+                dest[i] = source[i].wrapping_add(paeth(left, previous[i], upper_left));
             }
         }
         other => {
@@ -650,21 +711,146 @@ fn unfilter_row(
     Ok(())
 }
 
-fn read_scanline<R: Read>(
-    decoder: &mut R,
-    filter: &mut [u8; 1],
-    line: &mut [u8],
-) -> std::io::Result<()> {
-    decoder.read_exact(filter)?;
-    decoder.read_exact(line)
+/// Streams scanlines out of the IDAT stream through fdeflate, keeping the
+/// decompression window intact.
+struct IdatInflater<'a> {
+    decompressor: fdeflate::Decompressor,
+    idat: IdatReader<'a>,
+    input: Vec<u8>,
+    input_start: usize,
+    input_end: usize,
+    eof: bool,
+    window: Vec<u8>,
+    filled: usize,
+    start: usize,
+}
+
+impl<'a> IdatInflater<'a> {
+    fn new(reader: &'a mut InputReader, first_idat: u64, max_row: usize, total: usize) -> Self {
+        let mut decompressor = fdeflate::Decompressor::new();
+        decompressor.ignore_adler32();
+        let preferred = LOOKBACK_SIZE.max(max_row).saturating_add(64 * 1024);
+        let window_len = total.min(preferred).max(max_row).max(1);
+        Self {
+            decompressor,
+            idat: IdatReader::new(reader, first_idat),
+            input: vec![0u8; 32 * 1024],
+            input_start: 0,
+            input_end: 0,
+            eof: false,
+            window: vec![0u8; window_len],
+            filled: 0,
+            start: 0,
+        }
+    }
+
+    fn compact(&mut self) {
+        let keep_from = self.filled.saturating_sub(LOOKBACK_SIZE);
+        let discard = self.start.min(keep_from);
+        if discard > 0 {
+            self.window.copy_within(discard..self.filled, 0);
+            self.filled -= discard;
+            self.start -= discard;
+        }
+    }
+
+    /// Makes at least `needed` bytes available from `start`; answers `false`
+    /// when the stream ends first.
+    fn ensure(&mut self, needed: usize, path: &Path) -> Result<bool> {
+        while self.filled - self.start < needed {
+            self.compact();
+            if self.filled >= self.window.len() {
+                return Ok(false);
+            }
+            if self.input_start == self.input_end && !self.eof {
+                let read = self
+                    .idat
+                    .read(&mut self.input)
+                    .map_err(|error| image_error("decode", path, error))?;
+                if read == 0 {
+                    self.eof = true;
+                } else {
+                    self.input_start = 0;
+                    self.input_end = read;
+                }
+            }
+            let end_of_input = self.eof && self.input_start == self.input_end;
+            let input = &self.input[self.input_start..self.input_end];
+            let window_len = self.window.len();
+            let (consumed, produced) = self
+                .decompressor
+                .read(
+                    input,
+                    &mut self.window[..window_len],
+                    self.filled,
+                    end_of_input,
+                )
+                .map_err(|error| {
+                    image_error(
+                        "decode",
+                        path,
+                        format!("png image data is corrupt: {error:?}"),
+                    )
+                })?;
+            self.input_start += consumed;
+            self.filled += produced;
+            if self.decompressor.is_done() {
+                if self.filled - self.start < needed {
+                    return Ok(false);
+                }
+                break;
+            }
+            if consumed == 0 && produced == 0 {
+                if end_of_input {
+                    return Ok(false);
+                }
+                if self.input_start == self.input_end {
+                    continue;
+                }
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "png image data made no progress",
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    fn row(&self, needed: usize) -> &[u8] {
+        &self.window[self.start..self.start + needed]
+    }
+
+    fn advance(&mut self, amount: usize) {
+        self.start += amount;
+    }
+}
+
+fn ensure_row(
+    inflater: &mut IdatInflater<'_>,
+    needed: usize,
+    path: &Path,
+    allow_truncated: bool,
+) -> Result<bool> {
+    match inflater.ensure(needed, path) {
+        Ok(true) => Ok(true),
+        Ok(false) if allow_truncated => Ok(false),
+        Ok(false) => Err(image_error(
+            "decode",
+            path,
+            "png image data is shorter than its header states",
+        )),
+        Err(_) if allow_truncated => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Decodes an indexed png into palette indices, keeping the palette and reading
 /// the packed samples zune-png does not hand out.
 ///
 /// zune-png expands every palette to r,g,b and offers no identity transform, so
-/// the IDAT stream is inflated here one scanline at a time and unfiltered and
-/// deinterlaced with `flate2`. The packed rows are unpacked straight into the
+/// the IDAT stream is inflated here one scanline at a time with fdeflate and
+/// unfiltered and deinterlaced. The packed rows are unpacked straight into the
 /// one index buffer, which is the shape [`Pixels::Indexed`] hands out.
 fn decode_indexed_png(
     reader: &mut InputReader,
@@ -713,11 +899,43 @@ fn decode_indexed_png(
     let pixel_count = width
         .checked_mul(height)
         .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+    let mut max_row = 0usize;
+    let mut total_raw = 0usize;
+    if interlaced {
+        for index in 0..ADAM7_PASSES.len() {
+            let (pass_width, pass_height) = pass_dimensions(width as u32, height as u32, index);
+            if pass_width == 0 || pass_height == 0 {
+                continue;
+            }
+            let row_bytes = row_bytes_for(pass_width as usize, bits)
+                .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+            let stride = row_bytes
+                .checked_add(1)
+                .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+            max_row = max_row.max(stride);
+            let rows =
+                usize::try_from(pass_height).map_err(|_| ImgSeqError::new("image is too large"))?;
+            total_raw = total_raw
+                .checked_add(
+                    rows.checked_mul(stride)
+                        .ok_or_else(|| ImgSeqError::new("image is too large"))?,
+                )
+                .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+        }
+    } else {
+        let row_bytes =
+            row_bytes_for(width, bits).ok_or_else(|| ImgSeqError::new("image is too large"))?;
+        max_row = row_bytes
+            .checked_add(1)
+            .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+        total_raw = height
+            .checked_mul(max_row)
+            .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+    }
+
     let read_started = Instant::now();
-    let idat = IdatReader::new(reader, first_idat);
-    let mut decoder = flate2::read::ZlibDecoder::new(idat);
+    let mut inflater = IdatInflater::new(reader, first_idat, max_row, total_raw);
     let mut indices = vec![0u8; pixel_count];
-    let mut filter = [0u8; 1];
 
     if interlaced {
         'passes: for (index, &(x0, y0, dx, dy)) in ADAM7_PASSES.iter().enumerate() {
@@ -725,55 +943,104 @@ fn decode_indexed_png(
             if pass_width == 0 || pass_height == 0 {
                 continue;
             }
-            let row_bytes = (pass_width as usize)
-                .checked_mul(bits)
-                .and_then(|value| value.checked_add(7))
-                .map(|value| value / 8)
+            let row_bytes = row_bytes_for(pass_width as usize, bits)
                 .ok_or_else(|| ImgSeqError::new("image is too large"))?;
             let mut previous = vec![0u8; row_bytes];
             let mut line = vec![0u8; row_bytes];
             for pass_row in 0..pass_height as usize {
-                if let Err(error) = read_scanline(&mut decoder, &mut filter, &mut line) {
-                    if info.extra.allow_truncated {
-                        break 'passes;
-                    }
-                    return Err(image_error("decode", label, error));
+                if !ensure_row(
+                    &mut inflater,
+                    row_bytes + 1,
+                    label,
+                    info.extra.allow_truncated,
+                )? {
+                    break 'passes;
                 }
-                unfilter_row(filter[0], &mut line, &previous, 1, label)?;
+                let raw = inflater.row(row_bytes + 1);
+                unfilter_into(raw[0], &raw[1..], &previous, &mut line, 1, label)?;
+                inflater.advance(row_bytes + 1);
                 let y = y0 as usize + pass_row * dy as usize;
                 let row_start = y * width;
-                for column in 0..pass_width as usize {
-                    let x = x0 as usize + column * dx as usize;
-                    indices[row_start + x] = unpack_index(&line, column, bits);
+                let columns = pass_width as usize;
+                match bits {
+                    8 => {
+                        for (column, &value) in line.iter().take(columns).enumerate() {
+                            let x = x0 as usize + column * dx as usize;
+                            indices[row_start + x] = value;
+                        }
+                    }
+                    4 => {
+                        for column in 0..columns {
+                            let byte = line[column / 2];
+                            let value = if column.is_multiple_of(2) {
+                                byte >> 4
+                            } else {
+                                byte & 0x0F
+                            };
+                            let x = x0 as usize + column * dx as usize;
+                            indices[row_start + x] = value;
+                        }
+                    }
+                    2 => {
+                        for column in 0..columns {
+                            let byte = line[column / 4];
+                            let value = (byte >> (6 - 2 * (column % 4))) & 0b11;
+                            let x = x0 as usize + column * dx as usize;
+                            indices[row_start + x] = value;
+                        }
+                    }
+                    _ => {
+                        for column in 0..columns {
+                            let byte = line[column / 8];
+                            let value = (byte >> (7 - (column % 8))) & 1;
+                            let x = x0 as usize + column * dx as usize;
+                            indices[row_start + x] = value;
+                        }
+                    }
                 }
                 std::mem::swap(&mut previous, &mut line);
             }
         }
     } else {
-        let row_bytes = width
-            .checked_mul(bits)
-            .and_then(|value| value.checked_add(7))
-            .map(|value| value / 8)
-            .ok_or_else(|| ImgSeqError::new("image is too large"))?;
-        let mut previous = vec![0u8; row_bytes];
-        let mut line = vec![0u8; row_bytes];
-        for row in 0..height {
-            if let Err(error) = read_scanline(&mut decoder, &mut filter, &mut line) {
-                if info.extra.allow_truncated {
+        let row_bytes =
+            row_bytes_for(width, bits).ok_or_else(|| ImgSeqError::new("image is too large"))?;
+        if bits == 8 {
+            let zero_row = vec![0u8; width];
+            for row in 0..height {
+                if !ensure_row(&mut inflater, width + 1, label, info.extra.allow_truncated)? {
                     break;
                 }
-                return Err(image_error("decode", label, error));
+                let raw = inflater.row(width + 1);
+                let filter = raw[0];
+                let source = &raw[1..];
+                let (before, after) = indices.split_at_mut(row * width);
+                let current = &mut after[..width];
+                let previous = if row == 0 {
+                    &zero_row[..]
+                } else {
+                    &before[(row - 1) * width..]
+                };
+                unfilter_into(filter, source, previous, current, 1, label)?;
+                inflater.advance(width + 1);
             }
-            unfilter_row(filter[0], &mut line, &previous, 1, label)?;
-            let dest = &mut indices[row * width..(row + 1) * width];
-            if bits == 8 {
-                dest.copy_from_slice(&line);
-            } else {
-                for (x, index) in dest.iter_mut().enumerate() {
-                    *index = unpack_index(&line, x, bits);
+        } else {
+            let mut previous = vec![0u8; row_bytes];
+            let mut line = vec![0u8; row_bytes];
+            for row in 0..height {
+                if !ensure_row(
+                    &mut inflater,
+                    row_bytes + 1,
+                    label,
+                    info.extra.allow_truncated,
+                )? {
+                    break;
                 }
+                let raw = inflater.row(row_bytes + 1);
+                unfilter_into(raw[0], &raw[1..], &previous, &mut line, 1, label)?;
+                inflater.advance(row_bytes + 1);
+                unpack_line(&line, &mut indices[row * width..(row + 1) * width], bits);
+                std::mem::swap(&mut previous, &mut line);
             }
-            std::mem::swap(&mut previous, &mut line);
         }
     }
     let read = read_started.elapsed();

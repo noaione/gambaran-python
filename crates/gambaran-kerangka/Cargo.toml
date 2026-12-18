@@ -14,6 +14,7 @@ gamut-ifd.workspace = true
 half.workspace = true
 weezl.workspace = true
 flate2.workspace = true
+fdeflate.workspace = true
 ruzstd.workspace = true
 lzma-rust2.workspace = true
 hayro-ccitt.workspace = true

@@ -61,6 +61,7 @@ half = "2.7.1"
 # Compressors the tiff and gif readers decode themselves
 weezl = "0.2.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+fdeflate = "0.3.7"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 hayro-ccitt = "0.6.0"
