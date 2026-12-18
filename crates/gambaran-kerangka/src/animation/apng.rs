@@ -1,23 +1,22 @@
 //! Animated PNG.
 //!
-//! `image` can read an APNG, but its compositor is 8-bit only: the 16-bit arm
-//! of its mixer is `unreachable!`, and it refuses every 16-bit colour type
-//! before reaching it. A 16-bit APNG is a real file and this plugin preserves
-//! 16-bit stills, so the frames are read with the `png` crate that `image`
-//! wraps and composed here at the depth the file states; see
+//! The frames are read with zune-png at the depth the file states and composed
+//! here: a 16-bit APNG is a real file and this plugin preserves 16-bit stills,
+//! and the compositor is shared between the two depths. See
 //! `docs/improvements/21-animated-images.md`.
 //!
-//! The `png` reader is a stream with no index and no seek, so a backward
-//! request replays the file from its beginning. That is what
-//! [`super::AnimationSource`] asks for on this adapter's behalf.
+//! `PngDecoder` is a stream with no index and no seek, so a backward request
+//! replays the file from its beginning. That is what [`super::AnimationSource`]
+//! asks for on this adapter's behalf.
 
 use std::{
-    io::{BufRead, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 use crate::layout::ColorType;
-use png::{BitDepth, BlendOp, Decoder, DisposeOp, Reader};
+use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace};
+use zune_png::{BlendOp, DisposeOp, FrameInfo, PngDecoder as ZuneDecoder};
 
 use crate::{
     decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
@@ -78,34 +77,25 @@ pub fn segment_info(
     file: &mut InputReader,
 ) -> Result<Option<SegmentInfo>> {
     let label = info.label_path();
-    // The `png` crate's reader borrows the probe's open, so what it states is
-    // copied out of it before the chunk walk below wants the same handle.
-    let (frames, canvas, loop_count) = {
-        let reader = open_over(file, label)?;
-        let Some(animation) = reader.info().animation_control() else {
-            return Ok(None);
-        };
-        // A file whose default image is not the first presentation hands that image
-        // over first, with no frame control of its own. It is what a reader that
-        // does not know APNG would show, and `image` calls it a thumbnail; it is
-        // not part of the displayed timeline.
-        // Whether the default image is a poster rather than the first presentation
-        // decides how many frames the file yields, which is only needed by the
-        // timing pass that walks them.
-        if animation.num_frames == 0 {
-            return Err(ImgSeqError::new(format!(
-                "animated image '{}' states no frames",
-                label.display()
-            )));
-        }
-        (
-            animation.num_frames as usize,
-            reader.info().size(),
-            Some(animation.num_plays),
-        )
+    let Some(control) = apng_control(file, label)? else {
+        return Ok(None);
     };
+    // A file whose default image is not the first presentation hands that image
+    // over first, with no frame control of its own. It is what a reader that
+    // does not know APNG would show, and is not part of the displayed timeline.
+    // Whether the default image is a poster rather than the first presentation
+    // decides how many frames the file yields, which is only needed by the
+    // timing pass that walks them.
+    if control.num_frames == 0 {
+        return Err(ImgSeqError::new(format!(
+            "animated image '{}' states no frames",
+            label.display()
+        )));
+    }
 
-    let (rate, presentations) = timing(file, label, frames)?;
+    let (rate, presentations) = timing(file, label, control.num_frames as usize)?;
+    let canvas = (control.width, control.height);
+    let loop_count = Some(control.num_plays);
     let source = std::sync::Arc::new(AnimationSource::new(
         info.source.clone(),
         Box::new(PngDecoder::open(
@@ -278,35 +268,123 @@ fn delay_ms(num: u16, denominator: u16) -> i64 {
     (i64::from(num) * 1000) / i64::from(denominator)
 }
 
-/// Opens the file for the decoder, which replays it from its beginning.
+/// The fields of an APNG's `acTL` and `IHDR` chunks that the adapter needs.
+struct ApngControl {
+    width: u32,
+    height: u32,
+    num_frames: u32,
+    num_plays: u32,
+}
+
+/// Walks the chunks before the image data for the `acTL` and `IHDR` fields.
 ///
-/// A stream with no index keeps this reader for the life of the source rather than
-/// for the length of a description, so it opens for itself.
-fn open(source: &Source) -> Result<Reader<InputReader>> {
+/// Returns `None` for a png with no animation control chunk, which leaves the
+/// file on the still-image path. The payloads are read from the open the probe
+/// already made, so describing an animation adds no open of its own.
+fn apng_control(file: &mut InputReader, path: &Path) -> Result<Option<ApngControl>> {
+    let length = file
+        .seek(SeekFrom::End(0))
+        .map_err(|error| image_error("read", path, error))?;
+    let mut at = SIGNATURE;
+    let mut width = None;
+    let mut height = None;
+    let mut control = None;
+    let mut saw_ihdr = false;
+    while at + CHUNK_HEADER <= length {
+        file.seek(SeekFrom::Start(at))
+            .map_err(|error| image_error("read", path, error))?;
+        let mut header = [0u8; CHUNK_HEADER as usize];
+        file.read_exact(&mut header)
+            .map_err(|error| image_error("read", path, error))?;
+        let size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let kind = [header[4], header[5], header[6], header[7]];
+        let payload = at + CHUNK_HEADER;
+        let Some(next) = payload
+            .checked_add(size)
+            .and_then(|end| end.checked_add(CHUNK_CRC))
+        else {
+            break;
+        };
+        if next > length {
+            break;
+        }
+        match &kind {
+            b"IHDR" if !saw_ihdr && size == 13 => {
+                let mut data = [0u8; 13];
+                file.read_exact(&mut data)
+                    .map_err(|error| image_error("read", path, error))?;
+                width = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+                height = Some(u32::from_be_bytes([data[4], data[5], data[6], data[7]]));
+                saw_ihdr = true;
+            }
+            b"acTL" if control.is_none() => {
+                if size != 8 {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "an animation control chunk is not eight bytes",
+                    ));
+                }
+                let mut data = [0u8; 8];
+                file.read_exact(&mut data)
+                    .map_err(|error| image_error("read", path, error))?;
+                control = Some((
+                    u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+                    u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+                ));
+            }
+            b"IDAT" | b"IEND" => break,
+            _ => {}
+        }
+        at = next;
+    }
+    let (Some(width), Some(height), Some((num_frames, num_plays))) = (width, height, control)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ApngControl {
+        width,
+        height,
+        num_frames,
+        num_plays,
+    }))
+}
+
+/// Opens the file for the decoder, which replays it from its beginning, and
+/// reads its header.
+fn open(source: &Source) -> Result<ZuneDecoder<InputReader>> {
+    let label = source.label_path();
     let reader = source.open_reader()?;
-    read_info(reader, source.label_path())
+    let mut decoder = ZuneDecoder::new_with_options(reader, crate::formats::png::options());
+    decoder
+        .decode_headers()
+        .map_err(|error| image_error("decode", label, error))?;
+    Ok(decoder)
 }
 
-/// The same reader over an open the caller already holds, which is what the probe
-/// hands this adapter while it looks for a timeline.
-fn open_over<'a>(file: &'a mut InputReader, path: &Path) -> Result<Reader<&'a mut InputReader>> {
-    read_info(file, path)
+fn decoder_layout(
+    decoder: &ZuneDecoder<InputReader>,
+    path: &Path,
+) -> Result<(ColorSpace, BitDepth)> {
+    let colorspace = decoder.colorspace().ok_or_else(|| {
+        ImgSeqError::new(format!(
+            "animated image '{}' states no colour space",
+            path.display()
+        ))
+    })?;
+    let depth = decoder.depth().ok_or_else(|| {
+        ImgSeqError::new(format!(
+            "animated image '{}' states no bit depth",
+            path.display()
+        ))
+    })?;
+    Ok((colorspace, depth))
 }
 
-/// Reads what the file states, over any reader.
-///
-/// `Decoder::new` keeps the default `Transformations::IDENTITY`, which is what
-/// hands back the file's own colour type and bit depth. That is the whole reason
-/// this reader is here: every other transform changes one or both, and any of them
-/// would narrow a 16-bit file.
-fn read_info<R: BufRead + Seek>(file: R, path: &Path) -> Result<Reader<R>> {
-    Decoder::new(file)
-        .read_info()
-        .map_err(|error| image_error("decode", path, error))
-}
-
-fn canvas_bytes(reader: &Reader<InputReader>, path: &Path) -> Result<usize> {
-    reader.output_buffer_size().ok_or_else(|| {
+fn canvas_bytes(decoder: &ZuneDecoder<InputReader>, path: &Path) -> Result<usize> {
+    decoder.output_buffer_size().ok_or_else(|| {
         ImgSeqError::new(format!(
             "animated image '{}' is too large for this platform",
             path.display()
@@ -329,11 +407,13 @@ struct PngSource {
     /// The format the probe recorded, which carries the depth the file states
     /// rather than only the word its samples are stored in.
     format: crate::pixel::PixelFormat,
-    /// The colour type of the frame this source hands out, which is `image`'s
-    /// and is what the frame writer is told.
+    /// The colour type of the frame this source hands out, which is what the
+    /// frame writer is told.
     color_type: ColorType,
-    /// The colour type the file states, which is the `png` crate's.
-    source_color_type: png::ColorType,
+    /// Channels in one pixel, which is what a decoded frame buffer holds.
+    channels: usize,
+    /// Byte offset of the alpha sample within one pixel, when the frame has one.
+    alpha_at: Option<usize>,
     sixteen_bit: bool,
     /// The composited logical canvas, which is what every presentation is.
     canvas: Vec<u8>,
@@ -360,16 +440,31 @@ impl PngSource {
         canvas: (u32, u32),
         transform: crate::pixel::Transform,
         format: crate::pixel::PixelFormat,
+        colorspace: ColorSpace,
+        depth: BitDepth,
     ) -> Result<Self> {
-        let reader = open(image_source)?;
-        let source_color_type = reader.info().color_type;
-        let color_type = color_of(source_color_type).ok_or_else(|| {
+        let color_type = color_of(colorspace).ok_or_else(|| {
             ImgSeqError::new(format!(
-                "animated image '{}' holds an indexed frame, which is not an animation this reader hands out",
+                "animated image '{}' has a colour space this reader cannot animate",
                 image_source.label_path().display()
             ))
         })?;
-        let sixteen_bit = reader.info().bit_depth == BitDepth::Sixteen;
+        let sixteen_bit = match depth {
+            BitDepth::Eight => false,
+            BitDepth::Sixteen => true,
+            other => {
+                return Err(ImgSeqError::new(format!(
+                    "animated image '{}' states {other:?} bits per sample",
+                    image_source.label_path().display()
+                )));
+            }
+        };
+        let channels = colorspace.num_components();
+        let alpha_at = match colorspace {
+            ColorSpace::LumaA => Some(1),
+            ColorSpace::RGBA if channels == 4 => Some(3),
+            _ => None,
+        };
         let (width, height) = canvas;
         Ok(Self {
             image_source: image_source.clone(),
@@ -378,7 +473,8 @@ impl PngSource {
             transform,
             format,
             color_type,
-            source_color_type,
+            channels,
+            alpha_at,
             sixteen_bit,
             canvas: background(width, height, color_type, sixteen_bit),
             previous: Vec::new(),
@@ -391,20 +487,35 @@ impl PngSource {
     /// returns it.
     fn next_presentation(
         &mut self,
-        reader: &mut Reader<InputReader>,
+        decoder: &mut ZuneDecoder<InputReader>,
         buffer: &mut [u8],
     ) -> Result<DecodedImage> {
         loop {
             #[cfg(test)]
             FRAMES_DECODED.with(|count| count.set(count.get() + 1));
-            reader.next_frame(buffer).map_err(|error| {
+            if !decoder.more_frames() {
+                return Err(ImgSeqError::new(format!(
+                    "animated image '{}' has no more frames",
+                    self.image_source.label_path().display()
+                )));
+            }
+            decoder.decode_headers().map_err(|error| {
                 crate::decoder::image_error("decode", self.image_source.label_path(), error)
             })?;
-            let Some(control) = reader.info().frame_control().copied() else {
+            let control = decoder.frame_info().ok_or_else(|| {
+                ImgSeqError::new(format!(
+                    "animated image '{}' has no frame control",
+                    self.image_source.label_path().display()
+                ))
+            })?;
+            decoder.decode_into(buffer).map_err(|error| {
+                crate::decoder::image_error("decode", self.image_source.label_path(), error)
+            })?;
+            if !control.is_part_of_seq {
                 // The poster: shown only by a reader that does not know APNG,
                 // so it is neither composited nor handed out.
                 continue;
-            };
+            }
             let rect = self.rect_of(&control)?;
             self.dispose_pending();
             self.remember_canvas_for(&control, rect);
@@ -461,7 +572,7 @@ impl PngSource {
     ///
     /// The specification saves the whole canvas, but only the rectangle the
     /// frame touches can have changed, so that is what is kept.
-    fn remember_canvas_for(&mut self, control: &png::FrameControl, rect: Rect) {
+    fn remember_canvas_for(&mut self, control: &FrameInfo, rect: Rect) {
         if control.dispose_op != DisposeOp::Previous {
             self.previous_rect = None;
             return;
@@ -475,10 +586,10 @@ impl PngSource {
     }
 
     /// Places one decoded subframe onto the canvas under its blend operation.
-    fn mix(&mut self, buffer: &[u8], rect: Rect, control: &png::FrameControl) -> Result<()> {
+    fn mix(&mut self, buffer: &[u8], rect: Rect, control: &FrameInfo) -> Result<()> {
         let pixel = self.pixel_bytes();
         let source_stride = rect.width as usize * pixel;
-        let alpha_at = alpha_offset(self.source_color_type, self.pixels_of());
+        let alpha_at = self.alpha_at;
         // Read out of `self` before the canvas is borrowed for writing.
         let maximum = self.maximum();
         let sixteen_bit = self.sixteen_bit;
@@ -580,7 +691,7 @@ impl PngSource {
     }
 
     fn pixels_of(&self) -> usize {
-        channels(self.source_color_type)
+        self.channels
     }
 
     fn offset_of(&self, row: u32, column: u32) -> usize {
@@ -592,11 +703,11 @@ impl PngSource {
         self.pixels_of() * if self.sixteen_bit { 2 } else { 1 }
     }
 
-    fn rect_of(&self, control: &png::FrameControl) -> Result<Rect> {
+    fn rect_of(&self, control: &FrameInfo) -> Result<Rect> {
         let right = control.x_offset.checked_add(control.width);
         let bottom = control.y_offset.checked_add(control.height);
-        let inside = right.is_some_and(|right| right <= self.width)
-            && bottom.is_some_and(|bottom| bottom <= self.height);
+        let inside = right.is_some_and(|right| right <= self.width as usize)
+            && bottom.is_some_and(|bottom| bottom <= self.height as usize);
         if !inside {
             return Err(ImgSeqError::new(format!(
                 "animated image '{}' places a {}x{} frame at {},{} outside its {}x{} canvas",
@@ -609,11 +720,19 @@ impl PngSource {
                 self.height
             )));
         }
+        let to_u32 = |value: usize| {
+            u32::try_from(value).map_err(|_| {
+                ImgSeqError::new(format!(
+                    "animated image '{}' states a frame too large",
+                    self.image_source.label_path().display()
+                ))
+            })
+        };
         Ok(Rect {
-            x: control.x_offset,
-            y: control.y_offset,
-            width: control.width,
-            height: control.height,
+            x: to_u32(control.x_offset)?,
+            y: to_u32(control.y_offset)?,
+            width: to_u32(control.width)?,
+            height: to_u32(control.height)?,
         })
     }
 }
@@ -629,18 +748,17 @@ fn background(width: u32, height: u32, color_type: ColorType, sixteen_bit: bool)
     canvas
 }
 
-/// The `image` colour type a `png` colour type names.
+/// The eight-bit colour type a decoded frame colour space names.
 ///
-/// Indexed does not appear in an animated png: an APNG frame is the same colour
-/// type as the file, and the specification does not allow a palette animation,
-/// so it is refused rather than expanded.
-const fn color_of(color_type: png::ColorType) -> Option<ColorType> {
-    match color_type {
-        png::ColorType::Grayscale => Some(ColorType::L8),
-        png::ColorType::GrayscaleAlpha => Some(ColorType::La8),
-        png::ColorType::Rgb => Some(ColorType::Rgb8),
-        png::ColorType::Rgba => Some(ColorType::Rgba8),
-        png::ColorType::Indexed => None,
+/// The sixteen-bit variants are chosen by [`PngSource::sixteen_bit`] when the
+/// frame is written out.
+const fn color_of(colorspace: ColorSpace) -> Option<ColorType> {
+    match colorspace {
+        ColorSpace::Luma => Some(ColorType::L8),
+        ColorSpace::LumaA => Some(ColorType::La8),
+        ColorSpace::RGB => Some(ColorType::Rgb8),
+        ColorSpace::RGBA => Some(ColorType::Rgba8),
+        _ => None,
     }
 }
 
@@ -756,22 +874,6 @@ const fn has_alpha(color_type: ColorType) -> bool {
     matches!(color_type, ColorType::La8 | ColorType::Rgba8)
 }
 
-/// Byte offset of the alpha sample within one pixel, when the colour type has
-/// one.
-const fn alpha_offset(color_type: png::ColorType, pixels: usize) -> Option<usize> {
-    match color_type {
-        png::ColorType::GrayscaleAlpha => Some(1),
-        png::ColorType::Rgba => {
-            if pixels == 4 {
-                Some(3)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 const fn channels_of(color_type: ColorType) -> usize {
     match color_type {
         ColorType::L8 | ColorType::La8 => {
@@ -787,20 +889,10 @@ const fn channels_of(color_type: ColorType) -> usize {
     }
 }
 
-/// Channels in one pixel of the file's own colour type.
-const fn channels(color_type: png::ColorType) -> usize {
-    match color_type {
-        png::ColorType::Grayscale | png::ColorType::Indexed => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-    }
-}
-
 /// One pass over the file, which is what the shared source keeps per request.
 pub struct PngDecoder {
     source: PngSource,
-    reader: Reader<InputReader>,
+    reader: ZuneDecoder<InputReader>,
     buffer: Vec<u8>,
     /// The next presentation this pass will produce.
     next: usize,
@@ -814,9 +906,10 @@ impl PngDecoder {
         format: crate::pixel::PixelFormat,
     ) -> Result<Self> {
         let reader = open(image_source)?;
+        let (colorspace, depth) = decoder_layout(&reader, image_source.label_path())?;
         let buffer = vec![0u8; canvas_bytes(&reader, image_source.label_path())?];
         Ok(Self {
-            source: PngSource::new(image_source, canvas, transform, format)?,
+            source: PngSource::new(image_source, canvas, transform, format, colorspace, depth)?,
             reader,
             buffer,
             next: 0,
@@ -826,14 +919,20 @@ impl PngDecoder {
     /// Restarts the pass, which is what a backward request needs on a stream
     /// with no index.
     fn restart(&mut self) -> Result<()> {
-        self.reader = open(&self.source.image_source)?;
-        self.buffer = vec![0u8; canvas_bytes(&self.reader, self.source.image_source.label_path())?];
-        self.source = PngSource::new(
+        let reader = open(&self.source.image_source)?;
+        let (colorspace, depth) = decoder_layout(&reader, self.source.image_source.label_path())?;
+        let buffer = vec![0u8; canvas_bytes(&reader, self.source.image_source.label_path())?];
+        let source = PngSource::new(
             &self.source.image_source,
             (self.source.width, self.source.height),
             self.source.transform,
             self.source.format,
+            colorspace,
+            depth,
         )?;
+        self.reader = reader;
+        self.buffer = buffer;
+        self.source = source;
         self.next = 0;
         Ok(())
     }

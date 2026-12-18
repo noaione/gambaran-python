@@ -74,16 +74,12 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         Some(Format::Tiff) => formats::tiff::decode(info, demand),
         Some(Format::Hdr) => formats::hdr::decode(info),
         Some(Format::Exr) => formats::exr::decode(info),
-        // A png and a gif are the two the tail of [`decode`] owns: the png row
-        // walk, and the generic decoder for both. No format here means the same
-        // thing, so a file no module claims keeps the path it had.
-        // A gif is read here now: its container states the logical screen and its
+        // A gif is read here: its container states the logical screen and its
         // one frame draws a rectangle onto it, so `formats/gif.rs` composes the
         // picture rather than the crate handing a sub-rectangle back as the whole
         // image.
         Some(Format::Gif) => formats::gif::decode(info, demand),
-        // A png is [`decode`]'s tail rather than one decode here: the row walk,
-        // and then the whole-frame read for the shapes the walk will not take.
+        // A png is [`decode`]'s tail rather than one decode here.
         // A file no module here claims is one no reader in this tree knows.
         Some(Format::Png) | None => return None,
     })
@@ -611,39 +607,13 @@ fn describe(apply_rotation: bool, input: &mut Input) -> Result<Described> {
 
 /// Decodes `info`.
 ///
-/// The format modules go first, and then the two png paths the row walk cannot
-/// take. A file none of them answers is one no reader here knows, which is an
-/// error rather than a last resort: every format this plugin supports has a
-/// reader of its own.
+/// The format modules go first; the tail takes a png. A file none of them
+/// answers is one no reader here knows, which is an error rather than a last
+/// resort: every format this plugin supports has a reader of its own.
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     if let Some(decoded) = format_decoder(info, demand) {
         return decoded;
     }
-    // A png this module can walk a row at a time is answered with a decode
-    // rather than with pixels: the rows go straight into the frame, which is
-    // one pass over the picture instead of the two a whole buffer costs. The
-    // timings come from the walk, which is where the read happens, so the ones
-    // below are a placeholder for a file this branch does not take.
-    if demand.packed
-        && let Some(decoded) = formats::png::decode(info, demand)?
-    {
-        return Ok(decoded);
-    }
-    if let Some(pixels) = formats::png::stream(info, demand) {
-        return Ok(DecodedImage {
-            width: info.width,
-            height: info.height,
-            format: info.format,
-            transform: info.transform,
-            pixels,
-            timings: DecodeTimings::default(),
-            cicp: None,
-        });
-    }
-    // An interlaced png is the one shape the row walk refuses: Adam7 hands the file
-    // over one pass at a time rather than one picture row at a time. It is decoded
-    // whole here, with the same crate call the generic decoder would have made, so
-    // the picture is the same and the dependency is not asked for it.
     if let Some(decoded) = formats::png::decode(info, demand)? {
         return Ok(decoded);
     }
@@ -1757,28 +1727,47 @@ mod tests {
 
     #[test]
     fn probes_dpi_exif_retention_and_animation_loop_count() {
+        use std::io::Write as _;
+
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(
+                &u32::try_from(payload.len())
+                    .expect("chunk length")
+                    .to_be_bytes(),
+            );
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(payload);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+
         // Build a 1x1 PNG with pHYs (meter) and eXIf (IFD0 orientation + DPI) chunks.
         let mut png_bytes = Vec::new();
         {
-            let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
-            enc.set_color(png::ColorType::Rgb);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut writer = enc.write_header().expect("png header");
+            png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&1u32.to_be_bytes());
+            ihdr.extend_from_slice(&1u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+            chunk(&mut png_bytes, b"IHDR", &ihdr);
             // pHYs: 11811 px/m ~= 300 DPI.
             let mut phys = Vec::new();
             phys.extend_from_slice(&11811u32.to_be_bytes());
             phys.extend_from_slice(&11811u32.to_be_bytes());
             phys.push(1);
-            writer
-                .write_chunk(png::chunk::pHYs, &phys)
-                .expect("write pHYs");
+            chunk(&mut png_bytes, b"pHYs", &phys);
             // eXIf: minimal TIFF header stating Orientation = 6 (Rotate90).
             let mut exif = vec![b'I', b'I', 0x2a, 0x00, 8, 0, 0, 0, 1, 0];
             exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
-            writer
-                .write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)
-                .expect("write eXIf");
-            writer.write_image_data(&[10, 20, 30]).expect("png data");
+            chunk(&mut png_bytes, b"eXIf", &exif);
+            let mut zlib =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            zlib.write_all(&[0, 10, 20, 30]).expect("png row");
+            let idat = zlib.finish().expect("zlib finish");
+            chunk(&mut png_bytes, b"IDAT", &idat);
+            chunk(&mut png_bytes, b"IEND", &[]);
         }
 
         let default_info = super::probe_bytes_with(

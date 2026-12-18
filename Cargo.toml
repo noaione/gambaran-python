@@ -55,10 +55,6 @@ pic-scale = { version = "0.7.17", default-features = false, features = [
 ] }
 
 ## Decoders
-# zlib-rs is the faster deflate backend; without it flate2 falls back to miniz_oxide.
-png = { git = "https://github.com/image-rs/image-png.git", rev = "b2f10c6a7e3127d4aaf231f3eae731a33e6eb0bc", default-features = false, features = [
-    "zlib-rs"
-] }
 # TIFF's directory structure only; every chunk codec is decoded by this tree
 gamut-ifd = { version = "3.0.0", features = ["bigtiff"] }
 half = "2.7.1"
@@ -98,6 +94,10 @@ zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "99228
     "neon",
     "x86",
     "arith"
+] }
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "99228f4097b39b476bea749bc6bc63632cfcdd8c", default-features = false, features = [
+    "std",
+    "sse"
 ] }
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # not published on crates.io, so pinned by revision

@@ -22,10 +22,9 @@
 //! [`avif`] answers them for a file the `image` decoder would have had to decode
 //! whole before it could report a size.
 //!
-//! A module that only reads a container exposes neither, because the `image`
+//! A module that only reads a container exposes neither, because the generic
 //! path decodes those files: [`png`] answers what a png states about the colour
-//! of its samples, and it also offers `stream` for a png it can walk a row at a
-//! time, which is a fifth entry point rather than one of the four above.
+//! of its samples and decodes the still image itself with zune-png.
 
 mod av2;
 pub mod avif;

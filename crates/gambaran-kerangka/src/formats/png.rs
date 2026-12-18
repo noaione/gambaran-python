@@ -1,22 +1,18 @@
-//! Container reads for a png that the `image` decoder has no accessor for, and
-//! the probe that reads a png without going through that decoder at all.
+//! The probe and decode for a png, read with the `zune-png` crate.
 //!
-//! `image` hands out the pixels of a png, its size and its ICC profile, but not
-//! the `cICP` chunk, which is where a png states its own colour in the same
-//! H.273 code points the other containers use. The chunk is a handful of bytes
-//! in the metadata at the front of the file, so it is read from the file itself
-//! rather than by decoding the picture; see
+//! A png states its own colour in the `cICP` chunk, with the H.273 code points
+//! the other containers use, and the crate does not expose it; the chunk is a
+//! handful of bytes in the metadata at the front, so a small chunk walk reads
+//! it and the source IHDR the palette layout needs. See
 //! `docs/improvements/08-color-metadata.md`.
 //!
-//! This module reads the `cICP` chunk of every png, it walks the rows of a png
-//! the `image` decoder would otherwise materialise whole (see [`stream`]), and
-//! it answers what a probe asks about a png ([`image_info`]) from the `png`
-//! crate directly. It leaves everything it will not walk to the `image` png
-//! decoder, which is the same crate underneath with the same transformation
-//! set, so the two cannot disagree about the picture they describe.
+//! The crate decodes every PNG layout to interleaved samples, expanding
+//! palettes and tRNS the way the rest of the readers hand out pixels. A page
+//! whose palette the caller keeps is read from its chunks and IDAT here, since
+//! zune-png only hands out expanded RGB; that path also covers Adam7.
 
 use std::{
-    io::{BufRead, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
     time::{Duration, Instant},
 };
@@ -26,8 +22,8 @@ use crate::layout::ColorType;
 use crate::{
     color::Cicp,
     decoder::{
-        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, RowSink, RowStream,
-        Source as ImageSource, image_error,
+        DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source as ImageSource,
+        image_error,
     },
     error::{ImgSeqError, Result},
     exif::{dpi_of, orientation_of},
@@ -35,6 +31,8 @@ use crate::{
     layout::{Orientation, SourceColorType},
     pixel::{Palette, PaletteFormat, PixelFormat, Transform},
 };
+use zune_core::{bit_depth::BitDepth, colorspace::ColorSpace, options::DecoderOptions};
+use zune_png::PngDecoder;
 
 /// The bytes every png starts with, which is also how a file that is not one is
 /// declined without reading further.
@@ -47,6 +45,31 @@ const CRC_LENGTH: usize = 4;
 /// writes it among the chunks that come before the image data, and this is far
 /// past the metadata any real file holds.
 const CHUNK_LIMIT: usize = 1024 * 1024;
+
+/// The three-bit colour type an indexed page states in its IHDR.
+const INDEXED_COLOR_TYPE: u8 = 3;
+
+/// One Adam7 pass as `(x start, y start, x step, y step)`.
+const ADAM7_PASSES: [(u32, u32, u32, u32); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+/// The options every zune-png decoder here is built with.
+///
+/// zune-png's default limits refuse an image wider or taller than 16384 pixels,
+/// and a png has no such bound. Samples stay big-endian, which is what [`decode`]
+/// swaps and what the APNG canvas keeps.
+pub(crate) fn options() -> DecoderOptions {
+    DecoderOptions::default()
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+}
 
 /// Whether `path` names a png.
 ///
@@ -61,50 +84,89 @@ pub fn owns(path: &Path) -> bool {
     crate::formats::identify::owns(crate::formats::identify::Format::Png, path)
 }
 
-/// The `cICP` chunk of a file this module has already established is a png,
-/// read from the open it was given rather than from another one.
-///
-/// The png reader has the file partway through its header by now and the walk
-/// below reads chunks from the signature, so this rewinds first: a chunk list
-/// that starts in the middle of one is not a chunk list.
-fn cicp_of(file: &mut InputReader) -> Option<Cicp> {
-    file.seek(SeekFrom::Start(0)).ok()?;
-    cicp_from(&mut *file)
+/// What the header chunks state that zune-png does not hand out.
+#[derive(Default)]
+struct HeaderFacts {
+    bit_depth: Option<u8>,
+    color_type: Option<u8>,
+    cicp: Option<Cicp>,
+    content_light_level: Option<u32>,
+    mastering_max_luminance: Option<u32>,
 }
 
-/// Reads chunks until the image data starts, and answers what a `cICP` among
-/// them states.
+/// Reads chunks until the image data starts, collecting the IHDR colour, the
+/// `cICP` and the HDR light levels.
 ///
-/// A `cICP` written after the image data is not what a png states about its
+/// A chunk written after the image data is not what a png states about its
 /// samples, so the walk stops there rather than reading the whole file. A
 /// truncated or malformed chunk ends it too, which leaves that file with the
 /// properties its decoded color type alone describes.
-fn cicp_from(mut file: impl Read) -> Option<Cicp> {
+fn header_facts(mut file: impl Read) -> HeaderFacts {
+    let mut facts = HeaderFacts::default();
     let mut signature = [0; 8];
-    file.read_exact(&mut signature).ok()?;
-    if signature != SIGNATURE {
-        return None;
+    if file.read_exact(&mut signature).is_err() || signature != SIGNATURE {
+        return facts;
     }
     let mut read = signature.len();
     loop {
         let mut header = [0; 8];
-        file.read_exact(&mut header).ok()?;
-        let length = usize::try_from(u32::from_be_bytes(header[..4].try_into().ok()?)).ok()?;
+        if file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let Ok(length) = usize::try_from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ])) else {
+            break;
+        };
         let kind = &header[4..];
         if kind == b"IDAT" || kind == b"IEND" {
-            return None;
+            break;
         }
-        read = read.checked_add(header.len() + length + CRC_LENGTH)?;
-        if read > CHUNK_LIMIT {
-            return None;
+        let Some(next) = read
+            .checked_add(header.len())
+            .and_then(|read| read.checked_add(length))
+            .and_then(|read| read.checked_add(CRC_LENGTH))
+        else {
+            break;
+        };
+        if next > CHUNK_LIMIT {
+            break;
         }
+        read = next;
         let mut payload = vec![0; length];
-        file.read_exact(&mut payload).ok()?;
-        file.read_exact(&mut [0; CRC_LENGTH]).ok()?;
-        if kind == b"cICP" {
-            return cicp_chunk(&payload);
+        if file.read_exact(&mut payload).is_err() || file.read_exact(&mut [0; CRC_LENGTH]).is_err()
+        {
+            break;
+        }
+        match kind {
+            b"IHDR" if payload.len() == 13 => {
+                facts.bit_depth = Some(payload[8]);
+                facts.color_type = Some(payload[9]);
+            }
+            b"cICP" if facts.cicp.is_none() => facts.cicp = cicp_chunk(&payload),
+            b"cLLI" if payload.len() == 8 => {
+                facts.content_light_level = Some(u32::from_be_bytes([
+                    payload[0], payload[1], payload[2], payload[3],
+                ]));
+            }
+            b"mDCv" if payload.len() == 24 => {
+                facts.mastering_max_luminance = Some(u32::from_be_bytes([
+                    payload[16],
+                    payload[17],
+                    payload[18],
+                    payload[19],
+                ]));
+            }
+            _ => {}
         }
     }
+    facts
+}
+
+/// The colour a `cICP` chunk among the header chunks states, if any.
+#[cfg(test)]
+fn cicp_from(file: impl Read) -> Option<Cicp> {
+    header_facts(file).cicp
 }
 
 /// The colour description a `cICP` chunk payload states.
@@ -133,7 +195,7 @@ fn cicp_chunk(payload: &[u8]) -> Option<Cicp> {
     })
 }
 
-/// Probes `path` without decoding its picture, from the png crate itself.
+/// Probes a png without decoding its picture, from the zune-png header.
 ///
 /// # Errors
 ///
@@ -153,41 +215,31 @@ pub fn image_info(
     if !identify::route_agrees_source(route, crate::formats::identify::Format::Png, source) {
         return Ok(None);
     }
-    // The png reader borrows the open it is handed, so what it states is copied
-    // out of it before the `cICP` walk below wants the same handle again. A png
-    // probe spent three opens -- one for the input, one for this reader and one
-    // for the walk -- and it now spends the one the router already made.
-    let (
-        width,
-        height,
-        color_type,
-        has_icc_profile,
-        icc_profile,
-        dpi,
-        exif,
-        orientation,
-        palette_bits,
-        content_peak,
-    ) = {
-        let mut decoder = png::Decoder::new(&mut *file);
-        // The one transformation `image`'s own png decoder sets, so the layout this
-        // probe reports is the layout that decoder produces. It is what widens a
-        // palette index to r,g,b, turns a `tRNS` into an alpha channel, and takes a
-        // one, two or four bit grey page up to eight bits.
-        decoder.set_transformations(png::Transformations::EXPAND);
-        let reader = decoder
-            .read_info()
+    // The decoder borrows the open it is handed, so what it states is copied
+    // out of it before the chunk walk below wants the same handle again.
+    let (width, height, color_type, has_icc_profile, icc_profile, dpi, exif, orientation) = {
+        let mut decoder = PngDecoder::new_with_options(&mut *file, options());
+        decoder
+            .decode_headers()
             .map_err(|error| image_error("create decoder for", label, error))?;
-        let header = reader.info();
-        let exif: Option<std::sync::Arc<[u8]>> = header
-            .exif_metadata
-            .as_deref()
-            .map(std::sync::Arc::<[u8]>::from);
+        let header = decoder
+            .info()
+            .ok_or_else(|| image_error("create decoder for", label, "the png has no header"))?;
+        let color_type = expanded_color_type(decoder.colorspace(), decoder.depth(), label)?;
+        let width = u32::try_from(header.width)
+            .map_err(|_| image_error("create decoder for", label, "png width does not fit"))?;
+        let height = u32::try_from(header.height)
+            .map_err(|_| image_error("create decoder for", label, "png height does not fit"))?;
+        let exif: Option<std::sync::Arc<[u8]>> =
+            header.exif.as_deref().map(std::sync::Arc::<[u8]>::from);
         let dpi = header
-            .pixel_dims
+            .phys_info
             .and_then(|dims| {
-                if dims.unit == png::Unit::Meter && dims.xppu > 0 && dims.yppu > 0 {
-                    Some((f64::from(dims.xppu) * 0.0254, f64::from(dims.yppu) * 0.0254))
+                if dims.unit_specifier == 1 && dims.ppu_x > 0 && dims.ppu_y > 0 {
+                    Some((
+                        f64::from(dims.ppu_x) * 0.0254,
+                        f64::from(dims.ppu_y) * 0.0254,
+                    ))
                 } else {
                     None
                 }
@@ -198,32 +250,33 @@ pub fn image_info(
             .and_then(orientation_of)
             .unwrap_or(Orientation::NoTransforms);
         (
-            header.width,
-            header.height,
-            expanded_color_type(reader.output_color_type(), label)?,
+            width,
+            height,
+            color_type,
             header.icc_profile.is_some(),
             header
                 .icc_profile
                 .as_ref()
-                .map(|profile| std::sync::Arc::from(profile.as_ref())),
+                .map(|profile| std::sync::Arc::from(profile.as_slice())),
             dpi,
             exif,
             orientation,
-            (header.color_type == png::ColorType::Indexed).then_some(header.bit_depth as u8),
-            // `cLLi`, else the mastering display, in units of 0.0001 cd/m².
-            header
-                .content_light_level
-                .map(|light| light.max_content_light_level)
-                .filter(|&peak| peak > 0)
-                .or_else(|| {
-                    header
-                        .mastering_display_color_volume
-                        .map(|display| display.max_luminance)
-                })
-                .filter(|&peak| peak > 0)
-                .map(|peak| peak as f32 / 10000.0),
         )
     };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| image_error("read", label, error))?;
+    let facts = header_facts(&mut *file);
+    let palette_bits = if facts.color_type == Some(INDEXED_COLOR_TYPE) {
+        facts.bit_depth
+    } else {
+        None
+    };
+    // `cLLi`, else the mastering display, in units of 0.0001 cd/m².
+    let content_peak = facts
+        .content_light_level
+        .filter(|&peak| peak > 0)
+        .or_else(|| facts.mastering_max_luminance.filter(|&peak| peak > 0))
+        .map(|peak| peak as f32 / 10000.0);
 
     Ok(Some(ImageInfo {
         extra: gambaran_dasar::decoder::Extra {
@@ -237,9 +290,9 @@ pub fn image_info(
         width,
         height,
         color_type,
-        // The `image` png decoder does not override this, so the label a png
-        // reports is the name of the layout its samples decode to, except for a
-        // palette page, whose indices can be handed out as they are.
+        // The label a png reports is the name of the layout its samples decode
+        // to, except for a palette page, whose indices can be handed out as
+        // they are.
         original_color_type: if palette_bits.is_some() {
             SourceColorType::Palette
         } else {
@@ -250,7 +303,7 @@ pub fn image_info(
         dpi,
         has_exif: exif.is_some(),
         exif,
-        cicp: cicp_of(file),
+        cicp: facts.cicp,
         // A png states no chroma sample position: it is grey or r,g,b.
         chroma_location: None,
         orientation,
@@ -268,335 +321,489 @@ pub fn image_info(
     }))
 }
 
-/// The same, from an open of its own, which is what a caller that did not come
-/// through a probe has.
-#[cfg(test)]
-pub fn image_info_at(
-    path: &Path,
-    apply_rotation: bool,
-    route: Option<crate::formats::identify::Format>,
-) -> Result<Option<ImageInfo>> {
-    let source = ImageSource::from_path(path);
-    let mut reader = source.open_reader()?;
-    image_info(&source, apply_rotation, route, &mut reader)
-}
-
-/// The layout the png crate's expanded output is written as.
+/// The layout zune-png's decoded samples are written as.
 ///
-/// The eight arms are the eight layouts `EXPAND` can produce, and they are the
-/// same eight and the same names `image`'s png decoder maps them to. The narrow
-/// depths are absent because `EXPAND` has already widened them, so an arm for
-/// one would be unreachable rather than a fallback.
-fn expanded_color_type(output: (png::ColorType, png::BitDepth), path: &Path) -> Result<ColorType> {
-    Ok(match output {
-        (png::ColorType::Grayscale, png::BitDepth::Eight) => ColorType::L8,
-        (png::ColorType::Grayscale, png::BitDepth::Sixteen) => ColorType::L16,
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => ColorType::La8,
-        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => ColorType::La16,
-        (png::ColorType::Rgb, png::BitDepth::Eight) => ColorType::Rgb8,
-        (png::ColorType::Rgb, png::BitDepth::Sixteen) => ColorType::Rgb16,
-        (png::ColorType::Rgba, png::BitDepth::Eight) => ColorType::Rgba8,
-        (png::ColorType::Rgba, png::BitDepth::Sixteen) => ColorType::Rgba16,
-        (color, depth) => {
+/// The eight arms are the eight layouts an expanded png can produce: a palette
+/// index widened to r,g,b, a `tRNS` turned into an alpha channel, and a one,
+/// two or four bit grey page widened to eight bits.
+fn expanded_color_type(
+    space: Option<ColorSpace>,
+    depth: Option<BitDepth>,
+    path: &Path,
+) -> Result<ColorType> {
+    let Some(space) = space else {
+        return Err(image_error(
+            "create decoder for",
+            path,
+            "the png states no colour space",
+        ));
+    };
+    let Some(depth) = depth else {
+        return Err(image_error(
+            "create decoder for",
+            path,
+            "the png states no bit depth",
+        ));
+    };
+    Ok(match (space, depth) {
+        (ColorSpace::Luma, BitDepth::Eight) => ColorType::L8,
+        (ColorSpace::Luma, BitDepth::Sixteen) => ColorType::L16,
+        (ColorSpace::LumaA, BitDepth::Eight) => ColorType::La8,
+        (ColorSpace::LumaA, BitDepth::Sixteen) => ColorType::La16,
+        (ColorSpace::RGB, BitDepth::Eight) => ColorType::Rgb8,
+        (ColorSpace::RGB, BitDepth::Sixteen) => ColorType::Rgb16,
+        (ColorSpace::RGBA, BitDepth::Eight) => ColorType::Rgba8,
+        (ColorSpace::RGBA, BitDepth::Sixteen) => ColorType::Rgba16,
+        (space, depth) => {
             return Err(image_error(
                 "create decoder for",
                 path,
-                format!("a {color:?} page of {depth:?} bits is not a layout this plugin reads"),
+                format!("a {space:?} page of {depth:?} bits is not a layout this plugin reads"),
             ));
         }
     })
 }
 
-// ---------------------------------------------------------------------------
-// the row walk
-// ---------------------------------------------------------------------------
-
-/// Channels, sample width and colour channels of one colour type.
-///
-/// The colour channels come first and the alpha channel, when there is one, is
-/// the last: `Transformations::EXPAND` turns a palette or a `tRNS` into exactly
-/// these six layouts and nothing else reaches here.
-#[derive(Clone, Copy, Debug)]
-struct Layout {
-    /// Samples per pixel, the alpha channel included.
-    channels: usize,
-    /// Bytes per sample, which is one or two.
-    sample_bytes: usize,
-    /// Leading samples that are colour rather than alpha.
-    colour_channels: usize,
-}
-
-impl Layout {
-    /// The layout `color_type` decodes to, or `None` for a type this walk does
-    /// not place.
-    fn of(color_type: ColorType) -> Option<Self> {
-        let (channels, sample_bytes, colour_channels) = match color_type {
-            ColorType::L8 => (1, 1, 1),
-            ColorType::L16 => (1, 2, 1),
-            ColorType::La8 => (2, 1, 1),
-            ColorType::La16 => (2, 2, 1),
-            ColorType::Rgb8 => (3, 1, 3),
-            ColorType::Rgb16 => (3, 2, 3),
-            ColorType::Rgba8 => (4, 1, 3),
-            ColorType::Rgba16 => (4, 2, 3),
-            _ => return None,
-        };
-        Some(Self {
-            channels,
-            sample_bytes,
-            colour_channels,
-        })
-    }
-}
-
-/// Where the samples of one row come from, and what the walk does with them.
-///
-/// The colour type `png` has to produce is part of this rather than a separate
-/// check, because the two sources ask the decoder for two different things.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Source {
-    /// The decoder expanded the row into the colour type the frame is, which
-    /// is what `image` asks for too, so the walk only has to place it.
-    Expanded((png::ColorType, png::BitDepth)),
-    /// The row holds palette indices and the table is expanded by the walk.
-    ///
-    /// `EXPAND` would turn each index into three bytes in a scratch buffer
-    /// that the walk reads back; a lookup per pixel into the table is one pass
-    /// over the indices instead of two passes over three times their size. The
-    /// measurement is in `docs/improvements/22-png-decode-path.md`.
-    Indices(Vec<u8>),
-}
-
-/// What the `png` crate has to report for this walk to be the same picture
-/// `image` would hand over, and what a row of it is.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Walkable {
+/// The fields of an indexed png's chunks that the streaming reader needs.
+struct IndexedHeader {
     width: u32,
     height: u32,
-    source: Source,
+    bit_depth: u8,
+    interlaced: bool,
+    palette: Vec<u8>,
+    trns: Option<Vec<u8>>,
 }
 
-/// An eight bit index can name any of these, so the table is widened to all of
-/// them.
-const PALETTE_BYTES: usize = 256 * 3;
+fn read_exact_or(reader: &mut InputReader, buf: &mut [u8], path: &Path) -> Result<()> {
+    reader
+        .read_exact(buf)
+        .map_err(|error| image_error("decode", path, error))
+}
 
-/// The palette widened to every entry an eight bit index can name.
-///
-/// A conforming file never names an entry past its own table. One that does is
-/// still not a file a release build may abort on, and an index with no check
-/// would read past the table, so the last entry is repeated to the end of the
-/// range instead: a table lookup is then bounded for every possible index and
-/// costs nothing to make so.
-fn padded_palette(palette: &[u8]) -> Vec<u8> {
-    let last = palette.len().saturating_sub(3);
-    let entry = [
-        palette.get(last).copied().unwrap_or(0),
-        palette.get(last + 1).copied().unwrap_or(0),
-        palette.get(last + 2).copied().unwrap_or(0),
-    ];
-    let mut out = Vec::with_capacity(PALETTE_BYTES);
-    out.extend_from_slice(palette);
-    while out.len() < PALETTE_BYTES {
-        out.extend_from_slice(&entry);
+fn skip_crc(reader: &mut InputReader, path: &Path) -> Result<()> {
+    let mut crc = [0u8; CRC_LENGTH];
+    read_exact_or(reader, &mut crc, path)
+}
+
+/// Reads chunk headers and payloads before the first IDAT, leaving the reader
+/// at that chunk's payload.
+fn parse_indexed_header(reader: &mut InputReader, path: &Path) -> Result<(IndexedHeader, u64)> {
+    let mut signature = [0u8; 8];
+    read_exact_or(reader, &mut signature, path)?;
+    if signature != SIGNATURE {
+        return Err(image_error("decode", path, "the file is not a png"));
     }
-    out.truncate(PALETTE_BYTES);
-    out
+    let mut width = None;
+    let mut height = None;
+    let mut bit_depth = None;
+    let mut interlaced = false;
+    let mut palette = None;
+    let mut trns = None;
+    loop {
+        let mut header = [0u8; 8];
+        read_exact_or(reader, &mut header, path)?;
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let kind = [header[4], header[5], header[6], header[7]];
+        match &kind {
+            b"IHDR" => {
+                if length != 13 {
+                    return Err(image_error("decode", path, "png IHDR is not 13 bytes"));
+                }
+                let mut data = [0u8; 13];
+                read_exact_or(reader, &mut data, path)?;
+                width = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+                height = Some(u32::from_be_bytes([data[4], data[5], data[6], data[7]]));
+                bit_depth = Some(data[8]);
+                if data[9] != INDEXED_COLOR_TYPE {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        format!("png colour type {} is not indexed", data[9]),
+                    ));
+                }
+                if data[10] != 0 || data[11] != 0 {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "png uses an unsupported compression or filter method",
+                    ));
+                }
+                interlaced = match data[12] {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(image_error(
+                            "decode",
+                            path,
+                            format!("png interlace method {other} is unsupported"),
+                        ));
+                    }
+                };
+                skip_crc(reader, path)?;
+            }
+            b"PLTE" => {
+                let size = usize::try_from(length)
+                    .map_err(|_| image_error("decode", path, "png palette is too large"))?;
+                let mut entries = vec![0u8; size];
+                read_exact_or(reader, &mut entries, path)?;
+                skip_crc(reader, path)?;
+                palette = Some(entries);
+            }
+            b"tRNS" => {
+                let size = usize::try_from(length)
+                    .map_err(|_| image_error("decode", path, "png transparency is too large"))?;
+                let mut entries = vec![0u8; size];
+                read_exact_or(reader, &mut entries, path)?;
+                skip_crc(reader, path)?;
+                trns = Some(entries);
+            }
+            b"IDAT" => {
+                let Some(width) = width else {
+                    return Err(image_error("decode", path, "png has no IHDR chunk"));
+                };
+                let Some(height) = height else {
+                    return Err(image_error("decode", path, "png has no IHDR chunk"));
+                };
+                let Some(bit_depth) = bit_depth else {
+                    return Err(image_error("decode", path, "png has no IHDR bit depth"));
+                };
+                let Some(palette) = palette else {
+                    return Err(image_error("decode", path, "indexed PNG has no PLTE chunk"));
+                };
+                if palette.is_empty() || !palette.len().is_multiple_of(3) {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "indexed PNG has malformed PLTE",
+                    ));
+                }
+                return Ok((
+                    IndexedHeader {
+                        width,
+                        height,
+                        bit_depth,
+                        interlaced,
+                        palette,
+                        trns,
+                    },
+                    u64::from(length),
+                ));
+            }
+            b"IEND" => break,
+            _ => {
+                let skip = i64::from(length) + i64::from(CRC_LENGTH as u32);
+                reader
+                    .seek(SeekFrom::Current(skip))
+                    .map_err(|error| image_error("decode", path, error))?;
+            }
+        }
+    }
+    Err(image_error("decode", path, "png has no IDAT chunk"))
 }
 
-/// The colour type and depth `png` has to produce for `color_type`, which is
-/// what `image` asks it for: [`png::Transformations::EXPAND`] is the only
-/// transformation either of them sets.
-fn expanded_type(color_type: ColorType) -> Option<(png::ColorType, png::BitDepth)> {
-    Some(match color_type {
-        ColorType::L8 => (png::ColorType::Grayscale, png::BitDepth::Eight),
-        ColorType::L16 => (png::ColorType::Grayscale, png::BitDepth::Sixteen),
-        ColorType::La8 => (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight),
-        ColorType::La16 => (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen),
-        ColorType::Rgb8 => (png::ColorType::Rgb, png::BitDepth::Eight),
-        ColorType::Rgb16 => (png::ColorType::Rgb, png::BitDepth::Sixteen),
-        ColorType::Rgba8 => (png::ColorType::Rgba, png::BitDepth::Eight),
-        ColorType::Rgba16 => (png::ColorType::Rgba, png::BitDepth::Sixteen),
-        _ => return None,
+/// Reads the concatenated IDAT payloads, skipping the chunk headers and
+/// checksums between them.
+struct IdatReader<'a> {
+    reader: &'a mut InputReader,
+    remaining: u64,
+    done: bool,
+}
+
+impl<'a> IdatReader<'a> {
+    fn new(reader: &'a mut InputReader, first_length: u64) -> Self {
+        Self {
+            reader,
+            remaining: first_length,
+            done: false,
+        }
+    }
+}
+
+impl Read for IdatReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.done {
+                return Ok(0);
+            }
+            if self.remaining == 0 {
+                let mut crc = [0u8; CRC_LENGTH];
+                if self.reader.read_exact(&mut crc).is_err() {
+                    self.done = true;
+                    return Ok(0);
+                }
+                let mut header = [0u8; 8];
+                if self.reader.read_exact(&mut header).is_err() {
+                    self.done = true;
+                    return Ok(0);
+                }
+                let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+                if &header[4..] != b"IDAT" {
+                    self.done = true;
+                    return Ok(0);
+                }
+                self.remaining = u64::from(length);
+                continue;
+            }
+            let limit = usize::try_from(self.remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            let read = self.reader.read(&mut buf[..limit])?;
+            if read == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining -= read as u64;
+            return Ok(read);
+        }
+    }
+}
+
+fn pass_dimensions(width: u32, height: u32, index: usize) -> (u32, u32) {
+    let (x0, y0, dx, dy) = ADAM7_PASSES[index];
+    let pass_width = width.saturating_sub(x0).div_ceil(dx);
+    let pass_height = height.saturating_sub(y0).div_ceil(dy);
+    (pass_width, pass_height)
+}
+
+fn unpack_index(row: &[u8], x: usize, bits: usize) -> u8 {
+    match bits {
+        8 => row[x],
+        4 => {
+            let byte = row[x / 2];
+            if x.is_multiple_of(2) {
+                byte >> 4
+            } else {
+                byte & 0x0F
+            }
+        }
+        2 => {
+            let byte = row[x / 4];
+            (byte >> (6 - 2 * (x % 4))) & 0b11
+        }
+        _ => {
+            let byte = row[x / 8];
+            (byte >> (7 - (x % 8))) & 1
+        }
+    }
+}
+
+fn paeth(left: u8, up: u8, upper_left: u8) -> u8 {
+    let p = i32::from(left) + i32::from(up) - i32::from(upper_left);
+    let pa = (p - i32::from(left)).abs();
+    let pb = (p - i32::from(up)).abs();
+    let pc = (p - i32::from(upper_left)).abs();
+    if pa <= pb && pa <= pc {
+        left
+    } else if pb <= pc {
+        up
+    } else {
+        upper_left
+    }
+}
+
+fn unfilter_row(
+    filter: u8,
+    line: &mut [u8],
+    previous: &[u8],
+    bpp: usize,
+    path: &Path,
+) -> Result<()> {
+    match filter {
+        0 => {}
+        1 => {
+            for i in bpp..line.len() {
+                line[i] = line[i].wrapping_add(line[i - bpp]);
+            }
+        }
+        2 => {
+            for (byte, &up) in line.iter_mut().zip(previous) {
+                *byte = byte.wrapping_add(up);
+            }
+        }
+        3 => {
+            for i in 0..line.len() {
+                let left = if i >= bpp {
+                    u16::from(line[i - bpp])
+                } else {
+                    0
+                };
+                let up = u16::from(previous[i]);
+                line[i] = line[i].wrapping_add(((left + up) / 2) as u8);
+            }
+        }
+        4 => {
+            for i in 0..line.len() {
+                let left = i.checked_sub(bpp).map_or(0, |at| line[at]);
+                let upper_left = i.checked_sub(bpp).map_or(0, |at| previous[at]);
+                line[i] = line[i].wrapping_add(paeth(left, previous[i], upper_left));
+            }
+        }
+        other => {
+            return Err(image_error(
+                "decode",
+                path,
+                format!("png filter type {other} is unsupported"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_scanline<R: Read>(
+    decoder: &mut R,
+    filter: &mut [u8; 1],
+    line: &mut [u8],
+) -> std::io::Result<()> {
+    decoder.read_exact(filter)?;
+    decoder.read_exact(line)
+}
+
+/// Decodes an indexed png into palette indices, keeping the palette and reading
+/// the packed samples zune-png does not hand out.
+///
+/// zune-png expands every palette to r,g,b and offers no identity transform, so
+/// the IDAT stream is inflated here one scanline at a time and unfiltered and
+/// deinterlaced with `flate2`. The packed rows are unpacked straight into the
+/// one index buffer, which is the shape [`Pixels::Indexed`] hands out.
+fn decode_indexed_png(
+    reader: &mut InputReader,
+    info: &ImageInfo,
+    open: Duration,
+) -> Result<DecodedImage> {
+    let label = info.label_path();
+    let (header, first_idat) = parse_indexed_header(reader, label)?;
+    let IndexedHeader {
+        width,
+        height,
+        bit_depth,
+        interlaced,
+        palette: entries,
+        trns,
+    } = header;
+    if (width, height) != (info.width, info.height) {
+        return Err(image_error(
+            "decode",
+            label,
+            "image dimensions changed after probing",
+        ));
+    }
+    let bits = bit_depth as usize;
+    if !matches!(bits, 1 | 2 | 4 | 8) {
+        return Err(image_error(
+            "decode",
+            label,
+            format!("unsupported indexed PNG bit depth {bits}"),
+        ));
+    }
+    let palette = if let Some(trns) = trns.as_deref() {
+        let count = entries.len() / 3;
+        let mut rgba = Vec::with_capacity(count * 4);
+        for (i, rgb) in entries.as_chunks::<3>().0.iter().enumerate() {
+            rgba.extend_from_slice(rgb);
+            rgba.push(trns.get(i).copied().unwrap_or(255));
+        }
+        Palette::new(PaletteFormat::Rgba8, rgba)?
+    } else {
+        Palette::new(PaletteFormat::Rgb8, entries)?
+    };
+
+    let width = width as usize;
+    let height = height as usize;
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+    let read_started = Instant::now();
+    let idat = IdatReader::new(reader, first_idat);
+    let mut decoder = flate2::read::ZlibDecoder::new(idat);
+    let mut indices = vec![0u8; pixel_count];
+    let mut filter = [0u8; 1];
+
+    if interlaced {
+        'passes: for (index, &(x0, y0, dx, dy)) in ADAM7_PASSES.iter().enumerate() {
+            let (pass_width, pass_height) = pass_dimensions(width as u32, height as u32, index);
+            if pass_width == 0 || pass_height == 0 {
+                continue;
+            }
+            let row_bytes = (pass_width as usize)
+                .checked_mul(bits)
+                .and_then(|value| value.checked_add(7))
+                .map(|value| value / 8)
+                .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+            let mut previous = vec![0u8; row_bytes];
+            let mut line = vec![0u8; row_bytes];
+            for pass_row in 0..pass_height as usize {
+                if let Err(error) = read_scanline(&mut decoder, &mut filter, &mut line) {
+                    if info.extra.allow_truncated {
+                        break 'passes;
+                    }
+                    return Err(image_error("decode", label, error));
+                }
+                unfilter_row(filter[0], &mut line, &previous, 1, label)?;
+                let y = y0 as usize + pass_row * dy as usize;
+                let row_start = y * width;
+                for column in 0..pass_width as usize {
+                    let x = x0 as usize + column * dx as usize;
+                    indices[row_start + x] = unpack_index(&line, column, bits);
+                }
+                std::mem::swap(&mut previous, &mut line);
+            }
+        }
+    } else {
+        let row_bytes = width
+            .checked_mul(bits)
+            .and_then(|value| value.checked_add(7))
+            .map(|value| value / 8)
+            .ok_or_else(|| ImgSeqError::new("image is too large"))?;
+        let mut previous = vec![0u8; row_bytes];
+        let mut line = vec![0u8; row_bytes];
+        for row in 0..height {
+            if let Err(error) = read_scanline(&mut decoder, &mut filter, &mut line) {
+                if info.extra.allow_truncated {
+                    break;
+                }
+                return Err(image_error("decode", label, error));
+            }
+            unfilter_row(filter[0], &mut line, &previous, 1, label)?;
+            let dest = &mut indices[row * width..(row + 1) * width];
+            if bits == 8 {
+                dest.copy_from_slice(&line);
+            } else {
+                for (x, index) in dest.iter_mut().enumerate() {
+                    *index = unpack_index(&line, x, bits);
+                }
+            }
+            std::mem::swap(&mut previous, &mut line);
+        }
+    }
+    let read = read_started.elapsed();
+
+    Ok(DecodedImage {
+        width: info.width,
+        height: info.height,
+        format: info.format,
+        transform: info.transform,
+        pixels: Pixels::Indexed { palette, indices },
+        timings: DecodeTimings {
+            open,
+            metadata: Duration::ZERO,
+            buffer: Duration::ZERO,
+            read,
+        },
+        cicp: None,
     })
 }
 
-/// The header of a png this module will walk, or `None` for one it will not.
+/// Decodes a png, handing an indexed page back as indices when the caller keeps
+/// the palette and every other page as the interleaved samples zune-png
+/// produces.
 ///
-/// The reads here are the metadata at the front of the file and no image data,
-/// so this is a header parse and not a decode. The reader it opens comes back
-/// with the answer, because it is already positioned where the rows start and
-/// [`Rows::fill`] would otherwise open the file a second time and parse the
-/// header again to reach the same place.
-fn walkable(
-    source: &ImageSource,
-    info: &ImageInfo,
-    preserve_palette: bool,
-) -> Option<(Walkable, png::Reader<InputReader>)> {
-    let reader_io = source.open_reader().ok()?;
-    let mut decoder = png::Decoder::new(reader_io);
-    // The same transformation `image`'s own png decoder sets, so the samples
-    // this walk places are the samples that decoder would have produced.
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let reader = decoder.read_info().ok()?;
-    let header = reader.info();
-    // An interlaced png arrives one Adam7 pass at a time rather than one
-    // picture row at a time, and an animated one holds more than the single
-    // picture a still decode means. Both go back to `image`.
-    if header.interlaced
-        || header.animation_control.is_some()
-        || (preserve_palette && header.color_type == png::ColorType::Indexed)
-    {
-        return None;
-    }
-    // A palette page the frame wants as r,g,b is expanded here rather than by
-    // the decoder. The probe reports the colour type `EXPAND` produces, which
-    // for such a file is `Rgb8`, so this is the only place that knows the file
-    // holds indices at all; `fill` checks that `IDENTITY` really does hand
-    // them over before it reads a row.
-    if header.color_type == png::ColorType::Indexed
-        && header.bit_depth == png::BitDepth::Eight
-        && header.trns.is_none()
-        && info.color_type == ColorType::Rgb8
-        && let Some(palette) = header.palette.as_ref()
-    {
-        // This page is expanded here rather than by the decoder, so the reader
-        // `fill` needs is one opened with `IDENTITY` -- the reader above is the
-        // `EXPAND` one this decision was made with, and it would hand over rgb,
-        // which `fill` refuses as a file that changed after probing. So a palette
-        // page opens the source twice and every other page once.
-        let reader_io = source.open_reader().ok()?;
-        let mut decoder = png::Decoder::new(reader_io);
-        decoder.set_transformations(png::Transformations::IDENTITY);
-        let indices = decoder.read_info().ok()?;
-        return Some((
-            Walkable {
-                width: header.width,
-                height: header.height,
-                source: Source::Indices(padded_palette(palette)),
-            },
-            indices,
-        ));
-    }
-    // Anything else has to arrive as the colour type the frame is, or the
-    // frame the clip sized from the probe is not the frame these rows fit.
-    let output = reader.output_color_type();
-    if output != expanded_type(info.color_type)? {
-        return None;
-    }
-    Some((
-        Walkable {
-            width: header.width,
-            height: header.height,
-            source: Source::Expanded(output),
-        },
-        reader,
-    ))
-}
-
-/// A decode of a png that hands every row to the frame it belongs in.
-///
-/// `image` decodes a png into one buffer sized for the whole picture and the
-/// plugin then copies that buffer into the frame, which is two passes over
-/// every byte of it. A row walk is one: the samples the decoder produces are
-/// written where the frame keeps them. That is worth about a quarter of the
-/// decode side on a palette page; see
-/// `docs/improvements/22-png-decode-path.md`.
-///
-/// A png carries its alpha channel in the one stream the colour comes from, so
-/// the demand of the call changes nothing here: a colour-only read reads the
-/// alpha samples and drops them.
-struct Rows {
-    image_source: ImageSource,
-    width: u32,
-    height: u32,
-    color_type: ColorType,
-    /// Whether the rows carry an alpha channel, which is what says whether the
-    /// alpha clip's plane has to be made opaque before the walk runs.
-    has_alpha: bool,
-    /// Where a row's samples come from, which is what the walk does with it.
-    source: Source,
-    /// The reader the walk opened, already positioned on the rows. It is taken by
-    /// the first fill, and `None` on a stream that came from `duplicate`, which
-    /// opens its own on the way into a fill.
-    reader: Option<png::Reader<InputReader>>,
-}
-
-/// `png::Reader` is not `Debug`, so a row stream prints what it was told rather
-/// than the crate's internals, and says whether it still holds the reader the
-/// walk opened.
-impl std::fmt::Debug for Rows {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("png::Rows")
-            .field("image_source", &self.image_source)
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("color_type", &self.color_type)
-            .field("has_alpha", &self.has_alpha)
-            .field("source", &self.source)
-            .field("holds_reader", &self.reader.is_some())
-            .finish()
-    }
-}
-
-/// The decode a png this module can walk is answered with, or `None` for one
-/// that goes back to `image`.
-///
-/// Everything refused here is refused for the whole file, not for one frame, so
-/// a sequence of them decides once per path.
-#[inline(never)]
-pub fn stream(info: &ImageInfo, demand: Demand) -> Option<Pixels> {
-    if !identify::route_agrees_source(info.route, Format::Png, &info.source)
-        || info.transform != Transform::IDENTITY
-    {
-        return None;
-    }
-    // Only the four formats a png's own samples land in. A format that names a
-    // narrower depth than its word is not one of them, because a png states no
-    // depth for the writer to move the samples down to.
-    if !matches!(
-        info.format,
-        PixelFormat::Gray8 | PixelFormat::Gray16 | PixelFormat::Rgb8 | PixelFormat::Rgb16
-    ) {
-        return None;
-    }
-    // The colour type has to be one this walk has a layout for, which is the
-    // same set `expanded_type` answers for.
-    let layout = Layout::of(info.color_type)?;
-    let (header, reader) = walkable(&info.source, info, demand.preserve_palette)?;
-    // The probe and this walk have to be describing the same picture, or the
-    // frame the clip sized from the probe is not the frame these rows fit. The
-    // colour type each source needs is checked by `walkable`, which is the only
-    // place that has both answers.
-    if (header.width, header.height) != (info.width, info.height) {
-        return None;
-    }
-    Some(Pixels::Stream(Box::new(Rows {
-        image_source: info.source.clone(),
-        width: info.width,
-        height: info.height,
-        color_type: info.color_type,
-        has_alpha: layout.channels != layout.colour_channels,
-        source: header.source,
-        reader: Some(reader),
-    })))
-}
-
-/// Decodes an interlaced png whole, which is the one shape the row walk refuses.
-///
-/// Adam7 hands the file over one *pass* at a time rather than one picture row at a
-/// time -- [`png::Reader::next_row`] is documented as "discarding `InterlaceInfo`"
-/// and does exactly that -- so a pass row cannot be placed in the frame as it is
-/// read, and [`walkable`] declines the file. The crate's own whole-frame read
-/// expands the passes, and it is the same call the `image` png decoder makes with
-/// the same `EXPAND` transformation, so the samples here are the samples that
-/// decoder produced; only the buffer is this module's.
-///
-/// Returns `None` for a png this is not about, which leaves it either to [`stream`]
-/// or to the generic decoder.
+/// Returns `None` for a file this module's route does not claim, or one whose
+/// decoded colour type disagrees with the probe.
 ///
 /// # Errors
 ///
-/// Returns [`ImgSeqError`] when the file is interlaced and cannot be decoded.
+/// Returns [`ImgSeqError`] when the picture cannot be decoded.
 #[inline(never)]
 pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> {
     let label = info.label_path();
@@ -604,50 +811,34 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
         return Ok(None);
     }
     let open_started = Instant::now();
+    let mut reader = info.source.open_reader()?;
     if demand.preserve_palette {
-        let reader_io = info.source.open_reader()?;
-        let mut raw_decoder = png::Decoder::new(reader_io);
-        raw_decoder.set_transformations(png::Transformations::IDENTITY);
-        let mut raw_reader = raw_decoder
-            .read_info()
-            .map_err(|error| image_error("create decoder for", label, error))?;
-        if raw_reader.info().color_type == png::ColorType::Indexed {
+        let mut head = [0u8; 26];
+        if reader.read_exact(&mut head).is_ok()
+            && head[..8] == SIGNATURE
+            && &head[12..16] == b"IHDR"
+            && head[25] == INDEXED_COLOR_TYPE
+        {
+            reader
+                .seek(SeekFrom::Start(0))
+                .map_err(|error| image_error("decode", label, error))?;
             let open = open_started.elapsed();
-            let decoded = decode_indexed_png(&mut raw_reader, info, open)?;
-            return Ok(Some(decoded));
+            return decode_indexed_png(&mut reader, info, open).map(Some);
         }
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| image_error("decode", label, error))?;
     }
-    let reader_io = info.source.open_reader()?;
-    let mut decoder = png::Decoder::new(reader_io);
-    decoder.set_transformations(png::Transformations::EXPAND);
-    let mut reader = decoder
-        .read_info()
+    let mut decoder = PngDecoder::new_with_options(reader, options());
+    decoder
+        .decode_headers()
         .map_err(|error| image_error("create decoder for", label, error))?;
-    // The walk places a row in the frame as it reads it, so it needs the picture
-    // the file holds to be the picture the frame is: no Adam7 passes, nothing to
-    // rearrange afterwards, and no animation control chunk, because the walk reads
-    // one picture and an animated container states more than one. A file with any
-    // of those three is this path's, and this is the same whole-frame read the
-    // generic decoder made for it -- the buffer below carries `info.transform`,
-    // which is the rearrangement that buffer got. Everything the walk refuses for
-    // any *other* reason is still not this path's and is left alone.
-    if !demand.packed
-        && !reader.info().interlaced
-        && info.transform == Transform::IDENTITY
-        && reader.info().animation_control.is_none()
-    {
-        return Ok(None);
-    }
-    let color_type = expanded_color_type(reader.output_color_type(), label)?;
-    // The probe and this read have to be describing the same picture, or the frame
-    // the clip sized from the probe is not the frame these samples fit. A
-    // disagreement is left to the generic path, which re-reads the file and
-    // reports it.
+    let color_type = expanded_color_type(decoder.colorspace(), decoder.depth(), label)?;
     if color_type != info.color_type {
         return Ok(None);
     }
     let open = open_started.elapsed();
-    let size = reader.output_buffer_size().ok_or_else(|| {
+    let size = decoder.output_buffer_size().ok_or_else(|| {
         ImgSeqError::new(format!(
             "image '{}' states a picture too large to hold",
             label.display()
@@ -655,8 +846,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     })?;
     let mut buffer = vec![0u8; size];
     let read_started = Instant::now();
-    // What was read before the failure is already in the buffer.
-    if let Err(error) = reader.next_frame(&mut buffer)
+    if let Err(error) = decoder.decode_into(&mut buffer)
         && !info.extra.allow_truncated
     {
         return Err(image_error("decode", label, error));
@@ -682,402 +872,6 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
         },
         cicp: None,
     }))
-}
-
-fn decode_indexed_png<R: BufRead + Seek>(
-    reader: &mut png::Reader<R>,
-    info: &ImageInfo,
-    open: Duration,
-) -> Result<DecodedImage> {
-    let label = info.label_path();
-    let png_info = reader.info();
-    let width = png_info.width;
-    let height = png_info.height;
-    if (width, height) != (info.width, info.height) {
-        return Err(image_error(
-            "decode",
-            label,
-            "image dimensions changed after probing",
-        ));
-    }
-    let bits = png_info.bit_depth as usize;
-    if !matches!(bits, 1 | 2 | 4 | 8) {
-        return Err(image_error(
-            "decode",
-            label,
-            format!("unsupported indexed PNG bit depth {bits}"),
-        ));
-    }
-    let plte = png_info
-        .palette
-        .as_deref()
-        .ok_or_else(|| image_error("decode", label, "indexed PNG has no PLTE chunk"))?;
-    if plte.is_empty() || !plte.len().is_multiple_of(3) {
-        return Err(image_error(
-            "decode",
-            label,
-            "indexed PNG has malformed PLTE",
-        ));
-    }
-    let palette = if let Some(trns) = png_info.trns.as_deref() {
-        let count = plte.len() / 3;
-        let mut rgba = Vec::with_capacity(count * 4);
-        for (i, rgb) in plte.as_chunks::<3>().0.iter().enumerate() {
-            rgba.extend_from_slice(rgb);
-            rgba.push(trns.get(i).copied().unwrap_or(255));
-        }
-        Palette::new(PaletteFormat::Rgba8, rgba)?
-    } else {
-        Palette::new(PaletteFormat::Rgb8, plte.to_vec())?
-    };
-
-    let size = reader.output_buffer_size().ok_or_else(|| {
-        ImgSeqError::new(format!(
-            "image '{}' states a picture too large to hold",
-            label.display()
-        ))
-    })?;
-    let mut raw = vec![0u8; size];
-    let read_started = Instant::now();
-    if let Err(error) = reader.next_frame(&mut raw)
-        && !info.extra.allow_truncated
-    {
-        return Err(image_error("decode", label, error));
-    }
-    let read = read_started.elapsed();
-
-    let w = width as usize;
-    let h = height as usize;
-    let row_bytes = size / h;
-    let indices = if bits == 8 && row_bytes == w {
-        raw.truncate(w * h);
-        raw
-    } else {
-        let mut out = Vec::with_capacity(w * h);
-        for y in 0..h {
-            let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-            match bits {
-                8 => out.extend_from_slice(&row[..w]),
-                4 => {
-                    for x in 0..w {
-                        let byte = row[x / 2];
-                        let idx = if x % 2 == 0 { byte >> 4 } else { byte & 0x0F };
-                        out.push(idx);
-                    }
-                }
-                2 => {
-                    for x in 0..w {
-                        let byte = row[x / 4];
-                        let idx = (byte >> (6 - 2 * (x % 4))) & 0b11;
-                        out.push(idx);
-                    }
-                }
-                1 => {
-                    for x in 0..w {
-                        let byte = row[x / 8];
-                        let idx = (byte >> (7 - (x % 8))) & 1;
-                        out.push(idx);
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        out
-    };
-
-    Ok(DecodedImage {
-        width,
-        height,
-        format: info.format,
-        transform: info.transform,
-        pixels: Pixels::Indexed { palette, indices },
-        timings: DecodeTimings {
-            open,
-            metadata: Duration::ZERO,
-            buffer: Duration::ZERO,
-            read,
-        },
-        cicp: None,
-    })
-}
-
-/// Places one decoded row into the planes of the frames of the call.
-struct Placer<'a> {
-    layout: Layout,
-    sink: RowSink<'a>,
-    /// Bytes one row of the decoder's own output holds, before placement.
-    source_row_bytes: usize,
-}
-
-impl<'a> Placer<'a> {
-    /// Checks the frames against the colour type before any row is written.
-    ///
-    /// The frame is built from the probe's answer and this walk from the
-    /// header's, so the two are checked against each other here rather than
-    /// trusted: a mismatch is a decode that refuses instead of a frame with a
-    /// row in the wrong place.
-    fn new(
-        layout: Layout,
-        sink: RowSink<'a>,
-        width: u32,
-        source_row_bytes: usize,
-        path: &Path,
-    ) -> Result<Self> {
-        let row_bytes = usize::try_from(width)
-            .map_err(|_| ImgSeqError::new("image width does not fit this platform"))?
-            .saturating_mul(layout.sample_bytes);
-        if sink.colour.len() != layout.colour_channels {
-            return Err(ImgSeqError::new(format!(
-                "png '{}' needs {} colour planes, but the frame has {}",
-                path.display(),
-                layout.colour_channels,
-                sink.colour.len()
-            )));
-        }
-        // The placer writes one sample per pixel of every row, so a plane
-        // whose row is not that wide would be walked past its own end.
-        for plane in sink.colour.iter().chain(sink.alpha.iter().flatten()) {
-            if plane.row_bytes != row_bytes {
-                return Err(ImgSeqError::new(format!(
-                    "png '{}' decodes {row_bytes} byte rows, but a plane holds {}",
-                    path.display(),
-                    plane.row_bytes
-                )));
-            }
-        }
-        Ok(Self {
-            layout,
-            sink,
-            source_row_bytes,
-        })
-    }
-
-    /// Refuses a row that is not the width the planes were checked against.
-    ///
-    /// A short row would leave the tail of every plane holding whatever the
-    /// frame arrived with, which is the same class of mistake the alpha plane
-    /// needs its own fill for.
-    fn check_row(&self, data: &[u8], path: &Path) -> Result<()> {
-        if data.len() != self.source_row_bytes {
-            return Err(ImgSeqError::new(format!(
-                "png '{}' handed over a {} byte row, but its rows are {}",
-                path.display(),
-                data.len(),
-                self.source_row_bytes
-            )));
-        }
-        Ok(())
-    }
-
-    /// Writes one decoded row into the rows of the planes it holds.
-    fn place(&mut self, data: &[u8], row: usize) -> Result<()> {
-        // One eight bit channel is the row itself, and the plane it goes into
-        // is the whole of it, so this is one copy.
-        if self.layout.channels == 1
-            && self.layout.sample_bytes == 1
-            && let Some(plane) = self.sink.colour.first_mut()
-        {
-            plane.row(row).copy_from_slice(data);
-            return Ok(());
-        }
-        // Three eight bit colour channels are one walk over the row: each of
-        // the three planes is a gather with a stride of three, so walking the
-        // row once per plane reads it three times and multiplies for every
-        // byte it writes. This is the shape a palette page arrives in, which is
-        // most of a manga set.
-        //
-        // A row whose four channels include alpha is not this shape: its
-        // fourth byte would be read as the next pixel's red.
-        if self.layout.sample_bytes == 1
-            && self.layout.channels == 3
-            && self.layout.colour_channels == 3
-            && self.sink.colour.len() == 3
-        {
-            return self.place_rgb(data, row);
-        }
-        self.place_by_channel(data, row)
-    }
-
-    /// Writes a three channel row into the three colour planes, reading it
-    /// once.
-    fn place_rgb(&mut self, data: &[u8], row: usize) -> Result<()> {
-        self.sink
-            .place_rgb8(data, row)
-            .ok_or_else(missing_colour_planes)
-    }
-
-    /// Writes one row of palette indices into the three colour planes.
-    ///
-    /// `EXPAND` would have turned each index into three bytes in the decoder's
-    /// scratch buffer for this walk to read back; a lookup into the table is
-    /// one pass over the indices instead, and the table is small enough to sit
-    /// in cache. The measurement is in
-    /// `docs/improvements/22-png-decode-path.md`.
-    ///
-    /// The table is padded to every entry an index can name, so the lookup
-    /// needs no bound of its own.
-    fn place_indices(&mut self, data: &[u8], row: usize, palette: &[u8]) -> Result<()> {
-        let (red, rest) = self
-            .sink
-            .colour
-            .split_first_mut()
-            .ok_or_else(missing_colour_planes)?;
-        let (green, rest) = rest.split_first_mut().ok_or_else(missing_colour_planes)?;
-        let (blue, _) = rest.split_first_mut().ok_or_else(missing_colour_planes)?;
-        let planes = red
-            .row(row)
-            .iter_mut()
-            .zip(green.row(row).iter_mut())
-            .zip(blue.row(row).iter_mut());
-        for (index, ((red_byte, green_byte), blue_byte)) in data.iter().zip(planes) {
-            let entry = usize::from(*index) * 3;
-            *red_byte = palette[entry];
-            *green_byte = palette[entry + 1];
-            *blue_byte = palette[entry + 2];
-        }
-        Ok(())
-    }
-
-    /// Writes one row into the planes it belongs in, reading it once.
-    ///
-    /// The row is interleaved -- three or four samples a pixel -- and every
-    /// channel has a plane, so walking it once and writing each channel of the
-    /// pixel where it goes is one pass. This is [`RowSink::place_interleaved`],
-    /// which is where the sixteen bit big-endian swap the format stores lives
-    /// as well; [`Self::place_rgb`] is the three channel eight bit case, which
-    /// has a walk of its own.
-    fn place_by_channel(&mut self, data: &[u8], row: usize) -> Result<()> {
-        self.sink
-            .place_interleaved(data, row, self.layout.channels, self.layout.sample_bytes)
-            .ok_or_else(missing_colour_planes)
-    }
-}
-
-/// The error a frame with fewer colour planes than the colour type needs is
-/// refused with.
-fn missing_colour_planes() -> ImgSeqError {
-    ImgSeqError::new("the colour frame has fewer planes than the png needs")
-}
-
-impl RowStream for Rows {
-    fn fill(&mut self, sink: RowSink<'_>) -> Result<DecodeTimings> {
-        let label = self.image_source.label_path();
-        let open_started = Instant::now();
-        // The walk that answered `stream` opened this source and is already holding the
-        // reader the rows come out of, so the common case opens nothing and parses no
-        // header a second time. A stream that came from `duplicate` has no reader of
-        // its own -- a reader is a position, and duplicating cannot share one -- so it
-        // opens the source here, the way the netpbm reader does.
-        let mut reader = match self.reader.take() {
-            Some(reader) => reader,
-            None => {
-                let reader_io = self.image_source.open_reader()?;
-                let mut decoder = png::Decoder::new(reader_io);
-                // A palette page is expanded here, so it is read as the indices it holds;
-                // everything else arrives as the colour type the frame is.
-                decoder.set_transformations(match self.source {
-                    Source::Expanded(_) => png::Transformations::EXPAND,
-                    Source::Indices(_) => png::Transformations::IDENTITY,
-                });
-                decoder
-                    .read_info()
-                    .map_err(|error| image_error("decode", label, error))?
-            }
-        };
-        let open = open_started.elapsed();
-
-        // Whether the reader came from the walk or was opened here, these reads
-        // are the same header rather than a decision; a file that changed
-        // between the walk and this fill is refused rather than written into a
-        // frame it does not fit.
-        let metadata_started = Instant::now();
-        let header = reader.info();
-        let geometry = (
-            header.width,
-            header.height,
-            header.interlaced,
-            header.animation_control.is_some(),
-        );
-        let output = reader.output_color_type();
-        let metadata = metadata_started.elapsed();
-        let expected = match &self.source {
-            Source::Expanded(expected) => *expected,
-            // `IDENTITY` hands a palette page's own indices over, and a `tRNS`
-            // is what `walkable` refused, so this is the pair to see.
-            Source::Indices(_) => (png::ColorType::Indexed, png::BitDepth::Eight),
-        };
-        if geometry != (self.width, self.height, false, false) || output != expected {
-            return Err(ImgSeqError::new(format!(
-                "png '{}' changed after probing",
-                label.display()
-            )));
-        }
-
-        let layout =
-            Layout::of(self.color_type).expect("a colour type this walk places has a layout");
-        // A row is the frame's own samples when the decoder expanded it, and one
-        // index per pixel when the walk does.
-        let source_row_bytes = match &self.source {
-            Source::Indices(_) => usize::try_from(self.width).unwrap_or(usize::MAX),
-            Source::Expanded(_) => usize::try_from(self.width)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(layout.channels)
-                .saturating_mul(layout.sample_bytes),
-        };
-        let mut placer = Placer::new(layout, sink, self.width, source_row_bytes, label)?;
-
-        let read_started = Instant::now();
-        let mut row = 0usize;
-        while let Some(line) = reader
-            .next_row()
-            .map_err(|error| image_error("decode", label, error))?
-        {
-            placer.check_row(line.data(), label)?;
-            match &self.source {
-                Source::Indices(palette) => placer.place_indices(line.data(), row, palette)?,
-                Source::Expanded(_) => placer.place(line.data(), row)?,
-            }
-            row += 1;
-        }
-        let read = read_started.elapsed();
-        if row != usize::try_from(self.height).unwrap_or(usize::MAX) {
-            return Err(ImgSeqError::new(format!(
-                "png '{}' holds {row} rows, but its header states {}",
-                label.display(),
-                self.height
-            )));
-        }
-
-        // A stream is read once. Letting the reader go means a second fill starts
-        // from the header again rather than from where this one stopped.
-        self.reader = None;
-        // There is no buffer, so the buffer stage is nothing; the read is the
-        // decode and the placement together, because they are one pass.
-        Ok(DecodeTimings {
-            open,
-            metadata,
-            buffer: Duration::ZERO,
-            read,
-        })
-    }
-
-    fn has_alpha(&self) -> bool {
-        self.has_alpha
-    }
-
-    fn duplicate(&self) -> Box<dyn RowStream> {
-        Box::new(Self {
-            image_source: self.image_source.clone(),
-            width: self.width,
-            height: self.height,
-            color_type: self.color_type,
-            has_alpha: self.has_alpha,
-            source: self.source.clone(),
-            // A reader is a position in one file, and two streams cannot share one,
-            // so the duplicate opens its own when it fills.
-            reader: None,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1189,36 +983,5 @@ mod tests {
         // nothing about it is still this module's. This is the case that was
         // described by the generic decoder and decoded here.
         assert!(owns(&crate::fixture("cicp-rgb8.png")));
-    }
-
-    /// The reader the walk opened travels into the stream its fill reads from,
-    /// and a duplicate brings none: a reader is a position in one file, and two
-    /// streams cannot share one.
-    ///
-    /// This reads what the stream prints rather than reaching into the struct,
-    /// because `RowStream` is `Debug` for a decode's own reasons and that print
-    /// is the only view of this from outside the module. Whether the fill then
-    /// writes the right picture is the validator's question, not this one's.
-    #[test]
-    fn the_stream_carries_the_reader_the_walk_opened() {
-        let path = crate::fixture("alpha-rgb8.png");
-        let info = image_info_at(&path, true, None)
-            .expect("the header is read")
-            .expect("a png is taken over");
-        let Pixels::Stream(rows) =
-            stream(&info, crate::decoder::Demand::ALL).expect("this png is walked")
-        else {
-            panic!("a png this module walks streams its rows");
-        };
-        assert!(
-            format!("{rows:?}").contains("holds_reader: true"),
-            "the walk's reader is in the stream: {rows:?}"
-        );
-
-        let duplicate = rows.duplicate();
-        assert!(
-            format!("{duplicate:?}").contains("holds_reader: false"),
-            "a duplicate opens its own reader: {duplicate:?}"
-        );
     }
 }
