@@ -92,8 +92,20 @@ impl Picture {
                 let channels = color_type.channels();
                 let depth = (color_type.bytes_per_sample() * 8) as u8;
                 // A malformed file can name an entry its table does not have;
-                // pad so that looking an index up is always in range.
-                let named = indices.iter().max().map_or(0, |&i| usize::from(i) + 1);
+                // pad so that looking an index up is always in range. The
+                // iterator's `max` does not vectorize, and this runs over every
+                // pixel of the page.
+                let named = if indices.is_empty() {
+                    0
+                } else {
+                    let mut largest = 0u8;
+                    for &index in &indices {
+                        if index > largest {
+                            largest = index;
+                        }
+                    }
+                    usize::from(largest) + 1
+                };
                 let entry = table.format.bytes_per_entry();
                 let mut table_entries = table.entries;
                 table_entries.resize(table_entries.len().max(named * entry), 0);
