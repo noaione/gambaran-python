@@ -17,6 +17,5 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { workspace = true, features = ["multiple-pymethods"] }
 moxcms.workspace = true
+gambaran = { path = "../gambaran" }
 gambaran-dasar = { path = "../gambaran-dasar" }
-gambaran-kerangka = { path = "../gambaran-kerangka" }
-gambaran-operasi = { path = "../gambaran-operasi" }

@@ -1,0 +1,15 @@
+[package]
+name = "gambaran"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Fast image loading, processing and colour management in Rust"
+
+[dependencies]
+gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.3" }
+gambaran-kerangka = { path = "../gambaran-kerangka", version = "0.0.3" }
+gambaran-operasi = { path = "../gambaran-operasi", version = "0.0.3" }
+moxcms.workspace = true

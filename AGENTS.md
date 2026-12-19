@@ -10,10 +10,15 @@ fast. it opens, decodes, converts, resizes and applies ICC profiles.
   the `python` feature, what other extension modules need (`python.rs`).
 - `crates/gambaran-kerangka`: one module per format in `src/formats/`, animations
   in `src/animation/`.
-- `crates/gambaran`: the pyo3 module. python sources in `src-maturin/gambaran`,
-  tests in `tests/`. conversions, resizing and colour management are in
-  `src/convert.rs`, `resize.rs`, `icc.rs` and `profile.rs`; making and editing
-  images in `edit.rs`, `ops.rs` and `filter.rs`; HDR in `tone.rs` and `gain.rs`.
+- `crates/gambaran-operasi`: image operations on decoded layouts and rasters.
+  conversions, resizing and colour management are in `src/convert.rs`,
+  `resize.rs` and `icc.rs`; filtering and editing in `filter.rs`, `ops.rs` and
+  `kernels.rs`; HDR in `tone.rs`; fixed-point resampling in `fixed.rs`.
+- `crates/gambaran`: the Rust image API. lazy decoding and metadata in
+  `image.rs`; profiles and transforms in `profile.rs`; gain maps in `gain.rs`;
+  editing operations in `edit.rs`.
+- `crates/gambaran-python`: the pyo3 bindings. Python sources in
+  `src-maturin/gambaran`, tests in `tests/`.
 - `tools`: the pinned `dav1d` for wheels and Windows (`vcpkg.json`).
 - `tests/fixtures`: sample files shared by the Rust and Python suites. the crates
   came from `vs-imageseqs`, whose `tests/make-*-fixtures.py` generated them.
@@ -39,7 +44,7 @@ python 3.12 or newer, stable-ABI (`abi3-py312`) plus `abi3t-py315`.
 
 ```console
 cargo test
-cd crates/gambaran && ../../.venv/bin/maturin develop && ../../.venv/bin/python -m pytest -q
+cd crates/gambaran-python && ../../.venv/bin/maturin develop && ../../.venv/bin/python -m pytest -q
 ```
 
 ## releasing
@@ -51,7 +56,7 @@ and tests the wheels without publishing.
 ## pitfalls
 
 - pictures stay in their file's layout (YUV, CMYK, palette) up to Python.
-  `Picture::native` keeps it; `Image.convert()` (`gambaran/src/convert.rs`) is
+  `Picture::native` keeps it; `Image.convert()` (`gambaran-operasi/src/convert.rs`) is
   the only thing that changes it.
 - native planes are upsampled to 4:4:4 only for odd sizes (`Picture::native`).
   `yuv_to_rgb` always upsamples. both use spline36 (`upsample.rs`); readers don't.

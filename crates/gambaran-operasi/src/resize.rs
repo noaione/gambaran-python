@@ -210,7 +210,7 @@ pub(crate) fn taps(filter: Filter, from: usize, to: usize) -> Taps {
 /// There are several blocks to a thread and each takes the next one when it is
 /// done, so a slow core (or one a busy neighbour has taken) does not hold up the
 /// rest. The threads are scoped and made for the call: a pool kept between calls
-/// would not survive a `fork`, which Python's multiprocessing does.
+/// would not survive a process `fork`.
 pub(crate) fn fill_blocks<T: Send>(
     out: &mut [T],
     row: usize,

@@ -1,7 +1,7 @@
 //! Image operations on decoded layouts and rasters.
 //!
 //! Decoders are in `gambaran-kerangka`; these modules convert, resize, colour
-//! manage, tone map, filter and edit `gambaran-dasar` rasters without Python.
+//! manage, tone map, filter and edit `gambaran-dasar` rasters.
 
 pub mod convert;
 pub mod filter;
