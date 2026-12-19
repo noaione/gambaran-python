@@ -239,17 +239,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gambaran"
-version = "0.0.3"
-dependencies = [
- "gambaran-dasar",
- "gambaran-kerangka",
- "gambaran-operasi",
- "moxcms",
- "pyo3",
-]
-
-[[package]]
 name = "gambaran-dasar"
 version = "0.0.3"
 dependencies = [
@@ -298,6 +287,17 @@ dependencies = [
  "moxcms",
  "pic-scale",
  "yuv",
+]
+
+[[package]]
+name = "gambaran-python"
+version = "0.0.3"
+dependencies = [
+ "gambaran-dasar",
+ "gambaran-kerangka",
+ "gambaran-operasi",
+ "moxcms",
+ "pyo3",
 ]
 
 [[package]]

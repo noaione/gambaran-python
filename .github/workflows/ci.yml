@@ -45,7 +45,7 @@ jobs:
           uv pip install --python .venv "ruff>=0.17.6" "pyrefly>=1.5.0" "pytest>=9" numpy pillow
 
       - name: run ruff and pyrefly
-        working-directory: crates/gambaran
+        working-directory: crates/gambaran-python
         run: |
           ../../.venv/bin/ruff check --config pyproject.toml src-maturin tests ../../scripts
           ../../.venv/bin/ruff format --check --config pyproject.toml src-maturin tests ../../scripts
@@ -85,7 +85,7 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then PATH="$(dirname "$(which cl)"):$PATH"; fi
           uv venv .venv --python 3.12
           uv pip install --python .venv maturin "pytest>=9" numpy pillow
-          cd crates/gambaran
+          cd crates/gambaran-python
           # uv puts the venv in VIRTUAL_ENV, which maturin develop needs.
           run="uv run --no-project --python ../../.venv"
           $run maturin develop --locked

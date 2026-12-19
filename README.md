@@ -213,7 +213,7 @@ provide the pinned `dav1d`.
 ```sh
 uv venv .venv --python 3.12
 uv pip install --python .venv maturin pytest numpy
-cd crates/gambaran
+cd crates/gambaran-python
 ../../.venv/bin/maturin develop --release
 ../../.venv/bin/python -m pytest -q
 ```
@@ -237,4 +237,4 @@ licensed under [MPL-2.0](https://github.com/noaione/gambaran-python/blob/master/
 
 wheels contain [dav1d](https://code.videolan.org/videolan/dav1d) (BSD-2-Clause)
 and Rust crates under permissive licences. their notices are in
-`crates/gambaran/licenses/`, and in every wheel's `.dist-info/licenses/`.
+`crates/gambaran-python/licenses/`, and in every wheel's `.dist-info/licenses/`.

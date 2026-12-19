@@ -1,5 +1,5 @@
 [package]
-name = "gambaran"
+name = "gambaran-python"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

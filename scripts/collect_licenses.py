@@ -1,6 +1,6 @@
 """Collect the licences of every Rust crate the extension module links.
 
-Writes crates/gambaran/licenses/rust-crates.txt, which each wheel ships. Run it
+Writes crates/gambaran-python/licenses/rust-crates.txt, which each wheel ships. Run it
 again after changing dependencies; `--check` fails when the file is stale.
 """
 
@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).parent.parent.absolute()
-OUTPUT = ROOT_DIR / "crates" / "gambaran" / "licenses" / "rust-crates.txt"
+OUTPUT = ROOT_DIR / "crates" / "gambaran-python" / "licenses" / "rust-crates.txt"
 NAMES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "PATENTS")
 
 
