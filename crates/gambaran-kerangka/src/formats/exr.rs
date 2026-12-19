@@ -20,11 +20,9 @@
 //! - **A flat gray layer is read too.** `Y` is the colour plane and `A` is the
 //!   alpha clip, which is the same rule with the other name set, so a layer that
 //!   holds neither set is still declined rather than described wrongly.
-//! - **The probe parses the header alone.** `Decoder::new` parses the attributes
-//!   and the chunk offset table and stops there, so describing a file never
-//!   decompresses a block. `rusty_exr` reads from a slice rather than a stream,
-//!   so the probe reads the file's bytes from the router's open to parse them,
-//!   instead of reading only the header prefix.
+//! - **The probe reads only the header.** It reads a growing prefix until the
+//!   attribute lists and the chunk offset table fit, then stops: describing a
+//!   file decompresses no block and never reads the pixels.
 //!
 //! A layer is handed out at its own data window, which is the pixels the file
 //! stores. A file may place that layer inside a larger display window; the
@@ -48,6 +46,9 @@ use crate::{
 /// The four bytes every openexr picture starts with, which is the magic number
 /// 20000630 written little-endian.
 const MAGIC: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
+
+/// The first read a probe makes; a typical header and chunk table fit in it.
+const PROBE_PREFIX_BYTES: usize = 1024;
 
 /// The colour channels a frame is built from, in the order a frame holds them.
 const COLOR_CHANNELS: [&str; 3] = ["R", "G", "B"];
@@ -238,25 +239,66 @@ fn find_layer(decoder: &Decoder<'_>) -> Option<(usize, Kind)> {
     })
 }
 
-/// Reads a file's bytes from the open it was handed, rewound to the front.
+/// Turns a decode-header error into an I/O error, so it carries the same
+/// message through [`std::io::Result`].
+fn invalid_data(error: rusty_exr::Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// Whether `Decoder::new` failed because the prefix ended before the header
+/// and chunk offset table did.
+fn truncated(error: &rusty_exr::Error) -> bool {
+    matches!(
+        error,
+        rusty_exr::Error::Invalid(message)
+            if matches!(
+                message.as_str(),
+                "unexpected end of data"
+                    | "offset table truncated"
+                    | "not an EXR file (too short)"
+                    | "unterminated or over-long name"
+            )
+    )
+}
+
+/// Reads the smallest growing prefix that holds the headers and the chunk
+/// offset table.
 ///
-/// `rusty_exr` decodes from a byte slice, so the header and the decode both
-/// need the bytes. Reading them from the caller's reader keeps this on the
-/// router's open instead of opening the path a second time.
-fn read_all(file: &mut InputReader, path: &Path) -> Result<Vec<u8>> {
-    file.rewind()
-        .map_err(|error| image_error("identify", path, error))?;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .map_err(|error| image_error("identify", path, error))?;
-    Ok(data)
+/// `rusty_exr` parses both from a slice and touches no pixel block until a
+/// chunk is decoded. Starting small and doubling keeps a probe off a large
+/// file's pixels while still reusing the crate's header validation.
+fn read_header_prefix(file: &mut InputReader) -> std::io::Result<Vec<u8>> {
+    let mut data = MAGIC.to_vec();
+    let mut target = PROBE_PREFIX_BYTES;
+    let mut chunk = vec![0u8; PROBE_PREFIX_BYTES];
+    loop {
+        while data.len() < target {
+            let want = (target - data.len()).min(chunk.len());
+            let read = file.read(&mut chunk[..want])?;
+            if read == 0 {
+                return match Decoder::new(&data) {
+                    Ok(_) => Ok(data),
+                    Err(error) => Err(invalid_data(error)),
+                };
+            }
+            data.extend_from_slice(&chunk[..read]);
+        }
+        match Decoder::new(&data) {
+            Ok(_) => return Ok(data),
+            Err(error) if truncated(&error) => {
+                target = target.saturating_mul(2);
+            }
+            Err(error) => return Err(invalid_data(error)),
+        }
+    }
 }
 
 /// Reads the header of a file this module owns.
 ///
 /// Returns `Ok(None)` for a file that is not an openexr picture, and for one
 /// whose layers are every one of them either deep or not r,g,b, so that another
-/// reader may take it.
+/// reader may take it. The probe reads only a prefix holding the headers and
+/// the chunk offset table, never the pixel blocks.
 ///
 /// # Errors
 ///
@@ -266,7 +308,7 @@ fn header(file: &mut InputReader, path: &Path) -> Result<Option<Header>> {
     if !is_exr(file, path)? {
         return Ok(None);
     }
-    let data = read_all(file, path)?;
+    let data = read_header_prefix(file).map_err(|error| image_error("identify", path, error))?;
     let decoder = Decoder::new(&data).map_err(|error| image_error("identify", path, error))?;
     let Some((index, kind)) = find_layer(&decoder) else {
         return Ok(None);
@@ -653,6 +695,33 @@ mod tests {
             })
             .collect();
         (info, planes_out)
+    }
+
+    /// The probe reads only a prefix holding the headers and the chunk offset
+    /// table, not the pixel blocks.
+    #[test]
+    fn the_probe_reads_only_a_prefix_of_the_file() {
+        use std::io::Seek as _;
+
+        let path = fixture("exr-none.exr");
+        let source = Source::from_path(&path);
+        let mut reader = source.open_reader().expect("the fixture opens");
+        let info = image_info(&source, true, None, &mut reader)
+            .expect("the fixture is described")
+            .expect("the fixture is taken over");
+        assert_eq!((info.width, info.height), (37, 23));
+        let position = reader
+            .stream_position()
+            .expect("the reader reports its position");
+        let length = std::fs::metadata(&path).expect("the fixture exists").len();
+        assert!(
+            position < length,
+            "the probe reads a prefix, not the whole file ({position} of {length} bytes)"
+        );
+        assert!(
+            position <= u64::try_from(PROBE_PREFIX_BYTES).expect("prefix fits in u64"),
+            "the fixture's header and chunk table fit in the first read ({position} bytes)"
+        );
     }
 
     /// Every committed fixture, and what its header states. A file without an
