@@ -25,7 +25,7 @@ def linked_crates() -> list[dict]:
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     seen: set[str] = set()
-    todo = [key for key, package in packages.items() if package["name"] == "gambaran"]
+    todo = [key for key, package in packages.items() if package["name"] == "gambaran-python"]
     while todo:
         key = todo.pop()
         if key in seen:
