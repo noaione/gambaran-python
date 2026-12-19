@@ -4,8 +4,9 @@
 //! in the lock file behind `image`, and that this crate's channel selection is
 //! what the adapter was reaching for; see
 //! `docs/improvements/27-direct-still-decoders.md`. What replaces the adapter is
-//! this file: the `exr` crate parses the header and decompresses the blocks, and
-//! the picture is laid out here.
+//! this file: `rusty_exr` parses the header and decompresses the blocks, and
+//! the picture is laid out here. Its samples are bit-identical to OpenEXR C++
+//! and its chunk decode is faster than the `exr` crate it replaces.
 //!
 //! Three behaviours are the rule rather than an incidental detail:
 //!
@@ -19,9 +20,11 @@
 //! - **A flat gray layer is read too.** `Y` is the colour plane and `A` is the
 //!   alpha clip, which is the same rule with the other name set, so a layer that
 //!   holds neither set is still declined rather than described wrongly.
-//! - **The probe reads the header alone.** `MetaData::read_from_file` parses the
-//!   attributes and the block table and stops there, so describing a file never
-//!   decompresses a block.
+//! - **The probe parses the header alone.** `Decoder::new` parses the attributes
+//!   and the chunk offset table and stops there, so describing a file never
+//!   decompresses a block. `rusty_exr` reads from a slice rather than a stream,
+//!   so the probe reads the file's bytes from the router's open to parse them,
+//!   instead of reading only the header prefix.
 //!
 //! A layer is handed out at its own data window, which is the pixels the file
 //! stores. A file may place that layer inside a larger display window; the
@@ -33,10 +36,7 @@ use std::{
     path::Path,
 };
 
-use exr::{
-    meta::{MetaData, attribute::SampleType as ExrSample},
-    prelude::{ReadChannels, ReadLayers, ReadSpecificChannel, Vec2, read},
-};
+use rusty_exr::{Channel, Decoder, Header as ExrHeader, PartKind, SampleType, Samples, f16_to_f32};
 
 use crate::{
     decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
@@ -50,13 +50,13 @@ use crate::{
 const MAGIC: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
 
 /// The colour channels a frame is built from, in the order a frame holds them.
-const COLOR_CHANNELS: [&[u8]; 3] = [b"R", b"G", b"B"];
+const COLOR_CHANNELS: [&str; 3] = ["R", "G", "B"];
 
 /// The channel the alpha clip is built from, when the file states one.
-const ALPHA_CHANNEL: &[u8] = b"A";
+const ALPHA_CHANNEL: &str = "A";
 
 /// The gray channel a flat grayscale frame is built from.
-const GRAY_CHANNELS: [&[u8]; 1] = [b"Y"];
+const GRAY_CHANNELS: [&str; 1] = ["Y"];
 
 /// Which channel set a layer holds, and therefore what its frame is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,8 +164,8 @@ fn is_exr(file: &mut InputReader, path: &Path) -> Result<bool> {
 /// A deep layer has no flat samples at all, and a layer that states neither `R`,
 /// `G` and `B` nor `Y` is a picture in a colour space this reader does not
 /// convert. Both are declined rather than described wrongly.
-fn kind_of(header: &exr::meta::header::Header) -> Option<Kind> {
-    if header.deep {
+fn kind_of(header: &ExrHeader, part: PartKind) -> Option<Kind> {
+    if header.is_deep() || matches!(part, PartKind::DeepScanline | PartKind::DeepTiled) {
         return None;
     }
     // The r,g,b set first: a layer that states both is a colour picture.
@@ -179,31 +179,29 @@ fn kind_of(header: &exr::meta::header::Header) -> Option<Kind> {
 }
 
 /// Whether the layer's channel list holds every name in `names`.
-fn states_all(header: &exr::meta::header::Header, names: &[&[u8]]) -> bool {
+fn states_all(header: &ExrHeader, names: &[&str]) -> bool {
     names.iter().all(|name| {
         header
-            .channels
-            .list
+            .channels()
             .iter()
-            .any(|channel| channel.name.bytes() == *name)
+            .any(|channel| channel.name == *name)
     })
 }
 
 /// Whether the layer's channel list holds the alpha channel.
-fn states_alpha(header: &exr::meta::header::Header) -> bool {
+fn states_alpha(header: &ExrHeader) -> bool {
     header
-        .channels
-        .list
+        .channels()
         .iter()
-        .any(|channel| channel.name.bytes() == ALPHA_CHANNEL)
+        .any(|channel| channel.name == ALPHA_CHANNEL)
 }
 
 /// A size, checked against the type a frame's dimensions are held in.
 ///
 /// The format states its windows in pointer-width numbers and a frame states
 /// its dimensions in thirty-two bit ones, so this is where the two meet.
-fn frame_size(width: usize, height: usize) -> Result<(u32, u32)> {
-    if width == 0 || height == 0 {
+fn frame_size(width: i64, height: i64) -> Result<(u32, u32)> {
+    if width <= 0 || height <= 0 {
         return Err(ImgSeqError::new("the header states no pixels"));
     }
     let width = u32::try_from(width)
@@ -216,19 +214,42 @@ fn frame_size(width: usize, height: usize) -> Result<(u32, u32)> {
 /// Whether every colour channel, and an alpha channel for a colour layer, is a
 /// thirty-two bit unsigned integer. A gray and alpha layer has no `I;32` alpha
 /// mode, so it stays float.
-fn uint_channels(layer: &exr::meta::header::Header, kind: Kind, _alpha: bool) -> bool {
-    let wanted: &[&[u8]] = match kind {
+fn uint_channels(layer: &ExrHeader, kind: Kind, _alpha: bool) -> bool {
+    let wanted: &[&str] = match kind {
         Kind::Rgb => &COLOR_CHANNELS,
         Kind::Gray => &GRAY_CHANNELS,
     };
     wanted.iter().all(|name| {
         layer
-            .channels
-            .list
+            .channels()
             .iter()
-            .find(|channel| channel.name.bytes() == *name)
-            .is_some_and(|channel| channel.sample_type == ExrSample::U32)
+            .find(|channel| channel.name == *name)
+            .is_some_and(|channel| channel.sample_type == SampleType::U32)
     }) && (kind == Kind::Rgb || !states_alpha(layer))
+}
+
+/// The first part that holds a colour or gray layer, which is the part the
+/// probe describes and the decode must read.
+fn find_layer(decoder: &Decoder<'_>) -> Option<(usize, Kind)> {
+    (0..decoder.part_count()).find_map(|index| {
+        let header = decoder.header(index)?;
+        let part = decoder.part_kind(index)?;
+        kind_of(header, part).map(|kind| (index, kind))
+    })
+}
+
+/// Reads a file's bytes from the open it was handed, rewound to the front.
+///
+/// `rusty_exr` decodes from a byte slice, so the header and the decode both
+/// need the bytes. Reading them from the caller's reader keeps this on the
+/// router's open instead of opening the path a second time.
+fn read_all(file: &mut InputReader, path: &Path) -> Result<Vec<u8>> {
+    file.rewind()
+        .map_err(|error| image_error("identify", path, error))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|error| image_error("identify", path, error))?;
+    Ok(data)
 }
 
 /// Reads the header of a file this module owns.
@@ -245,19 +266,19 @@ fn header(file: &mut InputReader, path: &Path) -> Result<Option<Header>> {
     if !is_exr(file, path)? {
         return Ok(None);
     }
-    file.rewind()
-        .map_err(|error| image_error("identify", path, error))?;
-    let metadata = MetaData::read_from_buffered(&mut *file, false)
-        .map_err(|error| image_error("identify", path, error))?;
-    let Some((layer, kind)) = metadata
-        .headers
-        .iter()
-        .find_map(|header| kind_of(header).map(|kind| (header, kind)))
-    else {
+    let data = read_all(file, path)?;
+    let decoder = Decoder::new(&data).map_err(|error| image_error("identify", path, error))?;
+    let Some((index, kind)) = find_layer(&decoder) else {
         return Ok(None);
     };
+    let layer = decoder
+        .header(index)
+        .ok_or_else(|| image_error("identify", path, "the part has no header"))?;
+    let window = layer
+        .data_window()
+        .ok_or_else(|| image_error("identify", path, "the header states no data window"))?;
     // The layer's own data window: see the note at the head of this file.
-    let (width, height) = frame_size(layer.layer_size.width(), layer.layer_size.height())
+    let (width, height) = frame_size(window.width(), window.height())
         .map_err(|error| image_error("identify", path, error))?;
     let alpha = states_alpha(layer);
     let uint = uint_channels(layer, kind, alpha);
@@ -330,159 +351,189 @@ pub fn image_info_at(
     image_info(&source, apply_rotation, route, &mut reader)
 }
 
-/// Writes one pixel's channels into the plane-per-channel buffer.
+/// Writes one channel's samples into a plane of the frame's buffer.
 ///
-/// Channel `slot` of the picture is `slot` planes into the buffer, and a position
-/// that does not fit is skipped rather than indexed, because the same size check
-/// is what refuses the file.
-fn place(
-    buffer: &mut [u8],
-    at: Vec2<usize>,
-    values: &[f32],
-    slots: usize,
-    row_bytes: usize,
-    plane_bytes: usize,
-) {
-    // The offset a pixel sits at is the same for every channel, so it is worked
-    // out once; only the plane a channel owns is added per slot. `row_bytes` and
-    // `plane_bytes` were both checked against the buffer before the read, which
-    // is why this is an add rather than a chain of `checked_mul`s a sample.
-    let Some(row) = at.y().checked_mul(row_bytes) else {
-        return;
-    };
-    let Some(pixel) = at
-        .x()
-        .checked_mul(size_of::<f32>())
-        .and_then(|column| row.checked_add(column))
-    else {
-        return;
-    };
-    for (slot, value) in values.iter().take(slots).enumerate() {
-        let from = pixel + slot * plane_bytes;
-        if let Some(target) = buffer.get_mut(from..from + size_of::<f32>()) {
-            target.copy_from_slice(&value.to_ne_bytes());
+/// The buffer holds native-endian samples, one plane per channel laid end to
+/// end, and a channel whose grid is not the picture's cannot be laid out there.
+fn write_plane(
+    target: &mut [u8],
+    channel: &Channel,
+    width: usize,
+    height: usize,
+    pixels: usize,
+    uint: bool,
+) -> Result<()> {
+    if (channel.width, channel.height) != (width, height) {
+        return Err(ImgSeqError::new(format!(
+            "channel '{}' is {}x{} where the picture is {width}x{height}",
+            channel.name(),
+            channel.width,
+            channel.height
+        )));
+    }
+    if channel.samples.len() != pixels {
+        return Err(ImgSeqError::new(format!(
+            "channel '{}' holds {} samples where the picture holds {pixels}",
+            channel.name(),
+            channel.samples.len()
+        )));
+    }
+    let (chunks, _) = target.as_chunks_mut::<{ size_of::<u32>() }>();
+    if uint {
+        match &channel.samples {
+            Samples::U32(values) => {
+                for (chunk, &value) in chunks.iter_mut().zip(values) {
+                    chunk.copy_from_slice(&value.to_ne_bytes());
+                }
+            }
+            Samples::F32(values) => {
+                for (chunk, &value) in chunks.iter_mut().zip(values) {
+                    chunk.copy_from_slice(&(value as u32).to_ne_bytes());
+                }
+            }
+            Samples::F16(values) => {
+                for (chunk, &value) in chunks.iter_mut().zip(values) {
+                    chunk.copy_from_slice(&(f16_to_f32(value) as u32).to_ne_bytes());
+                }
+            }
+        }
+    } else {
+        match &channel.samples {
+            Samples::F32(values) => {
+                for (chunk, &value) in chunks.iter_mut().zip(values) {
+                    chunk.copy_from_slice(&value.to_ne_bytes());
+                }
+            }
+            Samples::F16(values) => {
+                for (chunk, &value) in chunks.iter_mut().zip(values) {
+                    chunk.copy_from_slice(&f16_to_f32(value).to_ne_bytes());
+                }
+            }
+            Samples::U32(values) => {
+                for (chunk, &value) in chunks.iter_mut().zip(values) {
+                    chunk.copy_from_slice(&(value as f32).to_ne_bytes());
+                }
+            }
         }
     }
+    Ok(())
 }
 
-/// Writes one pixel's unsigned channels into the plane-per-channel buffer.
-fn place_u32(
-    buffer: &mut [u8],
-    at: Vec2<usize>,
-    values: &[u32],
-    slots: usize,
-    row_bytes: usize,
-    plane_bytes: usize,
-) {
-    let Some(row) = at.y().checked_mul(row_bytes) else {
-        return;
-    };
-    let Some(pixel) = at
-        .x()
-        .checked_mul(size_of::<u32>())
-        .and_then(|column| row.checked_add(column))
-    else {
-        return;
-    };
-    for (slot, value) in values.iter().take(slots).enumerate() {
-        let from = pixel + slot * plane_bytes;
-        if let Some(target) = buffer.get_mut(from..from + size_of::<u32>()) {
-            target.copy_from_slice(&value.to_ne_bytes());
-        }
-    }
-}
-
-/// Decodes a thirty-two bit unsigned layer into a plane-per-channel buffer.
+/// Decodes a picture into one native-endian buffer of floats or unsigned
+/// integers, one plane per channel laid end to end.
+///
+/// The layer read is the one the probe chose: the first that holds `R`, `G` and
+/// `B`, or `Y` for a flat gray layer. The requirement is stated in the same
+/// terms the probe uses, so the two cannot disagree about which part holds the
+/// picture. The channels are chosen by name rather than by position, so a file
+/// that stores them in another order still reads as the picture it holds, and
+/// an alpha channel is the last plane of the buffer, which is where the alpha
+/// clip reads it from.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
-fn decode_uint(info: &ImageInfo) -> Result<DecodedImage> {
+fn decode_as(info: &ImageInfo, uint: bool) -> Result<DecodedImage> {
     let alpha = info.color_type.has_alpha();
+    // A flat gray layer is one colour channel where an r,g,b one is three, and
+    // the alpha channel is the last slot either way.
     let kind = match info.color_type {
-        ColorType::L32 => Kind::Gray,
+        ColorType::L32F | ColorType::La32F | ColorType::L32 => Kind::Gray,
         _ => Kind::Rgb,
     };
     let slots = match kind {
         Kind::Rgb => 3,
         Kind::Gray => 1,
     } + usize::from(alpha);
-    let stride = usize::try_from(info.width)
+    let width = usize::try_from(info.width)
         .map_err(|_| ImgSeqError::new("the layer states a width a frame cannot hold"))?;
-    let plane_bytes = usize::try_from(info.width)
-        .ok()
-        .and_then(|width| {
-            usize::try_from(info.height)
-                .ok()
-                .and_then(|height| width.checked_mul(height))
-        })
-        .and_then(|pixels| pixels.checked_mul(size_of::<u32>()))
+    let height = usize::try_from(info.height)
+        .map_err(|_| ImgSeqError::new("the layer states a height a frame cannot hold"))?;
+    let pixels = width
+        .checked_mul(height)
         .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
-    let row_bytes = stride * size_of::<u32>();
+    let sample_bytes = if uint {
+        size_of::<u32>()
+    } else {
+        size_of::<f32>()
+    };
+    // One plane per channel, laid end to end: the frame writer takes each one
+    // out of the buffer where it already is, so the picture is never interleaved
+    // on the way and separated again on the way out.
+    let plane_bytes = pixels
+        .checked_mul(sample_bytes)
+        .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
+    let row_bytes = width
+        .checked_mul(sample_bytes)
+        .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
     let bytes = plane_bytes
         .checked_mul(slots)
         .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
+
     let open_started = std::time::Instant::now();
-    let (buffer, width, height, has_alpha) = match kind {
-        Kind::Rgb => {
-            let image = read()
-                .no_deep_data()
-                .largest_resolution_level()
-                .specific_channels()
-                .required::<u32>("R")
-                .required::<u32>("G")
-                .required::<u32>("B")
-                .optional::<u32>("A", u32::MAX)
-                .collect_pixels(
-                    move |_: Vec2<usize>, _: &_| vec![0u8; bytes],
-                    move |buffer: &mut Vec<u8>,
-                          at: Vec2<usize>,
-                          (r, g, b, a): (u32, u32, u32, u32)| {
-                        place_u32(buffer, at, &[r, g, b, a], slots, row_bytes, plane_bytes);
-                    },
-                )
-                .first_valid_layer()
-                .all_attributes()
-                .from_buffered(info.source.open_reader()?)
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            let layer = image.layer_data;
-            let (width, height) = frame_size(layer.size.width(), layer.size.height())
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            (
-                layer.channel_data.pixels,
-                width,
-                height,
-                layer.channel_data.channels.3.is_some(),
-            )
-        }
-        Kind::Gray => {
-            let image = read()
-                .no_deep_data()
-                .largest_resolution_level()
-                .specific_channels()
-                .required::<u32>("Y")
-                .collect_pixels(
-                    move |_: Vec2<usize>, _: &_| vec![0u8; bytes],
-                    move |buffer: &mut Vec<u8>, at: Vec2<usize>, (y,): (u32,)| {
-                        place_u32(buffer, at, &[y], slots, row_bytes, plane_bytes);
-                    },
-                )
-                .first_valid_layer()
-                .all_attributes()
-                .from_buffered(info.source.open_reader()?)
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            let layer = image.layer_data;
-            let (width, height) = frame_size(layer.size.width(), layer.size.height())
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            (layer.channel_data.pixels, width, height, false)
-        }
+    let data = info.source.read_all()?;
+    let decoder =
+        Decoder::new(&data).map_err(|error| image_error("decode", info.label_path(), error))?;
+    let Some((part, decoded_kind)) = find_layer(&decoder) else {
+        return Err(ImgSeqError::new(format!(
+            "image '{}' changed after probing",
+            info.label_path().display()
+        )));
     };
-    if (width, height) != (info.width, info.height) || has_alpha != alpha || buffer.len() != bytes {
+    if decoded_kind != kind {
         return Err(ImgSeqError::new(format!(
             "image '{}' changed after probing",
             info.label_path().display()
         )));
     }
+    let image = decoder
+        .decode_part(part)
+        .map_err(|error| image_error("decode", info.label_path(), error))?;
+    let (decoded_width, decoded_height) =
+        frame_size(image.data_window.width(), image.data_window.height())
+            .map_err(|error| image_error("decode", info.label_path(), error))?;
+    let has_alpha = image.channel(ALPHA_CHANNEL).is_some();
+    if (decoded_width, decoded_height) != (info.width, info.height) {
+        return Err(ImgSeqError::new(format!(
+            "image '{}' changed after probing (was {}x{}, now {decoded_width}x{decoded_height})",
+            info.label_path().display(),
+            info.width,
+            info.height,
+        )));
+    }
+    if has_alpha != alpha {
+        return Err(ImgSeqError::new(format!(
+            "image '{}' changed after probing: its alpha channel is {}",
+            info.label_path().display(),
+            if alpha { "gone" } else { "there" },
+        )));
+    }
+
+    let mut buffer = vec![0u8; bytes];
+    let names: &[&str] = match kind {
+        Kind::Rgb => &COLOR_CHANNELS,
+        Kind::Gray => &GRAY_CHANNELS,
+    };
+    for (slot, name) in names.iter().enumerate() {
+        let channel = image
+            .channel(name)
+            .ok_or_else(|| ImgSeqError::new(format!("the picture has no '{name}' channel")))?;
+        let target = &mut buffer[slot * plane_bytes..(slot + 1) * plane_bytes];
+        write_plane(target, channel, width, height, pixels, uint)?;
+    }
+    if alpha {
+        let channel = image
+            .channel(ALPHA_CHANNEL)
+            .ok_or_else(|| ImgSeqError::new("the picture has no 'A' channel"))?;
+        let slot = slots - 1;
+        let target = &mut buffer[slot * plane_bytes..(slot + 1) * plane_bytes];
+        write_plane(target, channel, width, height, pixels, uint)?;
+    }
+
     Ok(DecodedImage {
-        width,
-        height,
+        width: decoded_width,
+        height: decoded_height,
         format: info.format,
         transform: info.transform,
         pixels: Pixels::Strided {
@@ -502,191 +553,19 @@ fn decode_uint(info: &ImageInfo) -> Result<DecodedImage> {
     })
 }
 
-/// Decodes a picture into one interleaved buffer of native-endian floats.
-///
-/// The layer read is the one the probe chose: the first that holds `R`, `G` and
-/// `B`. The crate's own `first_valid_layer` answers a different question -- "the
-/// first layer I can read at all" -- and a file whose first part is a depth pass
-/// has a first layer with no colour channel in it, so a probe that asked for a
-/// colour layer and a decode that asked for any layer read different parts of
-/// the same file. The requirement is stated here in the same terms the probe
-/// uses, so the two cannot disagree about which part holds the picture.
-///
-/// The channels are asked for by name rather than by position, so a file
-/// that stores them in another order still reads as the picture it holds, and
-/// each sample is written straight into the buffer the frame is written from.
-/// That buffer is one plane per channel laid end to end rather than an
-/// interleaved picture, so the frame writer takes each plane out of it where it
-/// already is and the picture is never interleaved on the way and separated
-/// again on the way out; `pixels::PlaneSource::Strided` is the shape that says
-/// so. An alpha channel is the last plane of that buffer, which is where the
-/// alpha clip reads it from.
+/// Decodes a picture into one buffer of native-endian floats, or unsigned
+/// integers for the thirty-two bit unsigned modes.
 ///
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or is malformed.
 #[inline(never)]
 pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
-    if matches!(
+    let uint = matches!(
         info.color_type,
         ColorType::Rgb32 | ColorType::Rgba32 | ColorType::L32
-    ) {
-        return decode_uint(info);
-    }
-    let alpha = info.color_type.has_alpha();
-    // A flat gray layer is one colour channel where an r,g,b one is three, and
-    // the alpha channel is the last slot either way.
-    let kind = match info.color_type {
-        ColorType::L32F | ColorType::La32F => Kind::Gray,
-        _ => Kind::Rgb,
-    };
-    let slots = match kind {
-        Kind::Rgb => 3,
-        Kind::Gray => 1,
-    } + usize::from(alpha);
-    let stride = usize::try_from(info.width)
-        .map_err(|_| ImgSeqError::new("the layer states a width a frame cannot hold"))?;
-    let plane_bytes = usize::try_from(info.width)
-        .ok()
-        .and_then(|width| {
-            usize::try_from(info.height)
-                .ok()
-                .and_then(|height| width.checked_mul(height))
-        })
-        .and_then(|pixels| pixels.checked_mul(size_of::<f32>()))
-        .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
-    // One plane per channel, laid end to end: the frame writer takes each one
-    // out of the buffer where it already is, so the picture is never interleaved
-    // on the way and separated again on the way out.
-    // The distance between two rows of a plane, which is what `place` walks a
-    // picture by: a pixel is four bytes, so it is the sample stride scaled once
-    // rather than once a sample.
-    let row_bytes = stride * size_of::<f32>();
-    let bytes = plane_bytes
-        .checked_mul(slots)
-        .ok_or_else(|| ImgSeqError::new("the layer is too large for a frame"))?;
-
-    let open_started = std::time::Instant::now();
-    let (buffer, width, height, has_alpha) = match kind {
-        // The channels the probe insists on, which is what makes this skip a
-        // layer the probe skipped: `kind_of` states the same predicate, and the
-        // two part fixture is what fails if the two ever drift apart.
-        Kind::Rgb => {
-            let image = read()
-                .no_deep_data()
-                .largest_resolution_level()
-                .specific_channels()
-                .required::<f32>("R")
-                .required::<f32>("G")
-                .required::<f32>("B")
-                // Alpha is asked for either way so that one read answers a
-                // call that wants it and one that does not: a file without an
-                // `A` leaves the default in the last slot, which the stride
-                // below never writes.
-                .optional::<f32>("A", 1.0)
-                .collect_pixels(
-                    // The one buffer the frame is written from, one plane a
-                    // channel laid end to end. This closure cannot report an
-                    // error, so a layer too large to lay out is refused by the
-                    // size check above rather than aborting a release build.
-                    move |_: Vec2<usize>, _: &_| vec![0u8; bytes],
-                    move |buffer: &mut Vec<u8>,
-                          at: Vec2<usize>,
-                          (r, g, b, a): (f32, f32, f32, f32)| {
-                        place(buffer, at, &[r, g, b, a], slots, row_bytes, plane_bytes);
-                    },
-                )
-                .first_valid_layer()
-                .all_attributes()
-                .from_buffered(info.source.open_reader()?)
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            let layer = image.layer_data;
-            let (width, height) = frame_size(layer.size.width(), layer.size.height())
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            (
-                layer.channel_data.pixels,
-                width,
-                height,
-                layer.channel_data.channels.3.is_some(),
-            )
-        }
-        // The same rule with the other name set: `Y` is the colour plane and
-        // `A` is the alpha clip.
-        Kind::Gray => {
-            let image = read()
-                .no_deep_data()
-                .largest_resolution_level()
-                .specific_channels()
-                .required::<f32>("Y")
-                .optional::<f32>("A", 1.0)
-                .collect_pixels(
-                    move |_: Vec2<usize>, _: &_| vec![0u8; bytes],
-                    move |buffer: &mut Vec<u8>, at: Vec2<usize>, (y, a): (f32, f32)| {
-                        place(buffer, at, &[y, a], slots, row_bytes, plane_bytes);
-                    },
-                )
-                .first_valid_layer()
-                .all_attributes()
-                .from_buffered(info.source.open_reader()?)
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            let layer = image.layer_data;
-            let (width, height) = frame_size(layer.size.width(), layer.size.height())
-                .map_err(|error| image_error("decode", info.label_path(), error))?;
-            (
-                layer.channel_data.pixels,
-                width,
-                height,
-                layer.channel_data.channels.1.is_some(),
-            )
-        }
-    };
-    let open = open_started.elapsed();
-
-    if (width, height) != (info.width, info.height) {
-        return Err(ImgSeqError::new(format!(
-            "image '{}' changed after probing (was {}x{}, now {width}x{height})",
-            info.label_path().display(),
-            info.width,
-            info.height,
-        )));
-    }
-    if has_alpha != alpha {
-        return Err(ImgSeqError::new(format!(
-            "image '{}' changed after probing: its alpha channel is {}",
-            info.label_path().display(),
-            if alpha { "gone" } else { "there" },
-        )));
-    }
-
-    if buffer.len() != bytes {
-        return Err(ImgSeqError::new(format!(
-            "the layer lays out {} bytes where the frame holds {bytes}",
-            buffer.len(),
-        )));
-    }
-
-    Ok(DecodedImage {
-        width,
-        height,
-        format: info.format,
-        transform: info.transform,
-        pixels: Pixels::Strided {
-            planes: slots,
-            alpha,
-            buffer,
-            row_stride: stride * size_of::<f32>(),
-            plane_stride: plane_bytes,
-        },
-        timings: DecodeTimings {
-            open,
-            metadata: std::time::Duration::ZERO,
-            buffer: std::time::Duration::ZERO,
-            // Laying the picture out is the crate's own walk over the layer,
-            // so it lands in `open` with the rest of the read.
-            read: std::time::Duration::ZERO,
-        },
-        cicp: None,
-    })
+    );
+    decode_as(info, uint)
 }
 
 #[cfg(test)]
@@ -699,18 +578,16 @@ mod tests {
 
     #[test]
     fn uint_rgb_keeps_its_values() {
-        use exr::prelude::{Image, SpecificChannels, WritableImage};
+        use rusty_exr::{EncodeOptions, Image, Samples};
 
-        let pixels = SpecificChannels::build()
-            .with_channel("R")
-            .with_channel("G")
-            .with_channel("B")
-            .with_pixel_fn(|_| (1_u32, 2_u32, 3_u32));
+        let image = Image::new(2, 2)
+            .with_channel("R", Samples::U32(vec![1; 4]))
+            .with_channel("G", Samples::U32(vec![2; 4]))
+            .with_channel("B", Samples::U32(vec![3; 4]));
         let path = std::env::temp_dir().join("gambaran-uint-rgb.exr");
-        Image::from_channels((2, 2), pixels)
-            .write()
-            .to_file(&path)
-            .expect("the test writes an exr");
+        let data =
+            rusty_exr::encode(&image, &EncodeOptions::default()).expect("the test writes an exr");
+        std::fs::write(&path, data).expect("the test writes the file");
         let info = image_info_at(&path, true, None)
             .expect("the file is probed")
             .expect("the file is taken over");

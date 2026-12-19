@@ -65,28 +65,35 @@ fdeflate = "0.3.7"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 hayro-ccitt = "0.6.0"
-pure_jpegls = "3.1.0"
-openreadout-jpegxr = "0.4.0"
 lerc-reader = { version = "0.5.2", default-features = false }
 lerc-core = "0.5.2"
-exr = "1.74.3"
+# JPEG-LS
+pure_jpegls = "3.1.0"
+# JPEG-XR
+openreadout-jpegxr = "0.4.0"
+rusty_exr = "0.2.5"
 # HEIC (HEVC) stills
 hpvcd = { version = "0.3.9", default-features = false, features = [
     "avx",
     "sse",
     "neon",
 ] }
+# JXL
 jxl = { version = "0.8.0", default-features = false, features = ["all-simd"] }
+# AV1
 dav1d = { version = "0.12.1", default-features = false }
+# AV2
 tealdust = { version = "0.1.8", default-features = false, features = [
     "adaptive_cdf",
     "avx",
     "sse",
 ] }
+# J2K
 hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = [
     "std",
     "simd"
 ] }
+# JPEG + PNG
 zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "99228f4097b39b476bea749bc6bc63632cfcdd8c", default-features = false, features = [
     "std"
 ] }
@@ -100,8 +107,9 @@ zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "99228f
     "std",
     "sse"
 ] }
+# QOI
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
-# not published on crates.io, so pinned by revision
+# WebP; not published on crates.io, so pinned by revision
 wpd = { git = "https://github.com/halidecx/wpd.git", rev = "32db2ea1759d2ebf05b6c38bc0d99d84b5876c17" }
 
 [profile.release]

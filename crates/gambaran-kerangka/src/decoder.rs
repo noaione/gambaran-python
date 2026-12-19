@@ -1008,10 +1008,9 @@ mod tests {
     /// made.
     ///
     /// The open count is `input_opens`, which counts opens through `Input`. The
-    /// two that remain are the ones that cannot be shared and are *not* counted
-    /// here: `hpvcd` and the `exr` crate each read the path themselves, which
-    /// is why this slice was worth less for a heif and an openexr than it was for
-    /// an avif.
+    /// one that remains is the one that cannot be shared and is *not* counted
+    /// here: `hpvcd` reads the path itself, which is why this slice was worth
+    /// less for a heif than it was for an avif.
     #[test]
     fn an_avif_heif_or_exr_probe_starts_from_the_routers_open() {
         for name in [
