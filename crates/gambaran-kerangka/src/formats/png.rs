@@ -41,11 +41,6 @@ const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// Bytes of the checksum that follows every chunk payload.
 const CRC_LENGTH: usize = 4;
 
-/// How far into a file the chunks are read. Every writer that writes a `cICP`
-/// writes it among the chunks that come before the image data, and this is far
-/// past the metadata any real file holds.
-const CHUNK_LIMIT: usize = 1024 * 1024;
-
 /// The three-bit colour type an indexed page states in its IHDR.
 const INDEXED_COLOR_TYPE: u8 = 3;
 
@@ -87,112 +82,354 @@ pub fn owns(path: &Path) -> bool {
     crate::formats::identify::owns(crate::formats::identify::Format::Png, path)
 }
 
-/// What the header chunks state that zune-png does not hand out.
-#[derive(Default)]
-struct HeaderFacts {
-    bit_depth: Option<u8>,
-    color_type: Option<u8>,
+/// The fields a png states in the chunks ahead of its image data.
+struct PngProbe {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    trns: bool,
+    exif: Option<Vec<u8>>,
+    dpi: Option<(f64, f64)>,
+    icc_profile: Option<Vec<u8>>,
+    has_icc_profile: bool,
     cicp: Option<Cicp>,
     content_light_level: Option<u32>,
     mastering_max_luminance: Option<u32>,
+    has_animation: bool,
 }
 
-/// Reads chunks until the image data starts, collecting the IHDR colour, the
-/// `cICP` and the HDR light levels.
-///
-/// A chunk written after the image data is not what a png states about its
-/// samples, so the walk stops there rather than reading the whole file. A
-/// truncated or malformed chunk ends it too, which leaves that file with the
-/// properties its decoded color type alone describes.
-fn header_facts(mut file: impl Read) -> HeaderFacts {
-    let mut facts = HeaderFacts::default();
+fn skip_bytes<R: Read + Seek>(file: &mut R, count: usize, path: &Path) -> Result<()> {
+    if count <= 64 {
+        let mut scratch = [0u8; 64];
+        read_exact_or(file, &mut scratch[..count], path)
+    } else {
+        let count = i64::try_from(count)
+            .map_err(|_| image_error("decode", path, "png chunk is too large"))?;
+        file.seek(SeekFrom::Current(count))
+            .map_err(|error| image_error("decode", path, error))?;
+        Ok(())
+    }
+}
+
+/// Skips `remaining` payload bytes and the chunk's checksum.
+fn skip_chunk<R: Read + Seek>(file: &mut R, remaining: usize, path: &Path) -> Result<()> {
+    let count = remaining
+        .checked_add(CRC_LENGTH)
+        .ok_or_else(|| image_error("decode", path, "png chunk is too large"))?;
+    skip_bytes(file, count, path)
+}
+
+/// Reads the header chunks of a png in one pass: IHDR, tRNS, the colour
+/// metadata, EXIF, pHYs, ICC, HDR light levels and the APNG control chunk.
+fn probe_png<R: Read + Seek>(file: &mut R, export_icc: bool, path: &Path) -> Result<PngProbe> {
+    let mut signature = [0u8; 8];
+    read_exact_or(file, &mut signature, path)?;
+    if signature != SIGNATURE {
+        return Err(image_error("decode", path, "the file is not a png"));
+    }
+    let mut width = None;
+    let mut height = None;
+    let mut bit_depth = None;
+    let mut color_type = None;
+    let mut trns = false;
+    let mut exif = None;
+    let mut dpi = None;
+    let mut icc_profile = None;
+    let mut has_icc_profile = false;
+    let mut cicp = None;
+    let mut content_light_level = None;
+    let mut mastering_max_luminance = None;
+    let mut has_animation = false;
+    let mut plte_entries = None;
+    let mut seen_ihdr = false;
+    loop {
+        let mut header = [0u8; 8];
+        read_exact_or(file, &mut header, path)?;
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = [header[4], header[5], header[6], header[7]];
+        match &kind {
+            b"IHDR" => {
+                if seen_ihdr {
+                    return Err(image_error("decode", path, "multiple png IHDR chunks"));
+                }
+                if length != 13 {
+                    return Err(image_error("decode", path, "png IHDR is not 13 bytes"));
+                }
+                let mut data = [0u8; 13];
+                read_exact_or(file, &mut data, path)?;
+                let w = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let h = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if w == 0 || h == 0 {
+                    return Err(image_error("decode", path, "png width or height is zero"));
+                }
+                let depth = data[8];
+                let colour = data[9];
+                if !matches!(colour, 0 | 2 | 3 | 4 | 6) {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        format!("unknown png colour type {colour}"),
+                    ));
+                }
+                if !matches!(depth, 1 | 2 | 4 | 8 | 16) {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        format!("unknown png bit depth {depth}"),
+                    ));
+                }
+                if depth == 16 && colour == INDEXED_COLOR_TYPE {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "indexed colour cannot have 16 bit depth",
+                    ));
+                }
+                if data[10] != 0 {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "unknown png compression method",
+                    ));
+                }
+                if data[11] != 0 {
+                    return Err(image_error("decode", path, "unknown png filter method"));
+                }
+                if data[12] > 1 {
+                    return Err(image_error("decode", path, "unknown png interlace method"));
+                }
+                width = Some(w);
+                height = Some(h);
+                bit_depth = Some(depth);
+                color_type = Some(colour);
+                seen_ihdr = true;
+                skip_crc(file, path)?;
+            }
+            b"PLTE" => {
+                if !length.is_multiple_of(3) {
+                    return Err(image_error("decode", path, "png PLTE is not whole entries"));
+                }
+                plte_entries = Some(length / 3);
+                skip_chunk(file, length, path)?;
+            }
+            b"tRNS" => {
+                let Some(colour) = color_type else {
+                    return Err(image_error("decode", path, "transform chunk before IHDR"));
+                };
+                match colour {
+                    0 if length >= 2 => {}
+                    2 if length >= 6 => {}
+                    3 => {
+                        let Some(entries) = plte_entries else {
+                            return Err(image_error("decode", path, "tRNS chunk before PLTE"));
+                        };
+                        if entries == 0 {
+                            return Err(image_error("decode", path, "tRNS chunk before PLTE"));
+                        }
+                        if entries < length {
+                            return Err(image_error(
+                                "decode",
+                                path,
+                                format!("tRNS chunk with too long entries {length}"),
+                            ));
+                        }
+                    }
+                    0 | 2 => {
+                        return Err(image_error("decode", path, "tRNS chunk too short"));
+                    }
+                    _ => {
+                        return Err(image_error(
+                            "decode",
+                            path,
+                            "tRNS chunk on a colour type that already has alpha",
+                        ));
+                    }
+                }
+                trns = true;
+                skip_chunk(file, length, path)?;
+            }
+            b"iCCP" => {
+                let prefix_len = length.min(79);
+                let mut prefix = [0u8; 79];
+                if prefix_len > 0 {
+                    read_exact_or(file, &mut prefix[..prefix_len], path)?;
+                }
+                let mut read_compressed = false;
+                if let Some(pos) = prefix[..prefix_len].iter().position(|&byte| byte == 0) {
+                    let header_len = pos + 2;
+                    if length >= header_len {
+                        let remainder = length - header_len;
+                        if export_icc && remainder > 0 {
+                            let mut compressed = Vec::with_capacity(remainder);
+                            if prefix_len > header_len {
+                                compressed.extend_from_slice(&prefix[header_len..prefix_len]);
+                            }
+                            let unread = length - prefix_len;
+                            let still = remainder.saturating_sub(compressed.len());
+                            let skip = unread.saturating_sub(still);
+                            if skip > 0 {
+                                skip_bytes(file, skip, path)?;
+                            }
+                            if still > 0 {
+                                let start = compressed.len();
+                                compressed.resize(remainder, 0);
+                                read_exact_or(file, &mut compressed[start..], path)?;
+                            }
+                            match fdeflate::decompress_to_vec(&compressed) {
+                                Ok(profile) => {
+                                    icc_profile = Some(profile);
+                                    has_icc_profile = true;
+                                }
+                                Err(_) => {
+                                    icc_profile = None;
+                                    has_icc_profile = false;
+                                }
+                            }
+                            read_compressed = true;
+                        } else if remainder > 0 {
+                            has_icc_profile = true;
+                        }
+                    }
+                }
+                if !read_compressed {
+                    let unread = length - prefix_len;
+                    if unread > 0 {
+                        skip_bytes(file, unread, path)?;
+                    }
+                }
+                skip_crc(file, path)?;
+            }
+            b"eXIf" => {
+                if length < 4 {
+                    skip_chunk(file, length, path)?;
+                } else {
+                    let mut magic = [0u8; 4];
+                    read_exact_or(file, &mut magic, path)?;
+                    let valid = magic == [73, 73, 42, 0] || magic == [77, 77, 0, 42];
+                    if valid {
+                        let mut data = vec![0u8; length];
+                        data[..4].copy_from_slice(&magic);
+                        if length > 4 {
+                            read_exact_or(file, &mut data[4..], path)?;
+                        }
+                        exif = Some(data);
+                    } else {
+                        skip_bytes(file, length - 4, path)?;
+                    }
+                    skip_crc(file, path)?;
+                }
+            }
+            b"pHYs" => {
+                if length != 9 {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        format!("invalid pHYs chunk length {length}"),
+                    ));
+                }
+                let mut data = [0u8; 9];
+                read_exact_or(file, &mut data, path)?;
+                let ppu_x = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let ppu_y = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                if data[8] == 1 && ppu_x > 0 && ppu_y > 0 {
+                    dpi = Some((f64::from(ppu_x) * 0.0254, f64::from(ppu_y) * 0.0254));
+                }
+                skip_crc(file, path)?;
+            }
+            b"cICP" => {
+                if length != 4 {
+                    return Err(image_error("decode", path, "invalid cICP chunk length"));
+                }
+                let mut data = [0u8; 4];
+                read_exact_or(file, &mut data, path)?;
+                cicp = cicp_chunk(&data);
+                skip_crc(file, path)?;
+            }
+            b"cLLI" => {
+                if length != 8 {
+                    return Err(image_error("decode", path, "invalid cLLI chunk length"));
+                }
+                let mut data = [0u8; 8];
+                read_exact_or(file, &mut data, path)?;
+                content_light_level =
+                    Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
+                skip_crc(file, path)?;
+            }
+            b"mDCv" => {
+                if length == 24 {
+                    let mut data = [0u8; 24];
+                    read_exact_or(file, &mut data, path)?;
+                    mastering_max_luminance =
+                        Some(u32::from_be_bytes([data[16], data[17], data[18], data[19]]));
+                    skip_crc(file, path)?;
+                } else {
+                    skip_chunk(file, length, path)?;
+                }
+            }
+            b"acTL" => {
+                has_animation = true;
+                skip_chunk(file, length, path)?;
+            }
+            b"IDAT" | b"IEND" => {
+                if !seen_ihdr {
+                    return Err(image_error("decode", path, "png has no IHDR chunk"));
+                }
+                break;
+            }
+            _ => skip_chunk(file, length, path)?,
+        }
+    }
+    let (Some(width), Some(height), Some(bit_depth), Some(color_type)) =
+        (width, height, bit_depth, color_type)
+    else {
+        return Err(image_error("decode", path, "png has no IHDR chunk"));
+    };
+    Ok(PngProbe {
+        width,
+        height,
+        bit_depth,
+        color_type,
+        trns,
+        exif,
+        dpi,
+        icc_profile,
+        has_icc_profile,
+        cicp,
+        content_light_level,
+        mastering_max_luminance,
+        has_animation,
+    })
+}
+
+/// The colour a `cICP` chunk among the chunks before the image data states, if any.
+#[cfg(test)]
+fn cicp_from(mut file: impl Read) -> Option<Cicp> {
     let mut signature = [0; 8];
-    if file.read_exact(&mut signature).is_err() || signature != SIGNATURE {
-        return facts;
+    file.read_exact(&mut signature).ok()?;
+    if signature != SIGNATURE {
+        return None;
     }
     let mut read = signature.len();
     loop {
         let mut header = [0; 8];
-        if file.read_exact(&mut header).is_err() {
-            break;
-        }
-        let Ok(length) = usize::try_from(u32::from_be_bytes([
-            header[0], header[1], header[2], header[3],
-        ])) else {
-            break;
-        };
+        file.read_exact(&mut header).ok()?;
+        let length = usize::try_from(u32::from_be_bytes(header[..4].try_into().ok()?)).ok()?;
         let kind = &header[4..];
         if kind == b"IDAT" || kind == b"IEND" {
-            break;
+            return None;
         }
-        let Some(next) = read
-            .checked_add(header.len())
-            .and_then(|read| read.checked_add(length))
-            .and_then(|read| read.checked_add(CRC_LENGTH))
-        else {
-            break;
-        };
-        if next > CHUNK_LIMIT {
-            break;
+        read = read.checked_add(header.len() + length + CRC_LENGTH)?;
+        if read > 1024 * 1024 {
+            return None;
         }
-        read = next;
-        let wanted = match kind {
-            b"IHDR" if length == 13 => Some(13),
-            b"cICP" if length == 4 && facts.cicp.is_none() => Some(4),
-            b"cLLI" if length == 8 => Some(8),
-            b"mDCv" if length == 24 => Some(24),
-            _ => None,
-        };
-        let mut payload = [0u8; 24];
-        if let Some(wanted) = wanted {
-            if file.read_exact(&mut payload[..wanted]).is_err() {
-                break;
-            }
-            match kind {
-                b"IHDR" => {
-                    facts.bit_depth = Some(payload[8]);
-                    facts.color_type = Some(payload[9]);
-                }
-                b"cICP" => facts.cicp = cicp_chunk(&payload[..4]),
-                b"cLLI" => {
-                    facts.content_light_level = Some(u32::from_be_bytes([
-                        payload[0], payload[1], payload[2], payload[3],
-                    ]));
-                }
-                b"mDCv" => {
-                    facts.mastering_max_luminance = Some(u32::from_be_bytes([
-                        payload[16],
-                        payload[17],
-                        payload[18],
-                        payload[19],
-                    ]));
-                }
-                _ => {}
-            }
-        } else if discard(&mut file, length).is_err() {
-            break;
-        }
-        if file.read_exact(&mut [0; CRC_LENGTH]).is_err() {
-            break;
+        let mut payload = vec![0; length];
+        file.read_exact(&mut payload).ok()?;
+        file.read_exact(&mut [0; CRC_LENGTH]).ok()?;
+        if kind == b"cICP" {
+            return cicp_chunk(&payload);
         }
     }
-    facts
-}
-
-fn discard(file: &mut impl Read, mut remaining: usize) -> std::io::Result<()> {
-    let mut scratch = [0u8; 1024];
-    while remaining > 0 {
-        let take = remaining.min(scratch.len());
-        file.read_exact(&mut scratch[..take])?;
-        remaining -= take;
-    }
-    Ok(())
-}
-
-/// The colour a `cICP` chunk among the header chunks states, if any.
-#[cfg(test)]
-fn cicp_from(file: impl Read) -> Option<Cicp> {
-    header_facts(file).cicp
 }
 
 /// The colour description a `cICP` chunk payload states.
@@ -221,18 +458,54 @@ fn cicp_chunk(payload: &[u8]) -> Option<Cicp> {
     })
 }
 
-/// Probes a png without decoding its picture, from the zune-png header.
+/// The output colour type a png's source colour type, bit depth and tRNS
+/// expand to.
+fn png_output_color_type(
+    color_type: u8,
+    bit_depth: u8,
+    trns: bool,
+    path: &Path,
+) -> Result<ColorType> {
+    let sixteen = bit_depth == 16;
+    Ok(match (color_type, trns, sixteen) {
+        (0, false, false) => ColorType::L8,
+        (0, false, true) => ColorType::L16,
+        (0, true, false) => ColorType::La8,
+        (0, true, true) => ColorType::La16,
+        (2, false, false) => ColorType::Rgb8,
+        (2, false, true) => ColorType::Rgb16,
+        (2, true, false) => ColorType::Rgba8,
+        (2, true, true) => ColorType::Rgba16,
+        (3, false, _) => ColorType::Rgb8,
+        (3, true, _) => ColorType::Rgba8,
+        (4, _, false) => ColorType::La8,
+        (4, _, true) => ColorType::La16,
+        (6, _, false) => ColorType::Rgba8,
+        (6, _, true) => ColorType::Rgba16,
+        _ => {
+            return Err(image_error(
+                "create decoder for",
+                path,
+                format!("a png colour type {color_type} is not a layout this plugin reads"),
+            ));
+        }
+    })
+}
+
+/// Probes a png without decoding its picture in one walk over the header
+/// chunks, and reports whether it carries an APNG animation control chunk.
 ///
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the file cannot be read or its header cannot be
 /// parsed.
-pub fn image_info(
+pub(crate) fn image_info_with(
     source: &ImageSource,
     apply_rotation: bool,
+    export_icc_profile: bool,
     route: Option<crate::formats::identify::Format>,
     file: &mut InputReader,
-) -> Result<Option<ImageInfo>> {
+) -> Result<Option<(ImageInfo, bool)>> {
     let label = source.label_path();
     // The content decides, not the name. This asked the extension, which is the
     // one thing plan 34 is about: the decode next door answered from the bytes, so
@@ -241,70 +514,27 @@ pub fn image_info(
     if !identify::route_agrees_source(route, crate::formats::identify::Format::Png, source) {
         return Ok(None);
     }
-    // The decoder borrows the open it is handed, so what it states is copied
-    // out of it before the chunk walk below wants the same handle again.
-    let (width, height, color_type, has_icc_profile, icc_profile, dpi, exif, orientation) = {
-        let mut decoder = PngDecoder::new_with_options(&mut *file, options());
-        decoder
-            .decode_headers()
-            .map_err(|error| image_error("create decoder for", label, error))?;
-        let header = decoder
-            .info()
-            .ok_or_else(|| image_error("create decoder for", label, "the png has no header"))?;
-        let color_type = expanded_color_type(decoder.colorspace(), decoder.depth(), label)?;
-        let width = u32::try_from(header.width)
-            .map_err(|_| image_error("create decoder for", label, "png width does not fit"))?;
-        let height = u32::try_from(header.height)
-            .map_err(|_| image_error("create decoder for", label, "png height does not fit"))?;
-        let exif: Option<std::sync::Arc<[u8]>> =
-            header.exif.as_deref().map(std::sync::Arc::<[u8]>::from);
-        let dpi = header
-            .phys_info
-            .and_then(|dims| {
-                if dims.unit_specifier == 1 && dims.ppu_x > 0 && dims.ppu_y > 0 {
-                    Some((
-                        f64::from(dims.ppu_x) * 0.0254,
-                        f64::from(dims.ppu_y) * 0.0254,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| exif.as_deref().and_then(dpi_of));
-        let orientation = exif
-            .as_deref()
-            .and_then(orientation_of)
-            .unwrap_or(Orientation::NoTransforms);
-        (
-            width,
-            height,
-            color_type,
-            header.icc_profile.is_some(),
-            header
-                .icc_profile
-                .as_ref()
-                .map(|profile| std::sync::Arc::from(profile.as_slice())),
-            dpi,
-            exif,
-            orientation,
-        )
-    };
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| image_error("read", label, error))?;
-    let facts = header_facts(&mut *file);
-    let palette_bits = if facts.color_type == Some(INDEXED_COLOR_TYPE) {
-        facts.bit_depth
+    let probe = probe_png(file, export_icc_profile, label)?;
+    let exif: Option<std::sync::Arc<[u8]>> =
+        probe.exif.as_deref().map(std::sync::Arc::<[u8]>::from);
+    let dpi = probe.dpi.or_else(|| exif.as_deref().and_then(dpi_of));
+    let orientation = exif
+        .as_deref()
+        .and_then(orientation_of)
+        .unwrap_or(Orientation::NoTransforms);
+    let color_type = png_output_color_type(probe.color_type, probe.bit_depth, probe.trns, label)?;
+    let palette_bits = if probe.color_type == INDEXED_COLOR_TYPE {
+        Some(probe.bit_depth)
     } else {
         None
     };
-    // `cLLi`, else the mastering display, in units of 0.0001 cd/m².
-    let content_peak = facts
+    let content_peak = probe
         .content_light_level
         .filter(|&peak| peak > 0)
-        .or_else(|| facts.mastering_max_luminance.filter(|&peak| peak > 0))
+        .or_else(|| probe.mastering_max_luminance.filter(|&peak| peak > 0))
         .map(|peak| peak as f32 / 10000.0);
 
-    Ok(Some(ImageInfo {
+    let info = ImageInfo {
         extra: gambaran_dasar::decoder::Extra {
             palette_bits,
             content_peak,
@@ -313,8 +543,8 @@ pub fn image_info(
         route: None,
         subimage: None,
         source: source.clone(),
-        width,
-        height,
+        width: probe.width,
+        height: probe.height,
         color_type,
         // The label a png reports is the name of the layout its samples decode
         // to, except for a palette page, whose indices can be handed out as
@@ -324,12 +554,12 @@ pub fn image_info(
         } else {
             SourceColorType::from(color_type)
         },
-        has_icc_profile,
-        icc_profile,
+        has_icc_profile: probe.has_icc_profile,
+        icc_profile: probe.icc_profile.map(std::sync::Arc::<[u8]>::from),
         dpi,
         has_exif: exif.is_some(),
         exif,
-        cicp: facts.cicp,
+        cicp: probe.cicp,
         // A png states no chroma sample position: it is grey or r,g,b.
         chroma_location: None,
         orientation,
@@ -344,7 +574,23 @@ pub fn image_info(
                 label.display()
             ))
         })?,
-    }))
+    };
+    Ok(Some((info, probe.has_animation)))
+}
+
+/// Probes a png without decoding its picture.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the file cannot be read or its header cannot be
+/// parsed.
+pub fn image_info(
+    source: &ImageSource,
+    apply_rotation: bool,
+    route: Option<crate::formats::identify::Format>,
+    file: &mut InputReader,
+) -> Result<Option<ImageInfo>> {
+    Ok(image_info_with(source, apply_rotation, true, route, file)?.map(|(info, _)| info))
 }
 
 /// The layout zune-png's decoded samples are written as.
@@ -400,13 +646,13 @@ struct IndexedHeader {
     trns: Option<Vec<u8>>,
 }
 
-fn read_exact_or(reader: &mut InputReader, buf: &mut [u8], path: &Path) -> Result<()> {
+fn read_exact_or<R: Read>(reader: &mut R, buf: &mut [u8], path: &Path) -> Result<()> {
     reader
         .read_exact(buf)
         .map_err(|error| image_error("decode", path, error))
 }
 
-fn skip_crc(reader: &mut InputReader, path: &Path) -> Result<()> {
+fn skip_crc<R: Read>(reader: &mut R, path: &Path) -> Result<()> {
     let mut crc = [0u8; CRC_LENGTH];
     read_exact_or(reader, &mut crc, path)
 }

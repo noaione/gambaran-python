@@ -300,11 +300,15 @@ pub fn probe_segment_source_with(
     options: ProbeOptions,
 ) -> Result<Segment> {
     let mut input = Input::open_source(source)?;
-    let Described { mut info, timeline } = describe(options.apply_rotation, &mut input)?;
+    let Described { mut info, timeline } = describe(options, &mut input)?;
     keep_metadata(&mut info, options);
     let animated = match info.route {
         Some(Format::Png) => {
-            crate::animation::apng::segment_info(info.clone(), fps, input.reader()?)?
+            if timeline == Some(false) {
+                None
+            } else {
+                crate::animation::apng::segment_info(info.clone(), fps, input.reader()?)?
+            }
         }
         Some(Format::Gif) => {
             crate::animation::gif::segment_info(info.clone(), fps, input.reader()?)?
@@ -384,7 +388,7 @@ pub fn probe_source(
 /// Returns [`ImgSeqError`] when the source cannot be read or its format is unsupported.
 pub fn probe_source_with(source: Source, options: ProbeOptions) -> Result<ImageInfo> {
     let mut input = Input::open_source(source)?;
-    let mut info = describe(options.apply_rotation, &mut input)?.info;
+    let mut info = describe(options, &mut input)?.info;
     keep_metadata(&mut info, options);
     Ok(info)
 }
@@ -462,7 +466,8 @@ struct Described {
 /// The route and the module that describes the file read one window out of it,
 /// and a caller that also wants a timeline reads that from the same open; see
 /// [`probe_segment`].
-fn describe(apply_rotation: bool, input: &mut Input) -> Result<Described> {
+fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
+    let apply_rotation = options.apply_rotation;
     let source = input.source().clone();
     let label = source.label_path();
     let mut timeline = None;
@@ -570,7 +575,19 @@ fn describe(apply_rotation: bool, input: &mut Input) -> Result<Described> {
         // A png is read here for the same reason a jpeg is, and one thing more:
         // the `cICP` chunk is not something the `image` decoder exposes at all.
         Some(Format::Png) => {
-            formats::png::image_info(&source, apply_rotation, route, input.reader()?)?
+            let described = formats::png::image_info_with(
+                &source,
+                apply_rotation,
+                options.export_icc_profile,
+                route,
+                input.reader()?,
+            )?;
+            if let Some((info, has_animation)) = described {
+                timeline = Some(has_animation);
+                Some(info)
+            } else {
+                None
+            }
         }
         // A jpeg is read here rather than through the generic decoder, whose
         // reader would parse the file's headers four times for one probe.
