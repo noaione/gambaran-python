@@ -1307,6 +1307,50 @@ fn decode_indexed_png(
     })
 }
 
+/// Refuses a file whose chunks do not reach their declared ends, even when
+/// zune-png would keep the rows it managed to decode.
+fn check_png_complete(reader: &mut InputReader, path: &Path) -> Result<()> {
+    let file_len = reader
+        .stream_len()
+        .map_err(|error| image_error("decode", path, error))?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| image_error("decode", path, error))?;
+    let mut signature = [0u8; 8];
+    read_exact_or(reader, &mut signature, path)?;
+    if signature != SIGNATURE {
+        return Err(image_error("decode", path, "the file is not a png"));
+    }
+    let mut at = 8u64;
+    loop {
+        let mut header = [0u8; 8];
+        read_exact_or(reader, &mut header, path)?;
+        let length = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let kind = &header[4..];
+        let next = at
+            .checked_add(8)
+            .and_then(|position| position.checked_add(length))
+            .and_then(|position| position.checked_add(CRC_LENGTH as u64))
+            .ok_or_else(|| image_error("decode", path, "png chunk is too large"))?;
+        if next > file_len {
+            return Err(image_error("decode", path, "unexpected end of file"));
+        }
+        if kind == b"IEND" {
+            break;
+        }
+        let skip = usize::try_from(length + CRC_LENGTH as u64)
+            .map_err(|_| image_error("decode", path, "png chunk is too large"))?;
+        skip_bytes(reader, skip, path)?;
+        at = next;
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|error| image_error("decode", path, error))?;
+    Ok(())
+}
+
 /// Decodes a png, handing an indexed page back as indices when the caller keeps
 /// the palette and every other page as the interleaved samples zune-png
 /// produces.
@@ -1325,6 +1369,9 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<Option<DecodedImage>> 
     }
     let open_started = Instant::now();
     let mut reader = info.source.open_reader()?;
+    if !info.extra.allow_truncated {
+        check_png_complete(&mut reader, label)?;
+    }
     if demand.preserve_palette {
         let mut head = [0u8; 26];
         if reader.read_exact(&mut head).is_ok()
@@ -1496,5 +1543,50 @@ mod tests {
         // nothing about it is still this module's. This is the case that was
         // described by the generic decoder and decoded here.
         assert!(owns(&crate::fixture("cicp-rgb8.png")));
+    }
+
+    #[test]
+    fn a_cut_png_is_refused_unless_truncation_is_allowed() {
+        fn cut_in_idat(data: &[u8]) -> Vec<u8> {
+            let mut at = 8usize;
+            while at + 8 <= data.len() {
+                let length =
+                    u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+                        as usize;
+                if &data[at + 4..at + 8] == b"IDAT" {
+                    let middle = at + 8 + length / 2;
+                    return data[..middle].to_vec();
+                }
+                at += 12 + length;
+            }
+            panic!("the fixture has no IDAT chunk");
+        }
+
+        for name in [
+            "png-plain-rgb8.png",
+            "png-plain-gray8.png",
+            "png-palette256.png",
+        ] {
+            let whole = std::fs::read(crate::fixture(name)).expect("the fixture is read");
+            for cut in [cut_in_idat(&whole), whole[..whole.len() - 1].to_vec()] {
+                let source = crate::decoder::Source::from_bytes_named(name, cut);
+                let mut info = crate::decoder::probe_source(source, true, false)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let demand = Demand {
+                    packed: true,
+                    ..Demand::ALL
+                };
+                let error = crate::decoder::decode(&info, demand)
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: a cut png decoded"));
+                assert!(
+                    error.to_string().contains("unexpected end of file"),
+                    "{name}: {error}"
+                );
+                info.extra.allow_truncated = true;
+                crate::decoder::decode(&info, demand)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            }
+        }
     }
 }
