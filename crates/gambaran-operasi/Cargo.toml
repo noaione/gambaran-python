@@ -1,0 +1,17 @@
+[package]
+name = "gambaran-operasi"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Image conversion, resizing, colour management, HDR mapping and filtering for gambaran-dasar"
+
+[dependencies]
+gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.3" }
+yuv.workspace = true
+gainforge.workspace = true
+moxcms.workspace = true
+pic-scale.workspace = true
+libblur.workspace = true

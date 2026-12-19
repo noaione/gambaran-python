@@ -242,14 +242,11 @@ dependencies = [
 name = "gambaran"
 version = "0.0.3"
 dependencies = [
- "gainforge",
  "gambaran-dasar",
  "gambaran-kerangka",
- "libblur",
+ "gambaran-operasi",
  "moxcms",
- "pic-scale",
  "pyo3",
- "yuv",
 ]
 
 [[package]]
@@ -289,6 +286,18 @@ dependencies = [
  "zune-core",
  "zune-jpeg",
  "zune-png",
+]
+
+[[package]]
+name = "gambaran-operasi"
+version = "0.0.3"
+dependencies = [
+ "gainforge",
+ "gambaran-dasar",
+ "libblur",
+ "moxcms",
+ "pic-scale",
+ "yuv",
 ]
 
 [[package]]

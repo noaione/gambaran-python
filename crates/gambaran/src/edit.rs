@@ -21,13 +21,11 @@ use pyo3::{
     types::{PyList, PyTuple},
 };
 
-use crate::{
-    Image, check_size,
+use crate::{Image, check_size, error, family, interleaved, profile::Profile, thread_count};
+use gambaran_operasi::{
     convert::{self, Layout, Space, Target, raster_of, raster_with},
-    error, family, filter, icc, interleaved,
+    filter, icc,
     ops::{self, Extend, opaque},
-    profile::Profile,
-    thread_count,
 };
 
 fn invalid(message: impl Into<String>) -> PyErr {

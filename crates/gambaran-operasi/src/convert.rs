@@ -84,7 +84,7 @@ pub(crate) fn sample_bytes(depth: u8) -> usize {
 }
 
 /// Appends every sample of `bytes` as stored, integers not yet scaled.
-pub(crate) fn load_into(bytes: &[u8], depth: u8, sample: SampleType, out: &mut Vec<f32>) {
+pub fn load_into(bytes: &[u8], depth: u8, sample: SampleType, out: &mut Vec<f32>) {
     match (depth, sample) {
         (32, SampleType::Float) => out.extend(
             bytes
@@ -133,7 +133,7 @@ fn load(raster: &Raster) -> Vec<f32> {
 }
 
 /// Appends samples already in the units of `depth`, rounding and clipping integers.
-pub(crate) fn store_into(
+pub fn store_into(
     depth: u8,
     sample: SampleType,
     samples: impl Iterator<Item = f32>,
@@ -170,20 +170,14 @@ pub(crate) fn store_into(
     }
 }
 
-pub(crate) fn reserve(size: usize) -> Result<Vec<u8>> {
+pub fn reserve(size: usize) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     data.try_reserve_exact(size)
         .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
     Ok(data)
 }
 
-pub(crate) fn raster_of(
-    width: u32,
-    height: u32,
-    channels: usize,
-    depth: u8,
-    data: Vec<u8>,
-) -> Raster {
+pub fn raster_of(width: u32, height: u32, channels: usize, depth: u8, data: Vec<u8>) -> Raster {
     let sample = if depth == 32 {
         SampleType::Float
     } else {
@@ -193,7 +187,7 @@ pub(crate) fn raster_of(
 }
 
 /// Same as [`raster_of`], for a raster whose samples are not unsigned.
-pub(crate) fn raster_with(
+pub fn raster_with(
     width: u32,
     height: u32,
     channels: usize,

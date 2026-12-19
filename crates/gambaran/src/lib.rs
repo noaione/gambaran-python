@@ -1,16 +1,8 @@
 //! gambaran native module: open an image, read its header, decode on demand.
 
-mod convert;
 mod edit;
-mod filter;
-mod fixed;
 mod gain;
-mod icc;
-mod kernels;
-mod ops;
 mod profile;
-mod resize;
-mod tone;
 
 use std::{
     borrow::Cow,
@@ -33,9 +25,10 @@ use gambaran_dasar::{
     upsample::site_of,
 };
 
-use crate::{
-    convert::{Layout, Space, Target},
-    profile::{Profile, Transform},
+use crate::profile::{Profile, Transform};
+use gambaran_operasi::{
+    convert::{self, Layout, Space, Target},
+    icc, resize, tone,
 };
 use pyo3::{
     buffer::PyBuffer,

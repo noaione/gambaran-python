@@ -15,10 +15,10 @@ use gambaran_kerangka::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 
-use crate::{
-    Image,
+use crate::{Image, error, interleaved, profile};
+use gambaran_operasi::{
     convert::{self, Layout, Space, Target, load_into, raster_of, reserve, store_into},
-    error, icc, interleaved, profile,
+    icc,
 };
 
 /// The gain map of an image: `image` is the map, and the rest says how to read

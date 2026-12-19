@@ -15,7 +15,7 @@ use pyo3::{
     types::{PyBytes, PyTuple},
 };
 
-use crate::icc;
+use gambaran_operasi::icc;
 
 /// The white every ICC profile adapts its colours to.
 const D50: Xyz = Xyz {

@@ -13,7 +13,7 @@ fn pixel_bytes(raster: &Raster) -> usize {
 }
 
 /// The value full intensity has at a depth.
-pub(crate) fn opaque(depth: u8) -> f32 {
+pub fn opaque(depth: u8) -> f32 {
     if depth == 32 { 1.0 } else { white(depth) }
 }
 
