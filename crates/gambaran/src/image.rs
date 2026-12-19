@@ -120,6 +120,12 @@ pub struct Image {
 /// Returns [`ImgSeqError`] when the source cannot be probed or is refused by
 /// `max_pixels`.
 pub fn open(source: Source, options: OpenOptions) -> Result<Image> {
+    if options.threads.get() > threads::MAX {
+        return Err(ImgSeqError::new(format!(
+            "threads is 1 to {}",
+            threads::MAX
+        )));
+    }
     let probe = ProbeOptions {
         apply_rotation: options.apply_orientation,
         export_icc_profile: true,
@@ -763,6 +769,13 @@ impl Image {
     ///
     /// Returns [`ImgSeqError`] when the conversion fails.
     pub fn convert(&self, target: Target) -> Result<Self> {
+        if target.weights.is_some_and(|weights| {
+            target.space != Some(Space::Gray) || !weights.iter().all(|weight| weight.is_finite())
+        }) {
+            return Err(ImgSeqError::new(
+                "weights are three numbers, for converting to \"L\", \"LA\" or \"F\"",
+            ));
+        }
         let (layout, planes, palette) = self.pixels()?;
         let (layout, planes) = convert::convert(layout, &planes, palette, target)?;
         let kept = family(self.layout().space) == family(layout.space);

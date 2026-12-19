@@ -1019,6 +1019,13 @@ impl Image {
         if !(1..=256).contains(&count) {
             return Err(invalid("colors is 1 to 256"));
         }
+        if let Some((colours, channels)) = &palette
+            && (!(1..=256).contains(&colours.len()) || !matches!(channels, 3 | 4))
+        {
+            return Err(invalid(
+                "a palette has 1 to 256 colours of 3 or 4 values, or gray levels, all 8-bit",
+            ));
+        }
         let (layout, raster) = image_raster(self)?;
         if layout.depth != 8 || !matches!(layout.space, Space::Gray | Space::Rgb) {
             return Err(invalid(
