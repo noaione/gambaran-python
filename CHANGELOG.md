@@ -46,6 +46,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **TGA:** uncompressed and RLE rasters decode straight into the output buffer
   instead of an intermediate copy, reading large RGB/RGBA images about 1.2x to
   2.2x faster than `zune-tga` and long-run RLE about 10x faster.
+- **HDR:** the raster is written straight into one interleaved RGB f32 buffer,
+  and the per-scanline component planes are reused; large flat and RLE pictures
+  decode about 7x faster than before and 2.2x to 2.6x faster than `zune-hdr`.
 - **TIFF:** custom reusable LZW and 13-bit LUT CCITT fax decoders, reusable
   Deflate state with raw deflate and `zune-inflate` for horizontal-predictor
   streams, in-place byte-order and predictor passes, direct-into-buffer

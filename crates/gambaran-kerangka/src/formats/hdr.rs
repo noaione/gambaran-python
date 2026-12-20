@@ -251,15 +251,13 @@ fn truncated() -> ImgSeqError {
 ///
 /// The exponent becomes a float by assembling the bits of `2^(e - 1)` and
 /// scaling by `2^-8`, which is `2^(e - 128) / 256`. An exponent of zero is
-/// **black**: the branch that handles it yields exactly `0.0`. An exponent of
-/// one is the subnormal case, because `f32`'s smallest normal exponent is above
-/// what `2^(1 - 128)` needs, and the shift by 22 rather than 23 lands it there.
+/// **black** and lands on exactly `0.0`. An exponent of one is the subnormal
+/// case, because `f32`'s smallest normal exponent is above what `2^(1 - 128)`
+/// needs, and the shift by 22 rather than 23 lands it there.
 fn radiance(component: [u8; 3], exponent: u8) -> [f32; 3] {
-    let exp = f32::from_bits(if exponent > 1 {
-        (u32::from(exponent) - 1) << 23
-    } else {
-        u32::from(exponent) << 22
-    }) * 0.003_906_25;
+    let exponent = u32::from(exponent);
+    let bits = (exponent.saturating_sub(1) << 23) | (((exponent == 1) as u32) << 22);
+    let exp = f32::from_bits(bits) * 0.003_906_25;
     [
         exp * f32::from(component[0]),
         exp * f32::from(component[1]),
@@ -321,11 +319,16 @@ fn component(data: &[u8], cursor: &mut usize, width: usize, out: &mut [u8]) -> R
 ///
 /// The first four bytes decide the encoding, and they are the first pixel
 /// themselves in the two forms that have no header.
-fn scanline(data: &[u8], cursor: &mut usize, width: usize, out: &mut [[u8; 4]]) -> Result<()> {
+fn scanline(
+    data: &[u8],
+    cursor: &mut usize,
+    width: usize,
+    out: &mut [[u8; 4]],
+    planes: &mut [u8],
+) -> Result<()> {
     let first = pixel(data, cursor)?;
     if first[0] == 2 && first[1] == 2 && first[2] < 128 {
         // The new per-component form: four planes, each expanded on its own.
-        let mut planes = vec![0u8; width * 4];
         for index in 0..4 {
             component(
                 data,
@@ -377,12 +380,11 @@ fn scanline(data: &[u8], cursor: &mut usize, width: usize, out: &mut [[u8; 4]]) 
 
 /// Reads the raster, and lays it out the way the resolution line asks.
 ///
-/// The picture is written as one buffer per plane rather than as one interleaved
-/// buffer, because that is the shape the frame wants: an interleaved picture is
-/// taken apart again on the way out, which reads every byte of it once per plane
-/// and costs the `convert` stage of a 1200x900 page 3 to 4 ms. The only
-/// allocation is the three planes themselves, and a scanline is reused.
-fn raster(header: &Header, data: &[u8]) -> Result<Vec<Vec<u8>>> {
+/// The picture is written straight into one interleaved RGB f32 buffer, which
+/// is the shape the frame wants, so no planar round trip is needed on the way
+/// out. The only allocations are the buffer itself and two scratch buffers: one
+/// scanline and the four component planes of the run-length form.
+fn raster(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
     let layout = &header.layout;
     let stored_width = layout.stored_width as usize;
     let stored_height = layout.stored_height as usize;
@@ -390,10 +392,11 @@ fn raster(header: &Header, data: &[u8]) -> Result<Vec<Vec<u8>>> {
     let (out_width, out_height) = (out_width as usize, out_height as usize);
     let mut cursor = header.data_offset;
 
-    let mut planes = vec![vec![0u8; out_width * out_height * 4]; 3];
+    let mut out = vec![0u8; out_width * out_height * 12];
     let mut line = vec![[0u8; 4]; stored_width];
+    let mut planes = vec![0u8; stored_width * 4];
     for stored_row in 0..stored_height {
-        scanline(data, &mut cursor, stored_width, &mut line)?;
+        scanline(data, &mut cursor, stored_width, &mut line, &mut planes)?;
         let row = if layout.flip_rows {
             stored_height - 1 - stored_row
         } else {
@@ -409,55 +412,35 @@ fn raster(header: &Header, data: &[u8]) -> Result<Vec<Vec<u8>>> {
                 } else {
                     stored_column
                 };
-                let at = (column * out_width + row) * 4;
-                let samples = radiance([value[0], value[1], value[2]], value[3]);
-                for (plane, sample) in planes.iter_mut().zip(samples) {
-                    plane[at..at + 4].copy_from_slice(&sample.to_ne_bytes());
-                }
+                let at = (column * out_width + row) * 12;
+                write_pixel(&mut out[at..at + 12], *value);
             }
             continue;
         }
-        // A stored row is an output row, so every plane row it fills is one
-        // contiguous run and the whole row moves without an index, a bounds
-        // check or a branch a sample: three walks of the scanline that the
-        // compiler unrolls into stores.
-        let start = row * out_width * 4;
-        let [red, green, blue] = planes.as_mut_slice() else {
-            unreachable!("a radiance picture has three planes")
-        };
-        let (red_row, green_row, blue_row) = (
-            &mut red[start..start + out_width * 4],
-            &mut green[start..start + out_width * 4],
-            &mut blue[start..start + out_width * 4],
-        );
-        // `as_chunks_mut` rather than `chunks_exact_mut`, so a pixel is an array
-        // the store takes whole rather than a slice it checks.
-        let reds = red_row.as_chunks_mut::<4>().0;
-        let greens = green_row.as_chunks_mut::<4>().0;
-        let blues = blue_row.as_chunks_mut::<4>().0;
+        // A stored row is an output row, so the whole row moves without an
+        // index, a bounds check or a branch a sample: pixels are twelve-byte
+        // arrays the store takes whole rather than slices it checks.
+        let start = row * out_width * 12;
+        let pixels = out[start..start + out_width * 12].as_chunks_mut::<12>().0;
         if layout.flip_columns {
-            let mut pixels = reds
-                .iter_mut()
-                .rev()
-                .zip(greens.iter_mut().rev())
-                .zip(blues.iter_mut().rev());
-            for (value, ((r, g), b)) in line.iter().zip(&mut pixels) {
-                let samples = radiance([value[0], value[1], value[2]], value[3]);
-                *r = samples[0].to_ne_bytes();
-                *g = samples[1].to_ne_bytes();
-                *b = samples[2].to_ne_bytes();
+            for (value, target) in line.iter().zip(pixels.iter_mut().rev()) {
+                write_pixel(target, *value);
             }
         } else {
-            let mut pixels = reds.iter_mut().zip(greens.iter_mut()).zip(blues.iter_mut());
-            for (value, ((r, g), b)) in line.iter().zip(&mut pixels) {
-                let samples = radiance([value[0], value[1], value[2]], value[3]);
-                *r = samples[0].to_ne_bytes();
-                *g = samples[1].to_ne_bytes();
-                *b = samples[2].to_ne_bytes();
+            for (value, target) in line.iter().zip(pixels.iter_mut()) {
+                write_pixel(target, *value);
             }
         }
     }
-    Ok(planes)
+    Ok(out)
+}
+
+#[inline]
+fn write_pixel(target: &mut [u8], value: [u8; 4]) {
+    let samples = radiance([value[0], value[1], value[2]], value[3]);
+    target[0..4].copy_from_slice(&samples[0].to_ne_bytes());
+    target[4..8].copy_from_slice(&samples[1].to_ne_bytes());
+    target[8..12].copy_from_slice(&samples[2].to_ne_bytes());
 }
 
 /// What a picture states, when this module reads the file.
@@ -563,7 +546,7 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     }
 
     let read_started = std::time::Instant::now();
-    let planes = raster(&header, &data).map_err(|error| image_error("decode", label, error))?;
+    let buffer = raster(&header, &data).map_err(|error| image_error("decode", label, error))?;
     let read = read_started.elapsed();
 
     Ok(DecodedImage {
@@ -571,9 +554,9 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         height: header.height,
         format: info.format,
         transform: info.transform,
-        pixels: Pixels::Planar {
-            planes,
-            alpha: None,
+        pixels: Pixels::Interleaved {
+            color_type: ColorType::Rgb32F,
+            buffer,
         },
         timings: DecodeTimings {
             open,
@@ -668,13 +651,11 @@ mod tests {
             assert_eq!(info.format, PixelFormat::Rgb32F, "{name}");
             let decoded = decode(&info).unwrap_or_else(|error| panic!("{name}: {error}"));
             match decoded.pixels {
-                Pixels::Planar { planes, .. } => {
-                    assert_eq!(planes.len(), 3, "{name}");
-                    for plane in planes {
-                        assert_eq!(plane.len(), (width * height * 4) as usize, "{name}");
-                    }
+                Pixels::Interleaved { color_type, buffer } => {
+                    assert_eq!(color_type, ColorType::Rgb32F, "{name}");
+                    assert_eq!(buffer.len(), (width * height * 12) as usize, "{name}");
                 }
-                _ => panic!("{name} hands out one buffer per plane"),
+                _ => panic!("{name} hands out one interleaved buffer"),
             }
         }
     }
@@ -689,20 +670,8 @@ mod tests {
                 .expect("read")
                 .expect("taken over");
             match decode(&info).expect("decodes").pixels {
-                Pixels::Planar { mut planes, .. } => {
-                    // The comparison below is one interleaved order, and these are
-                    // three planes, so they are put back together here.
-                    let pixel_bytes = planes[0].len() / (info.width * info.height) as usize;
-                    let mut buffer = vec![0u8; planes[0].len() * 3];
-                    for (index, chunk) in buffer.chunks_mut(pixel_bytes * 3).enumerate() {
-                        for (plane, part) in planes.iter().zip(chunk.chunks_mut(pixel_bytes)) {
-                            part.copy_from_slice(&plane[index * pixel_bytes..][..pixel_bytes]);
-                        }
-                    }
-                    planes.clear();
-                    buffer
-                }
-                _ => panic!("one buffer per plane"),
+                Pixels::Interleaved { buffer, .. } => buffer,
+                _ => panic!("one interleaved buffer"),
             }
         };
         // `hdr-rle.hdr` is the common `-Y +X` spelling and holds the picture as
