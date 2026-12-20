@@ -61,7 +61,8 @@ per-page size and mode, no `duration`, and `is_animated=False`.
 **formats:** PNG/APNG, JPEG, JPEG-LS, JPEG XR, JPEG XL, WebP, GIF, TIFF, AVIF (AV1 and AV2), HEIC,
 JPEG 2000, OpenEXR, Radiance HDR, BMP, ICO (PNG or DIB), ICNS (PNG or JPEG 2000), TGA, DDS, PNM/PFM, farbfeld, and QOI.
 animations: APNG, GIF, WebP, JPEG XL, AVIF, and HEIC sequences. HEIC uses
-[hpvcd](https://github.com/awxkee/hpvcd) (no AV1-in-HEIC or depths above 12 bits).
+[hpvcd](https://github.com/awxkee/hpvcd) for HEVC items, with depths up to 12
+bits; AV1/AV2 items in a HEIC container go through the AVIF reader.
 
 **threads:** decoding uses all cores by default (`threads=-1`); pass `threads=1..256`
 to `open()` for JXL, AVIF, HEIC, and WebP (OpenEXR uses its own pool).
@@ -224,9 +225,10 @@ cd crates/gambaran-python
 the `gambaran` and `gambaran-kerangka` crates enable every format by default, and
 each format has its own cargo feature: `avif`, `bmp`, `dds`, `exr`, `farbfeld`, `gif`, `hdr`, `heif`, `icns`, `ico`, `jls`, `jp2`, `jpeg`, `jxl`, `jxr`, `pfm`, `png`, `pnm`, `qoi`, `tga`, `tiff`, and `webp`.
 
-some formats pull in the readers their payloads use: `heif` enables `avif`,
-`ico` enables `bmp` and `png`, `icns` enables `png` and `jp2`, and `tga` enables
-`bmp`. `tiff` brings the crates its strips decode with (JPEG, JPEG 2000, LERC and
+some formats pull in the readers their payloads use: `ico` enables `bmp` and
+`png`, `icns` enables `png` and `jp2`, and `tga` enables `bmp`. `heif` and `avif`
+are independent, and share their ISO-BMFF container parsing without enabling each
+other. `tiff` brings the crates its strips decode with (JPEG, JPEG 2000, LERC and
 WebP) without enabling those standalone formats. `avif` is the only feature that
 needs the native `dav1d` library.
 

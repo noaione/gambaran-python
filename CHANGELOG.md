@@ -13,9 +13,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `ico`, `jls`, `jp2`, `jpeg`, `jxl`, `jxr`, `pfm`, `png`, `pnm`, `qoi`, `tga`,
   `tiff` and `webp`), all enabled by default. Selecting a subset drops the
   decoders and optional dependencies it does not need; a file whose reader was
-  left out reports that its reader is not compiled in. `heif` enables `avif`,
-  `ico` enables `bmp` and `png`, `icns` enables `png` and `jp2`, and `tga`
-  enables `bmp`.
+  left out reports that its reader is not compiled in. `ico` enables `bmp` and
+  `png`, `icns` enables `png` and `jp2`, and `tga` enables `bmp`. `heif` and
+  `avif` are independent and share the common ISO-BMFF parser. A container whose
+  brand says HEIF but whose items are AV1/AV2 (or the reverse) is handed to the
+  matching reader, or fails as that reader not being compiled in when it is off.
 - **Rust API:** `gambaran` crate with lazy image loading, metadata, conversion,
   resizing, tone mapping, ICC transforms, gain maps and editing operations;
   `gambaran-operasi` holds the pure raster operations.
