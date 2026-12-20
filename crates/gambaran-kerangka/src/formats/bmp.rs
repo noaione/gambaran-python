@@ -595,6 +595,7 @@ pub fn header(data: &[u8], start: usize, file_header: bool) -> Result<Header> {
 /// # Errors
 ///
 /// Returns [`ImgSeqError`] when the DIB is malformed or too shallow.
+#[cfg_attr(not(feature = "ico"), allow(dead_code))]
 pub(crate) fn header_ico(data: &[u8], start: usize) -> Result<Header> {
     let mut header = header(data, start, false)?;
     if !matches!(

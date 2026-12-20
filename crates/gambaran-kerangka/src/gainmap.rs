@@ -2,7 +2,7 @@
 //! (or darker) each pixel gets on another display, and the numbers to read it by.
 //! ISO 21496-1 in JPEG, AVIF, HEIF and JPEG XL, and the XMP form of Ultra HDR.
 
-use crate::formats::avif::{child_boxes, read_iloc};
+use crate::formats::bmff::{child_boxes, read_iloc};
 
 /// Per channel values are red, green, blue; one channel maps repeat theirs.
 #[derive(Clone, Copy, Debug)]
@@ -273,11 +273,14 @@ fn jxl(data: &[u8]) -> Option<GainMap> {
     let alternate_primaries = jxl_primaries(data.0.get(..usize::from(colour))?);
     data.0 = data.0.get(usize::from(colour)..)?;
     let profile = data.u32()? as usize;
+    #[cfg(feature = "jxl")]
     let alternate_icc = data
         .0
         .get(..profile)
         .filter(|bytes| !bytes.is_empty())
         .and_then(crate::formats::jxl::decompress_icc);
+    #[cfg(not(feature = "jxl"))]
+    let alternate_icc = None::<Vec<u8>>;
     Some(GainMap {
         params,
         image: data.0.get(profile..)?.to_vec(),

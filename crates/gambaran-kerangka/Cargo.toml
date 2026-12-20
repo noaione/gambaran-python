@@ -8,31 +8,93 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Image and animated sequence decoders for gambaran-dasar"
 
+[features]
+default = [
+    "avif",
+    "bmp",
+    "dds",
+    "exr",
+    "farbfeld",
+    "gif",
+    "hdr",
+    "heif",
+    "icns",
+    "ico",
+    "jls",
+    "jp2",
+    "jpeg",
+    "jxl",
+    "jxr",
+    "pfm",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+]
+avif = ["dep:dav1d", "dep:tealdust"]
+bmp = []
+dds = []
+exr = ["dep:rusty_exr"]
+farbfeld = []
+gif = ["dep:weezl"]
+hdr = []
+heif = ["avif", "dep:hpvcd"]
+icns = ["jp2", "png"]
+ico = ["bmp", "png"]
+jls = ["dep:pure_jpegls"]
+jp2 = ["dep:hayro-jpeg2000"]
+jpeg = ["dep:zune-core", "dep:zune-jpeg"]
+jxl = ["dep:jxl"]
+jxr = ["dep:half", "dep:openreadout-jpegxr"]
+pfm = []
+png = ["dep:fdeflate", "dep:zune-core", "dep:zune-png"]
+pnm = []
+qoi = ["dep:qoi"]
+tga = ["bmp"]
+tiff = [
+    "dep:flate2",
+    "dep:gamut-ifd",
+    "dep:half",
+    "dep:hayro-jpeg2000",
+    "dep:lerc-core",
+    "dep:lerc-reader",
+    "dep:lzma-rust2",
+    "dep:ruzstd",
+    "dep:wpd",
+    "dep:zune-core",
+    "dep:zune-inflate",
+    "dep:zune-jpeg",
+]
+webp = ["dep:wpd"]
+
 [dependencies]
 gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.3" }
-gamut-ifd.workspace = true
-half.workspace = true
-weezl.workspace = true
-flate2.workspace = true
-fdeflate.workspace = true
-ruzstd.workspace = true
-lzma-rust2.workspace = true
-pure_jpegls.workspace = true
-openreadout-jpegxr.workspace = true
-lerc-reader.workspace = true
-lerc-core.workspace = true
-rusty_exr.workspace = true
-hpvcd.workspace = true
-jxl.workspace = true
-dav1d.workspace = true
-tealdust.workspace = true
-hayro-jpeg2000.workspace = true
-zune-core.workspace = true
-zune-inflate.workspace = true
-zune-jpeg.workspace = true
-zune-png.workspace = true
-qoi.workspace = true
-wpd.workspace = true
+gamut-ifd = { workspace = true, optional = true }
+half = { workspace = true, optional = true }
+weezl = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+fdeflate = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+lzma-rust2 = { workspace = true, optional = true }
+pure_jpegls = { workspace = true, optional = true }
+openreadout-jpegxr = { workspace = true, optional = true }
+lerc-reader = { workspace = true, optional = true }
+lerc-core = { workspace = true, optional = true }
+rusty_exr = { workspace = true, optional = true }
+hpvcd = { workspace = true, optional = true }
+jxl = { workspace = true, optional = true }
+dav1d = { workspace = true, optional = true }
+tealdust = { workspace = true, optional = true }
+hayro-jpeg2000 = { workspace = true, optional = true }
+zune-core = { workspace = true, optional = true }
+zune-inflate = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
+zune-png = { workspace = true, optional = true }
+qoi = { workspace = true, optional = true }
+wpd = { workspace = true, optional = true }
 
 [dev-dependencies]
 gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.3", features = ["test-counters"] }
+flate2 = { workspace = true }

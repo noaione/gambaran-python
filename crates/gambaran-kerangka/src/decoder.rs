@@ -6,12 +6,69 @@ use std::{
 #[allow(unused_imports)]
 pub use gambaran_dasar::decoder::*;
 
+#[allow(unused_imports)]
+use crate::formats;
 use crate::{
     animation::{Rate, Segment, SegmentTable},
     error::{ImgSeqError, Result},
-    formats,
     formats::identify::{self, Format},
 };
+
+/// The name this format is known by, for error messages.
+fn format_name(format: Format) -> &'static str {
+    match format {
+        Format::Avif => "avif",
+        Format::Bmp => "bmp",
+        Format::Dds => "dds",
+        Format::Exr => "exr",
+        Format::Farbfeld => "farbfeld",
+        Format::Gif => "gif",
+        Format::Heif => "heif",
+        Format::Hdr => "hdr",
+        Format::Icns => "icns",
+        Format::Ico => "ico",
+        Format::Jls => "jls",
+        Format::Jp2 => "jp2",
+        Format::Jpeg => "jpeg",
+        Format::Jxr => "jxr",
+        Format::Jxl => "jxl",
+        Format::Png => "png",
+        Format::Pfm => "pfm",
+        Format::Pnm => "pnm",
+        Format::Qoi => "qoi",
+        Format::Tga => "tga",
+        Format::Tiff => "tiff",
+        Format::Webp => "webp",
+    }
+}
+
+/// Whether this build includes the reader for `format`.
+fn format_enabled(format: Format) -> bool {
+    match format {
+        Format::Avif => cfg!(feature = "avif"),
+        Format::Bmp => cfg!(feature = "bmp"),
+        Format::Dds => cfg!(feature = "dds"),
+        Format::Exr => cfg!(feature = "exr"),
+        Format::Farbfeld => cfg!(feature = "farbfeld"),
+        Format::Gif => cfg!(feature = "gif"),
+        Format::Heif => cfg!(feature = "heif"),
+        Format::Hdr => cfg!(feature = "hdr"),
+        Format::Icns => cfg!(feature = "icns"),
+        Format::Ico => cfg!(feature = "ico"),
+        Format::Jls => cfg!(feature = "jls"),
+        Format::Jp2 => cfg!(feature = "jp2"),
+        Format::Jpeg => cfg!(feature = "jpeg"),
+        Format::Jxr => cfg!(feature = "jxr"),
+        Format::Jxl => cfg!(feature = "jxl"),
+        Format::Png => cfg!(feature = "png"),
+        Format::Pfm => cfg!(feature = "pfm"),
+        Format::Pnm => cfg!(feature = "pnm"),
+        Format::Qoi => cfg!(feature = "qoi"),
+        Format::Tga => cfg!(feature = "tga"),
+        Format::Tiff => cfg!(feature = "tiff"),
+        Format::Webp => cfg!(feature = "webp"),
+    }
+}
 
 /// Format modules that decode what the registered hooks cannot; see
 /// [`crate::formats`].
@@ -35,54 +92,94 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
             identify::route_from_optional_path(head, name.as_deref())
         }
     });
-    Some(match route {
-        Some(Format::Avif) => formats::avif::decode(info, demand),
-        Some(Format::Heif) => formats::heif::decode(info, demand),
-        Some(Format::Webp) => formats::webp::decode(info, demand),
-        Some(Format::Jxl) => formats::jxl::decode(info),
-        Some(Format::Jp2) => formats::jp2::decode(info, demand),
-        Some(Format::Jpeg) => formats::jpeg::decode(info, demand),
-        Some(Format::Qoi) => formats::qoi::decode(info),
-        Some(Format::Pfm) => formats::pfm::decode(info),
-        Some(Format::Icns) => formats::icns::decode(info),
-        Some(Format::Jls) => formats::jls::decode(info),
-        Some(Format::Jxr) => formats::jxr::decode(info),
+    if let Some(route) = route
+        && !format_enabled(route)
+    {
+        return Some(Err(ImgSeqError::new(format!(
+            "image '{}': the {} reader is not compiled in",
+            info.label_path().display(),
+            format_name(route),
+        ))));
+    }
+    let _ = &demand;
+    match route {
+        #[cfg(feature = "avif")]
+        Some(Format::Avif) => Some(formats::avif::decode(info, demand)),
+        #[cfg(feature = "heif")]
+        Some(Format::Heif) => Some(formats::heif::decode(info, demand)),
+        #[cfg(feature = "webp")]
+        Some(Format::Webp) => Some(formats::webp::decode(info, demand)),
+        #[cfg(feature = "jxl")]
+        Some(Format::Jxl) => Some(formats::jxl::decode(info)),
+        #[cfg(feature = "jp2")]
+        Some(Format::Jp2) => Some(formats::jp2::decode(info, demand)),
+        #[cfg(feature = "jpeg")]
+        Some(Format::Jpeg) => Some(formats::jpeg::decode(info, demand)),
+        #[cfg(feature = "qoi")]
+        Some(Format::Qoi) => Some(formats::qoi::decode(info)),
+        #[cfg(feature = "pfm")]
+        Some(Format::Pfm) => Some(formats::pfm::decode(info)),
+        #[cfg(feature = "icns")]
+        Some(Format::Icns) => Some(formats::icns::decode(info)),
+        #[cfg(feature = "jls")]
+        Some(Format::Jls) => Some(formats::jls::decode(info)),
+        #[cfg(feature = "jxr")]
+        Some(Format::Jxr) => Some(formats::jxr::decode(info)),
         // Farbfeld has one spelling and no compression, so its rows
         // go straight into the frame and there is no buffered shape left.
-        Some(Format::Farbfeld) => formats::farbfeld::stream(info),
+        #[cfg(feature = "farbfeld")]
+        Some(Format::Farbfeld) => Some(formats::farbfeld::stream(info)),
         // Three of these walk their own rows straight into the frame when they
         // can, and fall back to the whole buffer when they cannot.
-        Some(Format::Bmp) if demand.packed => formats::bmp::decode(info, demand),
-        Some(Format::Tga) if demand.packed => formats::tga::decode(info, demand),
-        Some(Format::Pnm) if demand.packed => formats::pnm::decode(info),
+        #[cfg(feature = "bmp")]
+        Some(Format::Bmp) if demand.packed => Some(formats::bmp::decode(info, demand)),
+        #[cfg(feature = "tga")]
+        Some(Format::Tga) if demand.packed => Some(formats::tga::decode(info, demand)),
+        #[cfg(feature = "pnm")]
+        Some(Format::Pnm) if demand.packed => Some(formats::pnm::decode(info)),
+        #[cfg(feature = "bmp")]
         Some(Format::Bmp) => {
-            formats::bmp::stream(info, demand).and_then(|streamed| match streamed {
-                Some(ready) => Ok(ready),
-                None => formats::bmp::decode(info, demand),
-            })
+            Some(
+                formats::bmp::stream(info, demand).and_then(|streamed| match streamed {
+                    Some(ready) => Ok(ready),
+                    None => formats::bmp::decode(info, demand),
+                }),
+            )
         }
-        Some(Format::Ico) => formats::ico::decode(info),
-        Some(Format::Tga) => formats::tga::stream(info).and_then(|streamed| match streamed {
-            Some(ready) => Ok(ready),
-            None => formats::tga::decode(info, demand),
-        }),
-        Some(Format::Dds) => formats::dds::decode(info),
-        Some(Format::Pnm) => formats::pnm::stream(info).and_then(|streamed| match streamed {
-            Some(ready) => Ok(ready),
-            None => formats::pnm::decode(info),
-        }),
-        Some(Format::Tiff) => formats::tiff::decode(info, demand),
-        Some(Format::Hdr) => formats::hdr::decode(info),
-        Some(Format::Exr) => formats::exr::decode(info),
+        #[cfg(feature = "ico")]
+        Some(Format::Ico) => Some(formats::ico::decode(info)),
+        #[cfg(feature = "tga")]
+        Some(Format::Tga) => Some(
+            formats::tga::stream(info).and_then(|streamed| match streamed {
+                Some(ready) => Ok(ready),
+                None => formats::tga::decode(info, demand),
+            }),
+        ),
+        #[cfg(feature = "dds")]
+        Some(Format::Dds) => Some(formats::dds::decode(info)),
+        #[cfg(feature = "pnm")]
+        Some(Format::Pnm) => Some(
+            formats::pnm::stream(info).and_then(|streamed| match streamed {
+                Some(ready) => Ok(ready),
+                None => formats::pnm::decode(info),
+            }),
+        ),
+        #[cfg(feature = "tiff")]
+        Some(Format::Tiff) => Some(formats::tiff::decode(info, demand)),
+        #[cfg(feature = "hdr")]
+        Some(Format::Hdr) => Some(formats::hdr::decode(info)),
+        #[cfg(feature = "exr")]
+        Some(Format::Exr) => Some(formats::exr::decode(info)),
         // A gif is read here: its container states the logical screen and its
         // one frame draws a rectangle onto it, so `formats/gif.rs` composes the
         // picture rather than the crate handing a sub-rectangle back as the whole
         // image.
-        Some(Format::Gif) => formats::gif::decode(info, demand),
+        #[cfg(feature = "gif")]
+        Some(Format::Gif) => Some(formats::gif::decode(info, demand)),
         // A png is [`decode`]'s tail rather than one decode here.
         // A file no module here claims is one no reader in this tree knows.
-        Some(Format::Png) | None => return None,
-    })
+        _ => None,
+    }
 }
 
 /// Describes one file without decoding it, for a call that may or may not want
@@ -302,7 +399,9 @@ pub fn probe_segment_source_with(
     let mut input = Input::open_source(source)?;
     let Described { mut info, timeline } = describe(options, &mut input)?;
     keep_metadata(&mut info, options);
-    let animated = match info.route {
+    let _ = (&fps, &timeline);
+    let animated: Option<crate::animation::SegmentInfo> = match info.route {
+        #[cfg(feature = "png")]
         Some(Format::Png) => {
             if timeline == Some(false) {
                 None
@@ -310,20 +409,28 @@ pub fn probe_segment_source_with(
                 crate::animation::apng::segment_info(info.clone(), fps, input.reader()?)?
             }
         }
+        #[cfg(feature = "gif")]
         Some(Format::Gif) => {
             crate::animation::gif::segment_info(info.clone(), fps, input.reader()?)?
         }
-        Some(Format::Avif | Format::Heif) => {
+        #[cfg(feature = "avif")]
+        Some(Format::Avif) => {
+            crate::animation::avif::segment_info(info.clone(), fps, input.reader()?)?
+        }
+        #[cfg(feature = "heif")]
+        Some(Format::Heif) => {
             crate::animation::avif::segment_info(info.clone(), fps, input.reader()?)?
         }
         // A jpeg xl's scan still reads the whole source when it holds a timeline,
         // and the header the probe read already said whether it does.
+        #[cfg(feature = "jxl")]
         Some(Format::Jxl) => {
             crate::animation::jxl::segment_info(info.clone(), fps, input.reader()?, timeline)?
         }
         // A webp whose bitstream is a still image stays on the still path,
         // which is what hands a lossy file out as its own yuv planes. Only an
         // animated one is claimed here.
+        #[cfg(feature = "webp")]
         Some(Format::Webp) => {
             crate::animation::webp::segment_info(info.clone(), fps, input.reader()?)?
         }
@@ -468,35 +575,51 @@ struct Described {
 /// [`probe_segment`].
 fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
     let apply_rotation = options.apply_rotation;
+    let _ = &apply_rotation;
     let source = input.source().clone();
     let label = source.label_path();
+    #[allow(unused_mut)]
     let mut timeline = None;
     let route = {
         let head = input.head(crate::formats::identify::HEAD_BYTES)?;
         identify::route_from_optional_path(head, source.as_path())
     };
+    if let Some(route) = route
+        && !format_enabled(route)
+    {
+        return Err(ImgSeqError::new(format!(
+            "image '{}': the {} reader is not compiled in",
+            label.display(),
+            format_name(route),
+        )));
+    }
     // A module that reads the window asks for it here, and the read is the same one
     // the route would have made, so the two questions share it.
+    #[allow(dead_code)]
     fn window(input: &mut Input) -> Result<&[u8]> {
         input.head(PROBE_HEAD_BYTES as usize)
     }
-    let described = match route {
+    let described: Option<ImageInfo> = match route {
         // The two containers whose own reader answers a size without decoding
         // the picture at all.
+        #[cfg(feature = "heif")]
         Some(Format::Heif) => {
             formats::heif::image_info(&source, apply_rotation, route, input.reader()?)
         }
+        #[cfg(feature = "avif")]
         Some(Format::Avif) => formats::avif::image_info(&source, apply_rotation, input.reader()?),
         // A jpeg xl is read here whether or not the `image` crate could reach a
         // decoder for one, which it cannot: it has no jpeg xl format of its own.
         // These two answer with a description rather than with an option: the
         // route above is the check that used to come before the call.
+        #[cfg(feature = "jxl")]
         Some(Format::Jxl) => {
             let (info, animated) =
                 formats::jxl::image_info(&source, apply_rotation, input.reader()?)?;
             timeline = Some(animated);
             Some(info)
         }
+        #[cfg(feature = "jp2")]
         Some(Format::Jp2) => Some(formats::jp2::image_info(
             &source,
             apply_rotation,
@@ -504,10 +627,12 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         )?),
         // A quite ok image states its size and its channel count in fourteen
         // bytes, and a farbfeld's header is the same shape and just as cheap.
+        #[cfg(feature = "qoi")]
         Some(Format::Qoi) => {
             let data = window(input)?;
             formats::qoi::image_info_headed(&source, apply_rotation, route, data)?
         }
+        #[cfg(feature = "farbfeld")]
         Some(Format::Farbfeld) => {
             let data = window(input)?;
             formats::farbfeld::image_info_headed(&source, apply_rotation, route, data)?
@@ -515,18 +640,21 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         // A bitmap states its depth, its compression and its masks in a header
         // this module reads without touching a sample, and the alpha decision is
         // part of that header rather than of the samples.
+        #[cfg(feature = "bmp")]
         Some(Format::Bmp) => {
             let data = window(input)?;
             formats::bmp::image_info_headed(&source, apply_rotation, route, data)?
         }
         // An icon is a directory of payloads, and which one is read is decided
         // by the directory rather than by the frame.
+        #[cfg(feature = "ico")]
         Some(Format::Ico) => {
             formats::ico::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A targa states its layout in an eighteen byte header, and the two
         // direction bits in that header decide where the pixels go rather than
         // an orientation property.
+        #[cfg(feature = "tga")]
         Some(Format::Tga) => {
             let data = window(input)?;
             formats::tga::image_info_headed(&source, apply_rotation, route, data)?
@@ -534,34 +662,42 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         // A surface states its compression in a four character code or in a
         // DXGI format number, and its size has to be a whole number of four by
         // four blocks.
+        #[cfg(feature = "dds")]
         Some(Format::Dds) => {
             let data = window(input)?;
             formats::dds::image_info_headed(&source, apply_rotation, route, data)?
         }
         // A netpbm states its magic, its size and its `MAXVAL` in a text
         // preamble, and that preamble is also where a comment is legal.
+        #[cfg(feature = "pfm")]
         Some(Format::Pfm) => {
             formats::pfm::image_info(&source, apply_rotation, route, input.reader()?)?
         }
+        #[cfg(feature = "icns")]
         Some(Format::Icns) => {
             formats::icns::image_info(&source, apply_rotation, route, input.reader()?)?
         }
+        #[cfg(feature = "jls")]
         Some(Format::Jls) => {
             formats::jls::image_info(&source, apply_rotation, route, input.reader()?)?
         }
+        #[cfg(feature = "jxr")]
         Some(Format::Jxr) => {
             formats::jxr::image_info(&source, apply_rotation, route, input.reader()?)?
         }
+        #[cfg(feature = "pnm")]
         Some(Format::Pnm) => {
             formats::pnm::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A tagged format, whose directories this module walks without decoding
         // a sample.
+        #[cfg(feature = "tiff")]
         Some(Format::Tiff) => {
             formats::tiff::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A radiance picture states its layout in a resolution line and its
         // samples as four bytes a pixel.
+        #[cfg(feature = "hdr")]
         Some(Format::Hdr) => {
             let data = window(input)?;
             formats::hdr::image_info_headed(&source, apply_rotation, route, data)?
@@ -569,11 +705,13 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         // An openexr states its layers, their channels and their sample types in
         // its header, and the crate parses that header without decompressing a
         // block.
+        #[cfg(feature = "exr")]
         Some(Format::Exr) => {
             formats::exr::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A png is read here for the same reason a jpeg is, and one thing more:
         // the `cICP` chunk is not something the `image` decoder exposes at all.
+        #[cfg(feature = "png")]
         Some(Format::Png) => {
             let described = formats::png::image_info_with(
                 &source,
@@ -591,24 +729,27 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         }
         // A jpeg is read here rather than through the generic decoder, whose
         // reader would parse the file's headers four times for one probe.
+        #[cfg(feature = "jpeg")]
         Some(Format::Jpeg) => {
             formats::jpeg::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A gif is read here: the container states the logical screen and its one
         // frame draws a rectangle onto it, so a still gif has a reader of its own.
+        #[cfg(feature = "gif")]
         Some(Format::Gif) => {
             formats::gif::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A webp is read here too: the container states the canvas, the alpha
         // flag, the orientation and the profile, so describing one no longer
         // costs a decode of the whole picture.
+        #[cfg(feature = "webp")]
         Some(Format::Webp) => {
             formats::webp::image_info(&source, apply_rotation, route, input.reader()?)?
         }
         // A file no format here names is a file this plugin does not read. It
         // used to be the generic decoder's, which was the last thing `image`
         // was linked for; there is no generic decoder any more.
-        None => None,
+        _ => None,
     };
     let mut info = described.ok_or_else(|| {
         ImgSeqError::new(format!(
@@ -631,9 +772,11 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     if let Some(decoded) = format_decoder(info, demand) {
         return decoded;
     }
+    #[cfg(feature = "png")]
     if let Some(decoded) = formats::png::decode(info, demand)? {
         return Ok(decoded);
     }
+    let _ = &demand;
     Err(ImgSeqError::new(format!(
         "failed to decode image '{}': no reader here knows its format",
         info.label_path().display()
@@ -663,19 +806,31 @@ pub fn decode_reduced(
     if reduction(info.width, info.height, minimum) == 1 {
         return None;
     }
-    let decoded = match info.route? {
-        Format::Jpeg => formats::jpeg::decode_at(info, demand, Some(minimum)),
-        Format::Jp2 => formats::jp2::decode_at(info, demand, Some(minimum)),
-        Format::Webp => formats::webp::decode_at(info, demand, Some(minimum)),
-        _ => return None,
-    };
-    decoded
-        .ok()
-        .filter(|picture| (picture.width, picture.height) != (info.width, info.height))
+    #[cfg(not(any(feature = "jpeg", feature = "jp2", feature = "webp")))]
+    {
+        let _ = (&demand, minimum);
+        None
+    }
+    #[cfg(any(feature = "jpeg", feature = "jp2", feature = "webp"))]
+    {
+        let decoded = match info.route? {
+            #[cfg(feature = "jpeg")]
+            Format::Jpeg => formats::jpeg::decode_at(info, demand, Some(minimum)),
+            #[cfg(feature = "jp2")]
+            Format::Jp2 => formats::jp2::decode_at(info, demand, Some(minimum)),
+            #[cfg(feature = "webp")]
+            Format::Webp => formats::webp::decode_at(info, demand, Some(minimum)),
+            _ => return None,
+        };
+        decoded
+            .ok()
+            .filter(|picture| (picture.width, picture.height) != (info.width, info.height))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(unused_imports)]
     use super::{Demand, Pixels, decode, probe, probe_segment};
     use crate::animation::Rate;
     use crate::layout::{ColorType, SourceColorType};
@@ -684,12 +839,14 @@ mod tests {
         sync::Arc,
     };
 
+    #[allow(dead_code)]
     fn fixture(name: &str) -> PathBuf {
         crate::fixture(name)
     }
 
     /// An open of a fixture, for the few tests that hand a reader to a module
     /// directly rather than going through a probe.
+    #[allow(dead_code)]
     fn opened(path: &Path) -> crate::decoder::InputReader {
         crate::decoder::Source::from_path(path)
             .open_reader()
@@ -727,7 +884,21 @@ mod tests {
 
     /// A probe reads a file's head once, and the timeline decision reads the
     /// route it saved rather than reading the head again.
+    /// A format this build left out is named in the error, rather than read as
+    /// a file no reader in this tree knows.
     #[test]
+    #[cfg(not(feature = "jpeg"))]
+    fn a_disabled_format_names_the_reader_in_the_error() {
+        let error = probe(&fixture("lossless-rgb.jpg"), true, false)
+            .expect_err("a jpeg is not read without its reader");
+        assert!(
+            error.to_string().contains("jpeg reader is not compiled in"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "png")]
     fn a_probe_reads_the_head_once_and_saves_the_route() {
         use crate::formats::identify::Format;
 
@@ -750,6 +921,7 @@ mod tests {
     /// probe reader would unify, so they need a measure of their own before
     /// that slice starts, and this test records the half that is already one.
     #[test]
+    #[cfg(all(feature = "png", feature = "gif", feature = "webp"))]
     fn an_animation_probe_reads_the_routing_head_once() {
         for name in ["animation.png", "animation.gif", "animation.webp"] {
             let path = fixture(name);
@@ -771,6 +943,14 @@ mod tests {
     /// for themselves; the counter does not see those opens either way, and the plan
     /// lists which are left.
     #[test]
+    #[cfg(all(
+        feature = "bmp",
+        feature = "dds",
+        feature = "farbfeld",
+        feature = "hdr",
+        feature = "qoi",
+        feature = "tga"
+    ))]
     fn a_probe_reads_the_head_once_for_the_router_and_the_module() {
         for name in [
             "bmp-depth24.bmp",
@@ -816,6 +996,13 @@ mod tests {
     ///
     /// The count was measured by running this loop rather than predicted.
     #[test]
+    #[cfg(all(
+        feature = "png",
+        feature = "gif",
+        feature = "webp",
+        feature = "avif",
+        feature = "jxl"
+    ))]
     fn an_animation_probe_opens_the_file_once_for_its_timeline() {
         for name in [
             "animation.png",
@@ -852,6 +1039,7 @@ mod tests {
     /// count is the other half of the claim: one, where this probe spent three --
     /// the input, the png reader and the walk.
     #[test]
+    #[cfg(feature = "png")]
     fn a_png_probe_reads_its_cicp_from_the_same_open_as_its_header() {
         let path = fixture("cicp-rgb8.png");
         super::reset_input_opens();
@@ -875,6 +1063,7 @@ mod tests {
     /// directly with a reader left in the middle of the file, which is the state
     /// a change to `reader` would hand it.
     #[test]
+    #[cfg(all(feature = "gif", feature = "ico"))]
     fn a_probe_that_reads_from_the_front_ignores_where_the_reader_was_left() {
         use crate::decoder::Source;
         use std::io::{Seek, SeekFrom};
@@ -911,6 +1100,7 @@ mod tests {
     /// file, so a signature read from the middle of one is a signature of
     /// whatever happens to be at that offset rather than the format's own.
     #[test]
+    #[cfg(all(feature = "tiff", feature = "jxl"))]
     fn a_tiff_or_jpeg_xl_probe_reads_its_header_from_the_front() {
         use crate::decoder::Source;
         use std::io::{Seek, SeekFrom};
@@ -955,6 +1145,7 @@ mod tests {
     /// what is pinned here is the part each of them *could* give up: the avif's
     /// own box walk, the heif's `irot`/`imir` walk, and the openexr's magic.
     #[test]
+    #[cfg(all(feature = "avif", feature = "heif", feature = "exr"))]
     fn a_container_or_magic_read_from_the_front_ignores_where_the_reader_was() {
         use crate::decoder::Source;
         use std::io::{Seek, SeekFrom};
@@ -1012,6 +1203,7 @@ mod tests {
     /// here: `hpvcd` reads the path itself, which is why this slice was worth
     /// less for a heif than it was for an avif.
     #[test]
+    #[cfg(all(feature = "avif", feature = "heif", feature = "exr"))]
     fn an_avif_heif_or_exr_probe_starts_from_the_routers_open() {
         for name in [
             "avif-yuv420p.avif",
@@ -1035,6 +1227,7 @@ mod tests {
     /// a jpeg xl's animation answer is read from the same one rather than a
     /// second.
     #[test]
+    #[cfg(all(feature = "tiff", feature = "jxl"))]
     fn a_tiff_or_jpeg_xl_probe_reads_from_the_routers_open() {
         for name in [
             "tiff-rgb8.tiff",
@@ -1056,6 +1249,7 @@ mod tests {
 
     /// A gif, an icon and a jpeg are described from the one open the router made.
     #[test]
+    #[cfg(all(feature = "gif", feature = "ico"))]
     fn a_gif_icon_or_jpeg_probe_reads_from_the_routers_open() {
         for name in ["gif-still.gif", "ico-png.ico", "animation.gif"] {
             let path = fixture(name);
@@ -1074,6 +1268,7 @@ mod tests {
     /// webp's walk reads from the front of it rather than from wherever the
     /// routing head left the reader.
     #[test]
+    #[cfg(all(feature = "jp2", feature = "webp"))]
     fn a_jpeg_2000_or_webp_probe_reads_its_container_from_the_routers_open() {
         for name in ["alpha-jp2-rgb8.jp2", "lossy.webp", "orientation-6.webp"] {
             let path = fixture(name);
@@ -1092,6 +1287,7 @@ mod tests {
     /// more, and it grows out of the open the router made rather than one of its
     /// own.
     #[test]
+    #[cfg(feature = "pnm")]
     fn a_netpbm_probe_reads_its_preamble_from_the_open_the_router_made() {
         let path = fixture("pnm-comment.pgm");
         super::reset_input_opens();
@@ -1110,6 +1306,7 @@ mod tests {
 
     /// The decode reads the route the probe saved instead of the head again.
     #[test]
+    #[cfg(feature = "png")]
     fn a_decode_reads_the_head_none() {
         let path = fixture("alpha-rgb8.png");
         let info = probe(&path, true, false).expect("the fixture probes");
@@ -1122,6 +1319,7 @@ mod tests {
     /// The fixture animations all state the same 600 ms of four pictures, so
     /// they sample onto the same output timeline whatever their container is.
     #[test]
+    #[cfg(all(feature = "png", feature = "gif", feature = "webp"))]
     fn every_animation_format_samples_onto_the_same_timeline() {
         for name in ["animation.png", "animation.gif", "animation.webp"] {
             let segment = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)
@@ -1169,6 +1367,7 @@ mod tests {
     /// An avif or heif sequence states its timing in the container's
     /// sample tables, which is what the frames are placed by.
     #[test]
+    #[cfg(all(feature = "avif", feature = "heif"))]
     fn a_sequence_is_placed_by_its_own_sample_tables() {
         let heic = probe_segment(
             &fixture("animation.heic"),
@@ -1200,6 +1399,7 @@ mod tests {
     /// An animated jpeg xl is scanned for its timing rather than replayed, and
     /// its frames keep the depth the codestream states.
     #[test]
+    #[cfg(feature = "jxl")]
     fn an_animated_jpeg_xl_is_scanned_for_its_timeline() {
         let segment = probe_segment(
             &fixture("animation.jxl"),
@@ -1220,6 +1420,7 @@ mod tests {
     /// The animation adapter declines a still from the codestream header, which
     /// is what keeps a still jpeg xl off the frame scan.
     #[test]
+    #[cfg(feature = "jxl")]
     fn only_an_animated_jpeg_xl_states_a_timeline() {
         let animated = crate::formats::jxl::states_animation(
             &mut opened(&fixture("animation.jxl")),
@@ -1237,6 +1438,7 @@ mod tests {
 
     /// A still jpeg xl stays one frame.
     #[test]
+    #[cfg(feature = "jxl")]
     fn a_still_jpeg_xl_is_one_frame() {
         for name in ["alpha-rgba8.jxl", "jxl-gray10.jxl"] {
             let segment = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)
@@ -1253,6 +1455,7 @@ mod tests {
     /// answer. An animated file is read once more by the scan that collects its
     /// delays, which is a read of its own.
     #[test]
+    #[cfg(feature = "jxl")]
     fn a_jpeg_xl_probe_reads_its_header_once() {
         for (name, rotation, expected) in [
             ("alpha-rgba8.jxl", true, 1),
@@ -1280,6 +1483,7 @@ mod tests {
     /// A description reads an animated png's delays from its own chunks: it
     /// renders no frame to do it.
     #[test]
+    #[cfg(feature = "png")]
     fn describing_an_apng_renders_no_frame() {
         crate::animation::apng::reset_frames_decoded();
         let segment = probe_segment(
@@ -1299,6 +1503,7 @@ mod tests {
 
     /// A 16-bit APNG keeps its depth, which the `image` compositor cannot do.
     #[test]
+    #[cfg(feature = "png")]
     fn a_sixteen_bit_apng_keeps_its_depth() {
         let segment = probe_segment(
             &fixture("animation-rgba16.png"),
@@ -1324,6 +1529,7 @@ mod tests {
 
     /// A still of a format that has an animation path stays one frame.
     #[test]
+    #[cfg(feature = "png")]
     fn a_still_file_is_one_frame_however_it_is_stored() {
         for name in ["alpha-rgba8.png", "alpha-rgb8.png"] {
             let segment = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)
@@ -1336,6 +1542,7 @@ mod tests {
     /// An animated file whose pictures are all smaller than one output tick is
     /// still shown once rather than dropped.
     #[test]
+    #[cfg(feature = "gif")]
     fn slides_that_fall_between_ticks_are_omitted() {
         let segment = probe_segment(
             &fixture("animation.gif"),
@@ -1351,6 +1558,7 @@ mod tests {
 
     /// The orientation a file states is applied to animated frames too.
     #[test]
+    #[cfg(feature = "png")]
     fn an_animation_reports_its_own_format_and_transform() {
         let segment = probe_segment(
             &fixture("animation-rgba16.png"),
@@ -1369,6 +1577,7 @@ mod tests {
     /// A profile's bytes are kept only when the caller asked for them, and
     /// whether the file has one is reported either way.
     #[test]
+    #[cfg(feature = "png")]
     fn an_icc_profile_is_kept_only_when_it_is_exported() {
         let path = &fixture("icc-rgb8.png");
         let kept = probe(path, true, true).expect("the fixture probes");
@@ -1392,6 +1601,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "png", feature = "tiff", feature = "jp2"))]
     fn raw_demand_exposes_cmyk_and_indexed_palettes_and_matches_rgb_expansion() {
         for (name, expected_ct) in [
             ("tiff-cmyk8.tiff", ColorType::Cmyk8),
@@ -1522,6 +1732,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn drain_planes(
         decoded: crate::decoder::DecodedImage,
         info: &crate::decoder::ImageInfo,
@@ -1627,6 +1838,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "png",
+        feature = "webp",
+        feature = "avif",
+        feature = "heif",
+        feature = "jxl",
+        feature = "jp2",
+        feature = "exr",
+        feature = "tiff",
+        feature = "gif",
+        feature = "bmp",
+        feature = "pnm",
+        feature = "qoi",
+        feature = "dds",
+        feature = "hdr",
+        feature = "farbfeld"
+    ))]
     fn in_memory_bytes_probe_and_decode_matches_disk_across_stills() {
         let unnamed = [
             "alpha-rgb8.png",
@@ -1704,6 +1932,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "png",
+        feature = "gif",
+        feature = "webp",
+        feature = "jxl",
+        feature = "avif"
+    ))]
     fn in_memory_bytes_probe_and_decode_matches_disk_across_animations() {
         for name in [
             "animation.png",
@@ -1742,6 +1977,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "png", feature = "gif", feature = "webp", feature = "jxl"))]
     fn probes_dpi_exif_retention_and_animation_loop_count() {
         use std::io::Write as _;
 

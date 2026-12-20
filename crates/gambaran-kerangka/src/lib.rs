@@ -7,6 +7,7 @@ pub mod truncated;
 pub use decoder::{decode, decode_reduced, probe, probe_segment, probe_segments};
 pub use gambaran_dasar as core;
 
+#[allow(unused_imports)]
 pub(crate) use gambaran_dasar::{color, error, exif, layout, pixel};
 
 #[cfg(test)]

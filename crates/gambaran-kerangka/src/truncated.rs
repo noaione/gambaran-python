@@ -5,11 +5,22 @@
 //! stream has no such length: PNG keeps what it decoded itself, and a JPEG's
 //! decoder is lenient on its own.
 
-use crate::{
-    decoder::{ImageInfo, Source},
-    error::Result,
-    formats::{bmp, farbfeld, identify::Format, pnm, tga},
-};
+#[cfg(feature = "bmp")]
+use crate::formats::bmp;
+#[cfg(feature = "farbfeld")]
+use crate::formats::farbfeld;
+#[cfg(feature = "pnm")]
+use crate::formats::pnm;
+#[cfg(feature = "tga")]
+use crate::formats::tga;
+use crate::{decoder::ImageInfo, error::Result};
+#[cfg(any(
+    feature = "bmp",
+    feature = "farbfeld",
+    feature = "pnm",
+    feature = "tga"
+))]
+use crate::{decoder::Source, formats::identify::Format};
 
 /// Replaces a source cut short with one padded with zeros up to the length its
 /// header states. Anything else is left as it is.
@@ -18,31 +29,61 @@ use crate::{
 ///
 /// Returns [`ImgSeqError`](crate::error::ImgSeqError) when the file cannot be read.
 pub fn pad(info: &mut ImageInfo) -> Result<()> {
-    let length: fn(&[u8]) -> Option<usize> = match info.route {
-        Some(Format::Pnm) => pnm::full_length,
-        Some(Format::Farbfeld) => farbfeld::full_length,
-        Some(Format::Bmp) => bmp::full_length,
-        Some(Format::Tga) => tga::full_length,
-        _ => return Ok(()),
-    };
-    let data = info.source.read_all()?;
-    let Some(full) = length(&data).filter(|&full| full > data.len()) else {
-        return Ok(());
-    };
-    let mut padded = Vec::new();
-    padded
-        .try_reserve_exact(full)
-        .map_err(|_| crate::error::ImgSeqError::new("image does not fit in memory"))?;
-    padded.extend_from_slice(&data);
-    padded.resize(full, 0);
-    info.source = Source::Bytes {
-        name: info.source.as_path().map(Into::into),
-        data: padded.into(),
-    };
-    Ok(())
+    #[cfg(not(any(
+        feature = "bmp",
+        feature = "farbfeld",
+        feature = "pnm",
+        feature = "tga"
+    )))]
+    {
+        let _ = info;
+        Ok(())
+    }
+    #[cfg(any(
+        feature = "bmp",
+        feature = "farbfeld",
+        feature = "pnm",
+        feature = "tga"
+    ))]
+    {
+        let length: fn(&[u8]) -> Option<usize> = match info.route {
+            #[cfg(feature = "pnm")]
+            Some(Format::Pnm) => pnm::full_length,
+            #[cfg(feature = "farbfeld")]
+            Some(Format::Farbfeld) => farbfeld::full_length,
+            #[cfg(feature = "bmp")]
+            Some(Format::Bmp) => bmp::full_length,
+            #[cfg(feature = "tga")]
+            Some(Format::Tga) => tga::full_length,
+            _ => return Ok(()),
+        };
+        let data = info.source.read_all()?;
+        let Some(full) = length(&data).filter(|&full| full > data.len()) else {
+            return Ok(());
+        };
+        let mut padded = Vec::new();
+        padded
+            .try_reserve_exact(full)
+            .map_err(|_| crate::error::ImgSeqError::new("image does not fit in memory"))?;
+        padded.extend_from_slice(&data);
+        padded.resize(full, 0);
+        info.source = Source::Bytes {
+            name: info.source.as_path().map(Into::into),
+            data: padded.into(),
+        };
+        Ok(())
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    all(
+        feature = "bmp",
+        feature = "farbfeld",
+        feature = "pnm",
+        feature = "tga"
+    )
+))]
 mod tests {
     use super::pad;
     use crate::decoder::{ProbeOptions, Source, probe_source_with};
@@ -70,6 +111,12 @@ mod tests {
     /// The header's length is the file's own, and a cut file grows back to it with
     /// the bytes it kept left alone.
     #[test]
+    #[cfg(all(
+        feature = "bmp",
+        feature = "farbfeld",
+        feature = "pnm",
+        feature = "tga"
+    ))]
     fn a_cut_file_is_padded_to_its_stated_length() {
         for name in RAW {
             let whole = std::fs::read(crate::fixture(name)).expect("the fixture is read");
@@ -90,6 +137,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        feature = "bmp",
+        feature = "farbfeld",
+        feature = "pnm",
+        feature = "tga"
+    ))]
     fn a_whole_file_and_a_coded_one_are_left_alone() {
         let length = |name: &str, bytes: Vec<u8>| {
             let mut info = probe_source_with(

@@ -411,7 +411,7 @@ impl Source {
                 image_error("decode", label, "a frame runs past the end of the file")
             })?;
             let (width, height, pixels) =
-                crate::formats::webp::decode_rectangle(payload, frame.width, frame.height)
+                crate::formats::webp::bits::decode_rectangle(payload, frame.width, frame.height)
                     .map_err(|error| image_error("decode", label, error))?;
             if (width, height) != (frame.width, frame.height) {
                 return Err(ImgSeqError::new(format!(

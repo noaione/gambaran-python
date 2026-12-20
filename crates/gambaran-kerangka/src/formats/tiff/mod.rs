@@ -2656,12 +2656,13 @@ fn read_samples(
                 )?,
                 JPEG2000 => jpeg2000_raster(skip, samples, bits, layout.float, path)?,
                 _ => {
-                    let (strip_width, strip_height, pixels) = crate::formats::webp::decode_packed(
-                        skip,
-                        samples,
-                        chunk_width.saturating_mul(stored_rows),
-                    )
-                    .map_err(|error| image_error("decode", path, error))?;
+                    let (strip_width, strip_height, pixels) =
+                        crate::formats::webp::bits::decode_packed(
+                            skip,
+                            samples,
+                            chunk_width.saturating_mul(stored_rows),
+                        )
+                        .map_err(|error| image_error("decode", path, error))?;
                     Raster {
                         width: strip_width,
                         height: strip_height,

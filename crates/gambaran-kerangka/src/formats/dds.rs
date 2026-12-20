@@ -621,6 +621,7 @@ mod tests {
     #[test]
     fn a_narrow_channel_widens_by_truncating_division() {
         assert_eq!(widen(3, 0x1F), 24);
+        #[cfg(feature = "bmp")]
         assert_eq!(crate::formats::bmp::expand(3, 5), 25);
         assert_eq!(widen(0, 0x1F), 0);
         assert_eq!(widen(0x1F, 0x1F), 255);

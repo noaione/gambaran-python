@@ -48,7 +48,10 @@ pub fn segment_info(
         return Ok(None);
     }
     if info.route != Some(crate::formats::identify::Format::Avif) {
+        #[cfg(feature = "heif")]
         return super::heif::segment_info(info, fps, sequence).map(Some);
+        #[cfg(not(feature = "heif"))]
+        return Ok(None);
     }
     let presentations = presentations(&sequence.timing, false, label)?;
     if sequence.samples.len() < presentations.len()

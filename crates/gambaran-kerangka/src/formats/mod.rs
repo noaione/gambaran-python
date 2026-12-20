@@ -1,10 +1,9 @@
 //! Decoding paths that belong to one container or codec family.
 //!
-//! Everything else goes through the `image` crate and the decoder hooks
-//! registered in [`decoder`](crate::decoder). A module here takes over a file
-//! when the `image` integration cannot express what a container holds, or when
-//! a native decoder the `image` path cannot reach does the job better, and is
-//! selected by file extension.
+//! Every module here is compiled in only when its format's feature is enabled.
+//! A feature may pull in the formats whose payloads it embeds: icons hold
+//! bitmaps and pngs, icns holds pngs and jpeg 2000 stills, and heif shares the
+//! avif container's box walk.
 //!
 //! A module exposes two entry points for [`decoder::decode`](crate::decoder::decode):
 //!
@@ -26,27 +25,53 @@
 //! path decodes those files: [`png`] answers what a png states about the colour
 //! of its samples and decodes the still image itself with zune-png.
 
+#[cfg(feature = "avif")]
 mod av2;
+#[cfg(feature = "avif")]
 pub mod avif;
+pub mod bmff;
+#[cfg(feature = "bmp")]
 pub mod bmp;
+#[cfg(feature = "dds")]
 pub mod dds;
+#[cfg(feature = "exr")]
 pub mod exr;
+#[cfg(feature = "farbfeld")]
 pub mod farbfeld;
+#[cfg(feature = "gif")]
 pub mod gif;
+#[cfg(feature = "hdr")]
 pub mod hdr;
+#[cfg(feature = "heif")]
 pub mod heif;
+#[cfg(feature = "icns")]
 pub mod icns;
+#[cfg(feature = "ico")]
 pub mod ico;
 pub mod identify;
+#[cfg(feature = "jls")]
 pub mod jls;
+#[cfg(feature = "jp2")]
 pub mod jp2;
+#[cfg(feature = "jpeg")]
 pub mod jpeg;
+#[cfg(feature = "jxl")]
 pub mod jxl;
+#[cfg(feature = "jxr")]
 pub mod jxr;
+#[cfg(feature = "pfm")]
 pub mod pfm;
+#[cfg(feature = "png")]
 pub mod png;
+#[cfg(feature = "pnm")]
 pub mod pnm;
+#[cfg(feature = "qoi")]
 pub mod qoi;
+#[cfg(feature = "tga")]
 pub mod tga;
+#[cfg(feature = "tiff")]
 pub mod tiff;
+#[cfg(feature = "webp")]
 pub mod webp;
+#[cfg(all(not(feature = "webp"), feature = "tiff"))]
+pub(crate) mod webp;
