@@ -44,5 +44,12 @@ jobs:
       - name: run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      - name: check the feature floor
+        run: |
+          cargo check --locked --no-default-features -p gambaran-kerangka --all-targets
+          cargo test --locked --no-default-features -p gambaran-kerangka
+          cargo test --locked --no-default-features -p gambaran
+          cargo test --locked --no-default-features -p gambaran-kerangka --features png
+
       - name: run the tests
         run: cargo test --locked
