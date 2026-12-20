@@ -319,16 +319,6 @@ impl BitReader<'_> {
         self.position = start;
         false
     }
-
-    fn find_end_of_line(&mut self) -> bool {
-        while !self.at_end() {
-            if self.peek(EOL_ZEROS) == 0 {
-                return true;
-            }
-            self.position += 1;
-        }
-        false
-    }
 }
 
 /// Reusable CCITT fax decoder.
@@ -364,15 +354,7 @@ impl FaxDecoder {
         for row in out.chunks_exact_mut(width).take(rows) {
             match self.decode_row(kind, tables, &mut reader, width as u32) {
                 Ok(()) => {}
-                Err(RowError::EndOfData) => break,
-                Err(RowError::Corrupt) => {
-                    if !matches!(kind, FaxKind::Group3 { .. }) || !reader.find_end_of_line() {
-                        break;
-                    }
-                    row.fill(white);
-                    written += 1;
-                    continue;
-                }
+                Err(RowError::EndOfData | RowError::Corrupt) => break,
             }
             row.fill(white);
             for run in self.current.chunks(2) {
@@ -406,15 +388,7 @@ impl FaxDecoder {
         for row in out.chunks_exact_mut(row_bytes).take(rows) {
             match self.decode_row(kind, tables, &mut reader, width as u32) {
                 Ok(()) => {}
-                Err(RowError::EndOfData) => break,
-                Err(RowError::Corrupt) => {
-                    if !matches!(kind, FaxKind::Group3 { .. }) || !reader.find_end_of_line() {
-                        break;
-                    }
-                    row.fill(0);
-                    written += 1;
-                    continue;
-                }
+                Err(RowError::EndOfData | RowError::Corrupt) => break,
             }
             row.fill(0);
             for run in self.current.chunks(2) {
