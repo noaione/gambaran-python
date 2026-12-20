@@ -19,8 +19,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   samples; old-style LSB LZW, CCITT RLEW (`32771`), raw Deflate without a
   zlib header, TIFF 6.0 OldJPEG tables and interchange streams, sparse
   chunks, inferred missing strip/tile byte counts, odd-dimension and extra
-  YCbCr subsamplings (converted to RGB), and 8-bit low-byte `ColorMap`
-  palettes.
+  YCbCr subsamplings (converted to RGB), horizontal predictors over sub-byte
+  samples, predictors on uncompressed pages ignored, and 8-bit low-byte
+  `ColorMap` palettes.
 
 ### Changed
 

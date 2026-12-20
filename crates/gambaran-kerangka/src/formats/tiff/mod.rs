@@ -164,6 +164,15 @@ fn numbers(ifd: &Ifd, tag: u16) -> Vec<u64> {
     ifd.get_u64_vec(tag).unwrap_or_default()
 }
 
+/// The predictor a page applies: uncompressed strips hold their samples as they
+/// are, so the tag is ignored there.
+fn predictor(ifd: &Ifd) -> u16 {
+    if number(ifd, COMPRESSION, 1) == 1 {
+        return 1;
+    }
+    number(ifd, PREDICTOR, 1) as u16
+}
+
 /// The formats the decoder above accepts.
 const COMPRESSIONS: &[u16] = &[
     1,
@@ -426,8 +435,8 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
             format!("a gray page of {samples} samples at {bits} bits is not one this reader reads"),
         ));
     }
-    let predictor = number(ifd, PREDICTOR, 1) as u16;
-    if predictor != 1 {
+    let predictor = predictor(ifd);
+    if !matches!(predictor, 1 | 2) {
         return Err(image_error(
             action,
             path,
@@ -544,7 +553,7 @@ fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     let compression = number(ifd, COMPRESSION, 1) as u16;
     // Anything but JPEG is unpacked into plain units, which the predictor would
     // still have to be taken off, and is not.
-    let predicted = number(ifd, PREDICTOR, 1) != 1;
+    let predicted = predictor(ifd) != 1;
     let unpacked = matches!(compression, 5 | 8 | 32773 | 32946 | 34925 | 50000) && !predicted;
     if !matches!(compression, 1 | OLD_JPEG | MODERN_JPEG) && !unpacked {
         return Err(image_error(
@@ -1810,6 +1819,7 @@ fn unpack_bits_row(
     let mut bit_buf = 0u64;
     let mut avail = 0u32;
     let mut input = row.iter();
+    let mut accum = vec![0u32; samples];
     for (i, &b) in sample_bits.iter().cycle().take(count).enumerate() {
         let bw = u32::from(b);
         while avail < bw {
@@ -1819,6 +1829,11 @@ fn unpack_bits_row(
         avail -= bw;
         let max = (1u32 << bw) - 1;
         let mut value = ((bit_buf >> avail) as u32) & max;
+        if predictor == 2 {
+            let channel = i % samples;
+            accum[channel] = (accum[channel].wrapping_add(value)) & max;
+            value = accum[channel];
+        }
         if photometric == 0 {
             value = max - value;
         }
@@ -2047,6 +2062,8 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
                 let start = out.len();
                 out.resize(start + count, 0);
                 let max = (1u16 << bits) - 1;
+                let channels = shape.sample_bits.len().max(1);
+                let mut accum = vec![0u16; channels];
                 let mut at = 0usize;
                 for pixel in 0..count {
                     let mut value = 0u16;
@@ -2054,6 +2071,11 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
                         let byte = row.get(at / 8).copied().unwrap_or(0);
                         value = (value << 1) | u16::from((byte >> (7 - (at % 8))) & 1);
                         at += 1;
+                    }
+                    if shape.predictor == 2 {
+                        let channel = pixel % channels;
+                        value = accum[channel].wrapping_add(value) & max;
+                        accum[channel] = value;
                     }
                     out[start + pixel] = if shape.photometric == 0 {
                         (max - value) as u8
@@ -2106,12 +2128,19 @@ fn read_samples(
     let compression = number(ifd, COMPRESSION, 1) as u16;
     let bits = number(ifd, BITS_PER_SAMPLE, 1) as u32;
     let fill_order = number(ifd, FILL_ORDER, 1) as u16;
-    let predictor = number(ifd, PREDICTOR, 1) as u16;
+    let predictor = predictor(ifd);
     if predictor == 3 && !layout.float {
         return Err(image_error(
             "decode",
             path,
             "the floating point predictor over integer samples is not one this reader undoes",
+        ));
+    }
+    if !matches!(predictor, 1 | 2 | 3) {
+        return Err(image_error(
+            "decode",
+            path,
+            "the predictor is not one this reader undoes",
         ));
     }
     let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
@@ -2553,13 +2582,6 @@ fn read_samples(
                 buffer[to..to + len].copy_from_slice(&from[..len]);
             }
             continue;
-        }
-        if predictor != 1 && bits <= 4 {
-            return Err(image_error(
-                "decode",
-                path,
-                "a predictor over a sub-byte page is not one this reader undoes",
-            ));
         }
         let native_order = uniform_bits
             && match (bits, layout.float) {
@@ -3262,7 +3284,7 @@ fn palette_indices(
         ));
     }
     let fill_order = number(ifd, FILL_ORDER, 1) as u16;
-    let predictor = number(ifd, PREDICTOR, 1) as u16;
+    let predictor = predictor(ifd);
     let _ = order;
     let chunks = Chunks::new(ifd, width, height, 1, false, data)?;
     let mut indices = vec![0u16; width as usize * height as usize];
@@ -3724,20 +3746,56 @@ mod tests {
         }
     }
 
-    /// A narrow gray page the pinned decoder cannot read is refused by the probe,
-    /// naming the tag, rather than described and then refused at the decode.
-    ///
-    /// This is the shape every refusal in this file has to take: a probe that
-    /// describes a page the decode will not deliver is the one failure the
-    /// `probe-agreement` check exists to catch.
+    /// A predictor on an uncompressed page is ignored: the strips hold their
+    /// samples as they are. `tiff-gray1-pred.tiff` differs from
+    /// `tiff-gray1.tiff` in that tag alone and stores the same payload.
     #[test]
-    fn a_narrow_gray_page_with_a_predictor_is_refused_by_the_probe() {
-        let error = image_info_at(&fixture("tiff-gray1-pred.tiff"), true, None)
-            .expect_err("a horizontal predictor over a sub-byte page is refused");
-        assert!(
-            error.to_string().contains("predictor"),
-            "the error names the tag: {error}"
+    fn an_uncompressed_predictor_is_ignored() {
+        assert_eq!(
+            read("tiff-gray1-pred.tiff"),
+            read("tiff-gray1.tiff"),
+            "the tag does not change a page stored without a compression"
         );
+        let info = image_info_at(&fixture("tiff-gray1-pred.tiff"), true, None)
+            .expect("the page is read")
+            .expect("the page is taken over");
+        assert_eq!(info.format.name(), "Gray1");
+    }
+
+    /// A compressed sub-byte page still takes its horizontal predictor off,
+    /// modulo the range its samples hold.
+    #[test]
+    fn a_compressed_sub_byte_predictor_is_undone() {
+        // One row of eight one-bit samples, stored as differences modulo two:
+        // `0,1,0,1,1,0,1,0` becomes `0,1,1,1,0,1,1,1` (0x77).
+        let strip = [0x01u8, 0x77, 0x77];
+        let entry_count = 10usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &8u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &2u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 1, &1u16.to_le_bytes()[..]),
+            (COMPRESSION, 3, 1, &32773u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &1u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &1u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &2u32.to_le_bytes()[..]),
+            (PREDICTOR, 3, 1, &2u16.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format.name(), "Gray1");
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(buffer, [0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0]);
     }
 
     /// The picture one fixture decodes to, in one buffer. A decode hands over
