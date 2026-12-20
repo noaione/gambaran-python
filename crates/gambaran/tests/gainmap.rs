@@ -1,3 +1,4 @@
+#![cfg(all(feature = "jpeg", feature = "avif", feature = "heif", feature = "jxl"))]
 use std::{
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},

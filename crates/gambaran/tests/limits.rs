@@ -157,6 +157,7 @@ fn build_png(width: u32, height: u32, mode: PngMode, samples: &[u8]) -> Vec<u8> 
 }
 
 #[test]
+#[cfg(feature = "png")]
 fn truncated_png() {
     for mode in [PngMode::Rgb, PngMode::Gray, PngMode::Palette] {
         let (width, height) = (300u32, 400u32);
@@ -210,6 +211,7 @@ fn truncated_png() {
 }
 
 #[test]
+#[cfg(feature = "png")]
 fn max_pixels() {
     let data = build_png(30, 40, PngMode::Rgb, &noise(30 * 40 * 3, 2));
     let image = open(
@@ -297,6 +299,12 @@ impl Rows {
 }
 
 #[test]
+#[cfg(all(
+    feature = "farbfeld",
+    feature = "pnm",
+    feature = "bmp",
+    feature = "tga"
+))]
 fn truncated_raw() {
     for name in RAW {
         let data = std::fs::read(fixture(name)).expect("the fixture is read");

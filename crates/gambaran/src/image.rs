@@ -680,6 +680,7 @@ impl Image {
             return Err(ImgSeqError::new("frame index out of range"));
         }
         match &self.origin {
+            #[cfg(feature = "tiff")]
             Some(origin) if self.converted.is_none() && origin.segment.info.extra.pages > 0 => {
                 let info = gambaran_kerangka::formats::tiff::page_info(
                     &origin.segment.info,

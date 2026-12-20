@@ -8,8 +8,56 @@ rust-version.workspace = true
 license.workspace = true
 description = "Fast image loading, processing and colour management in Rust"
 
+[features]
+default = [
+    "avif",
+    "bmp",
+    "dds",
+    "exr",
+    "farbfeld",
+    "gif",
+    "hdr",
+    "heif",
+    "icns",
+    "ico",
+    "jls",
+    "jp2",
+    "jpeg",
+    "jxl",
+    "jxr",
+    "pfm",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+]
+avif = ["gambaran-kerangka/avif"]
+bmp = ["gambaran-kerangka/bmp"]
+dds = ["gambaran-kerangka/dds"]
+exr = ["gambaran-kerangka/exr"]
+farbfeld = ["gambaran-kerangka/farbfeld"]
+gif = ["gambaran-kerangka/gif"]
+hdr = ["gambaran-kerangka/hdr"]
+heif = ["gambaran-kerangka/heif"]
+icns = ["gambaran-kerangka/icns"]
+ico = ["gambaran-kerangka/ico"]
+jls = ["gambaran-kerangka/jls"]
+jp2 = ["gambaran-kerangka/jp2"]
+jpeg = ["gambaran-kerangka/jpeg"]
+jxl = ["gambaran-kerangka/jxl"]
+jxr = ["gambaran-kerangka/jxr"]
+pfm = ["gambaran-kerangka/pfm"]
+png = ["gambaran-kerangka/png"]
+pnm = ["gambaran-kerangka/pnm"]
+qoi = ["gambaran-kerangka/qoi"]
+tga = ["gambaran-kerangka/tga"]
+tiff = ["gambaran-kerangka/tiff"]
+webp = ["gambaran-kerangka/webp"]
+
 [dependencies]
 gambaran-dasar = { path = "../gambaran-dasar", version = "0.0.3" }
-gambaran-kerangka = { path = "../gambaran-kerangka", version = "0.0.3" }
+gambaran-kerangka = { path = "../gambaran-kerangka", version = "0.0.3", default-features = false }
 gambaran-operasi = { path = "../gambaran-operasi", version = "0.0.3" }
 moxcms.workspace = true

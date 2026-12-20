@@ -196,6 +196,7 @@ fn png_rgb(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(feature = "png")]
 fn whole_picture_against_imagemagick() {
     use std::process::Command;
 

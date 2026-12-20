@@ -1,3 +1,27 @@
+#![cfg(all(
+    feature = "avif",
+    feature = "bmp",
+    feature = "dds",
+    feature = "exr",
+    feature = "farbfeld",
+    feature = "gif",
+    feature = "hdr",
+    feature = "heif",
+    feature = "icns",
+    feature = "ico",
+    feature = "jls",
+    feature = "jp2",
+    feature = "jpeg",
+    feature = "jxl",
+    feature = "jxr",
+    feature = "pfm",
+    feature = "png",
+    feature = "pnm",
+    feature = "qoi",
+    feature = "tga",
+    feature = "tiff",
+    feature = "webp"
+))]
 use std::{
     fs,
     num::NonZeroUsize,

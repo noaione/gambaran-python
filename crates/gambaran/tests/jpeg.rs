@@ -1,3 +1,4 @@
+#![cfg(feature = "jpeg")]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

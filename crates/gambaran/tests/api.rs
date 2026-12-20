@@ -23,6 +23,7 @@ fn one_thread() -> NonZeroUsize {
 }
 
 #[test]
+#[cfg(all(feature = "png", feature = "hdr"))]
 fn opens_converts_resizes_and_tonemaps() {
     let path = fixture("cicp-rgb8.png");
     let image = open(

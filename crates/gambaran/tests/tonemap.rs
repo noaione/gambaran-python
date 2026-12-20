@@ -336,6 +336,7 @@ fn wide_gamut_is_converted() {
 }
 
 #[test]
+#[cfg(all(feature = "avif", feature = "heif", feature = "jxl"))]
 fn files_that_say_they_are_pq() {
     for name in ["pq.avif", "pq.heic", "pq.jxl"] {
         let image = open_fixture(name);
@@ -436,6 +437,7 @@ fn pq_png(value: u8) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(feature = "png")]
 fn png_states_pq_and_its_light_level() {
     let value = (pq(100.0) * 255.0).round_ties_even() as u8;
     let image = open_bytes(&pq_png(value));

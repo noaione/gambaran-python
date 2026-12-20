@@ -1630,6 +1630,7 @@ fn embed_background_and_negative_offsets() {
 }
 
 #[test]
+#[cfg(all(feature = "gif", feature = "png"))]
 fn edits_keep_the_file_metadata() {
     let animation = open_fixture("animation.gif");
     assert!(animation.n_frames() > 1);
@@ -1913,6 +1914,7 @@ fn quantize_with_alpha_and_refusals() {
 }
 
 #[test]
+#[cfg(feature = "png")]
 fn palette_bit_depth_is_the_files() {
     for bits in [1u8, 2, 4, 8] {
         let opened = open_bytes(palette_png(bits, 8, 8));
@@ -1974,6 +1976,7 @@ fn convert_with_weights() {
 }
 
 #[test]
+#[cfg(feature = "tiff")]
 fn with_planes_changes_only_the_samples() {
     for name in [
         "tiff-ycbcr-420.tiff",
@@ -1996,6 +1999,7 @@ fn with_planes_changes_only_the_samples() {
 }
 
 #[test]
+#[cfg(all(feature = "png", feature = "bmp"))]
 fn with_planes_keeps_metadata_and_palette() {
     for (name, exif, dpi, icc) in [
         ("orientation-6.png", true, false, false),
@@ -2036,6 +2040,7 @@ fn with_planes_keeps_metadata_and_palette() {
 }
 
 #[test]
+#[cfg(feature = "tiff")]
 fn with_palette_changes_only_the_colours() {
     let source = open_fixture("tiff-palette-1bit.tiff");
     let (_, palette) = handles(&source);

@@ -1,3 +1,4 @@
+#![cfg(all(feature = "jpeg", feature = "jp2", feature = "webp"))]
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
