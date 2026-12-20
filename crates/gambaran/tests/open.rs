@@ -52,7 +52,6 @@ const REFUSED: &[&str] = &[
     "avif-broken-alpha.avif",
     "avif-no-picture.avif",
     "dib-not-a-dib.dib",
-    "heic-av1.heic",
     "heic-yuv400p14.heic",
     "heic-yuv400p16.heic",
     "heic-yuv420p14.heic",
