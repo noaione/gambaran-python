@@ -46,6 +46,7 @@ use crate::{
 
 mod codecs;
 mod fax;
+mod lab;
 mod lzw;
 
 const IMAGE_WIDTH: u16 = 256;
@@ -73,6 +74,12 @@ const TILE_BYTE_COUNTS: u16 = 325;
 const EXTRA_SAMPLES: u16 = 338;
 const SAMPLE_FORMAT: u16 = 339;
 const JPEG_TABLES: u16 = 347;
+const JPEG_INTERCHANGE_FORMAT: u16 = 513;
+const JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 514;
+const JPEG_RESTART_INTERVAL: u16 = 515;
+const JPEG_Q_TABLES: u16 = 519;
+const JPEG_DC_TABLES: u16 = 520;
+const JPEG_AC_TABLES: u16 = 521;
 const YCBCR_COEFFICIENTS: u16 = 529;
 const YCBCR_SUBSAMPLING: u16 = 530;
 const YCBCR_POSITIONING: u16 = 531;
@@ -81,6 +88,7 @@ const ICC_PROFILE: u16 = 34675;
 
 const OLD_JPEG: u16 = 6;
 const MODERN_JPEG: u16 = 7;
+const CCITT_RLEW: u16 = 32771;
 const JPEG2000: u16 = 34712;
 const LERC: u16 = 34887;
 const WEBP: u16 = 50001;
@@ -116,6 +124,28 @@ struct Layout {
     /// The colour description a ycbcr page's coefficients and reference levels
     /// state, which is what `_Matrix` and `_Range` come from.
     cicp: Option<Cicp>,
+    /// L*a*b* photometric code (8 = CIE, 9 = ICC, 10 = ITU) when converting to sRGB.
+    lab: Option<u16>,
+    /// Per-sample bit widths (expanded to `samples` entries).
+    bits_per_sample: Vec<u8>,
+    /// Stored width in bits for uniform non-byte-aligned or wide float samples
+    /// (`3 | 5 | 6 | 7`, `9..=15`, `24`, `64`).
+    wide_bits: Option<u8>,
+}
+
+/// Expands `BitsPerSample` to `samples` entries (repeating the last value, as
+/// libtiff allows).
+fn sample_bits(ifd: &Ifd, samples: usize) -> Vec<u8> {
+    let raw = numbers(ifd, BITS_PER_SAMPLE);
+    if raw.is_empty() {
+        return vec![1; samples.max(1)];
+    }
+    let last = *raw.last().unwrap();
+    raw.into_iter()
+        .chain(std::iter::repeat(last))
+        .take(samples.max(1))
+        .map(|b| u8::try_from(b).unwrap_or(0))
+        .collect()
 }
 
 /// Whether this module reads `path`.
@@ -144,6 +174,7 @@ const COMPRESSIONS: &[u16] = &[
     OLD_JPEG,
     MODERN_JPEG,
     8,
+    CCITT_RLEW,
     32773,
     32946,
     JPEG2000,
@@ -236,7 +267,7 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
                 ),
             ));
         }
-        2..=4 if bits != 1 || samples != 1 => {
+        2..=4 | CCITT_RLEW if bits != 1 || samples != 1 => {
             return Err(image_error(
                 action,
                 path,
@@ -250,6 +281,7 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     match photometric {
         3 => return layout_palette(ifd, path, action),
         6 => return layout_ycbcr(ifd, path, action),
+        8..=10 => return layout_lab(ifd, photometric, path, action),
         0 | 1 => {
             // The two sample case comes first: `BitsPerSample` is a two value
             // tag there, and `layout_gray` reads it as a single one.
@@ -263,6 +295,49 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         _ => {}
     }
     layout_general(ifd, path, action)
+}
+
+/// The layout of a CIE / ICC / ITU L*a*b* page, converted to sRGB.
+fn layout_lab(ifd: &Ifd, photometric: u16, path: &Path, action: &str) -> Result<Layout> {
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 3) as u16;
+    if !matches!(samples, 3 | 4) {
+        return Err(image_error(
+            action,
+            path,
+            format!("a lab page of {samples} samples is not one this reader decodes"),
+        ));
+    }
+    let bits_vec = sample_bits(ifd, usize::from(samples));
+    let bits = bits_vec[0];
+    if !matches!(bits, 8 | 16) || bits_vec.iter().any(|&b| b != bits) {
+        return Err(image_error(
+            action,
+            path,
+            format!("a lab page of {bits_vec:?} bits is not one this reader decodes"),
+        ));
+    }
+    let (color_type, source, sample_bytes) = match (samples, bits) {
+        (3, 8) => (ColorType::Rgb8, SourceColorType::Rgb8, 1),
+        (4, 8) => (ColorType::Rgba8, SourceColorType::Rgba8, 1),
+        (3, 16) => (ColorType::Rgb16, SourceColorType::Rgb16, 2),
+        _ => (ColorType::Rgba16, SourceColorType::Rgba16, 2),
+    };
+    Ok(Layout {
+        channels: usize::from(samples),
+        sample_bytes,
+        color_type,
+        source,
+        float: false,
+        signed: false,
+        separated: false,
+        palette: None,
+        narrow: None,
+        ycbcr: None,
+        cicp: None,
+        lab: Some(photometric),
+        bits_per_sample: bits_vec,
+        wide_bits: None,
+    })
 }
 
 /// The layout of a gray page whose second sample is alpha.
@@ -291,10 +366,15 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
     // `SampleFormat` defaults to unsigned when the file states none. A half
     // float is widened to `f32` exactly; a signed sample has no gray and alpha
     // mode, so the probe refuses it.
-    let (color_type, source, sample_bytes) = match (bits.as_slice(), sample_format) {
-        ([8, 8], 1) => (ColorType::La8, SourceColorType::La8, 1),
-        ([16, 16], 1) => (ColorType::La16, SourceColorType::La16, 2),
-        ([16, 16], 3) | ([32, 32], 3) => (ColorType::La32F, SourceColorType::La32F, 4),
+    let (color_type, source, sample_bytes, wide_bits) = match (bits.as_slice(), sample_format) {
+        ([8, 8], 1) => (ColorType::La8, SourceColorType::La8, 1, None),
+        ([16, 16], 1) => (ColorType::La16, SourceColorType::La16, 2, None),
+        ([b @ 9..=15, b2], 1) if *b == *b2 => {
+            (ColorType::La16, SourceColorType::La16, 2, Some(*b as u8))
+        }
+        ([16, 16], 3) | ([32, 32], 3) => (ColorType::La32F, SourceColorType::La32F, 4, None),
+        ([24, 24], 3) => (ColorType::La32F, SourceColorType::La32F, 4, Some(24)),
+        ([64, 64], 3) => (ColorType::La32F, SourceColorType::La32F, 4, Some(64)),
         ([8, 8] | [16, 16] | [32, 32], 2) => {
             return Err(image_error(
                 action,
@@ -323,6 +403,9 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
         narrow: None,
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: bits.into_iter().map(|b| b as u8).collect(),
+        wide_bits,
     }))
 }
 
@@ -369,6 +452,9 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
         narrow: Some(bits as u8),
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: vec![bits as u8],
+        wide_bits: None,
     }))
 }
 
@@ -413,6 +499,9 @@ fn layout_palette(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         narrow: None,
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: vec![bits],
+        wide_bits: None,
     })
 }
 
@@ -487,7 +576,10 @@ fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
             }
         }
     };
-    if !matches!(subsampling, (1, 1) | (2, 1) | (2, 2)) {
+    if !matches!(
+        subsampling,
+        (1, 1) | (1, 2) | (1, 4) | (2, 1) | (2, 2) | (4, 1) | (4, 2) | (4, 4)
+    ) {
         return Err(image_error(
             action,
             path,
@@ -500,16 +592,14 @@ fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     let width = number(ifd, IMAGE_WIDTH, 0) as u32;
     let height = number(ifd, IMAGE_LENGTH, 0) as u32;
     let (across, down) = (u32::from(subsampling.0), u32::from(subsampling.1));
-    if !width.is_multiple_of(across) || !height.is_multiple_of(down) {
-        return Err(image_error(
-            action,
-            path,
-            format!(
-                "a ycbcr page of {width}x{height} is not a whole number of {across}x{down} units"
-            ),
-        ));
-    }
-    let cicp = ycbcr_cicp(ifd, path, action)?;
+    let native_sampling = matches!(subsampling, (1, 1) | (2, 1) | (2, 2))
+        && width.is_multiple_of(across)
+        && height.is_multiple_of(down);
+    let cicp = if native_sampling {
+        ycbcr_cicp(ifd, path, action)?
+    } else {
+        None
+    };
     // A page whose coefficients cannot be named is converted here, and that
     // conversion is the coefficients applied to a full range byte. A page that
     // leaves headroom would need a rescaling this reader has no reference for,
@@ -542,6 +632,9 @@ fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         narrow: None,
         ycbcr: Some(subsampling),
         cicp,
+        lab: None,
+        bits_per_sample: vec![8; 3],
+        wide_bits: None,
     })
 }
 
@@ -618,8 +711,10 @@ fn near(value: f64, named: f64) -> bool {
 
 /// The layout of a page whose photometric is a colour model.
 fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
-    let bits = number(ifd, BITS_PER_SAMPLE, 1) as u16;
     let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
+    let bits_vec = sample_bits(ifd, usize::from(samples));
+    let bits = u16::from(bits_vec[0]);
+    let uniform = bits_vec.iter().all(|&b| u16::from(b) == bits);
     let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
     let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
     let float = sample_format == 3;
@@ -647,8 +742,8 @@ fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
             gray_layout(bits, float, signed, path, action)
         }
         2 => match samples {
-            3 => rgb_layout(bits, float, path, action),
-            4 => rgba_layout(bits, float, path, action),
+            3 => rgb_layout(&bits_vec, uniform, bits, float, path, action),
+            4 => rgba_layout(&bits_vec, uniform, bits, float, path, action),
             _ => Err(image_error(
                 action,
                 path,
@@ -673,15 +768,18 @@ fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
 }
 
 fn gray_layout(bits: u16, float: bool, signed: bool, path: &Path, action: &str) -> Result<Layout> {
-    let (color_type, source, sample_bytes) = match (bits, float, signed) {
-        (8, false, false) => (ColorType::L8, SourceColorType::L8, 1),
-        (16, false, false) => (ColorType::L16, SourceColorType::L16, 2),
-        (16, false, true) => (ColorType::L16S, SourceColorType::L16S, 2),
-        (32, false, false) => (ColorType::L32, SourceColorType::L32, 4),
-        (32, false, true) => (ColorType::L32S, SourceColorType::L32S, 4),
+    let (color_type, source, sample_bytes, wide_bits) = match (bits, float, signed) {
+        (3 | 5 | 6 | 7, false, false) => (ColorType::L8, SourceColorType::L8, 1, Some(bits as u8)),
+        (8, false, false) => (ColorType::L8, SourceColorType::L8, 1, None),
+        (9..=15, false, false) => (ColorType::L16, SourceColorType::L16, 2, Some(bits as u8)),
+        (16, false, false) => (ColorType::L16, SourceColorType::L16, 2, None),
+        (16, false, true) => (ColorType::L16S, SourceColorType::L16S, 2, None),
+        (32, false, false) => (ColorType::L32, SourceColorType::L32, 4, None),
+        (32, false, true) => (ColorType::L32S, SourceColorType::L32S, 4, None),
         // A half float is widened, and a float gray page carries the label the
         // old adapter gave it.
-        (16, true, false) | (32, true, false) => (ColorType::L32F, SourceColorType::L16, 4),
+        (16, true, false) | (32, true, false) => (ColorType::L32F, SourceColorType::L16, 4, None),
+        (24 | 64, true, false) => (ColorType::L32F, SourceColorType::L16, 4, Some(bits as u8)),
         _ => {
             return Err(image_error(
                 action,
@@ -702,15 +800,63 @@ fn gray_layout(bits: u16, float: bool, signed: bool, path: &Path, action: &str) 
         narrow: None,
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: vec![bits as u8],
+        wide_bits,
     })
 }
 
-fn rgb_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layout> {
-    let (color_type, source, sample_bytes) = match (bits, float) {
-        (8, false) => (ColorType::Rgb8, SourceColorType::Rgb8, 1),
-        (16, false) => (ColorType::Rgb16, SourceColorType::Rgb16, 2),
-        (32, false) => (ColorType::Rgb32, SourceColorType::Rgb32, 4),
-        (16, true) | (32, true) => (ColorType::Rgb32F, SourceColorType::Rgb32F, 4),
+fn rgb_layout(
+    bits_vec: &[u8],
+    uniform: bool,
+    bits: u16,
+    float: bool,
+    path: &Path,
+    action: &str,
+) -> Result<Layout> {
+    if !uniform {
+        if !float && bits_vec.iter().all(|&b| (1..=8).contains(&b)) {
+            return Ok(Layout {
+                channels: 3,
+                sample_bytes: 1,
+                color_type: ColorType::Rgb8,
+                source: SourceColorType::Rgb8,
+                float: false,
+                signed: false,
+                separated: false,
+                palette: None,
+                narrow: None,
+                ycbcr: None,
+                cicp: None,
+                lab: None,
+                bits_per_sample: bits_vec.to_vec(),
+                wide_bits: None,
+            });
+        }
+        return Err(image_error(
+            action,
+            path,
+            format!("an rgb page of {bits_vec:?} bits is not one this reader decodes"),
+        ));
+    }
+    let (color_type, source, sample_bytes, wide_bits) = match (bits, float) {
+        (1..=7, false) => (ColorType::Rgb8, SourceColorType::Rgb8, 1, Some(bits as u8)),
+        (8, false) => (ColorType::Rgb8, SourceColorType::Rgb8, 1, None),
+        (9..=15, false) => (
+            ColorType::Rgb16,
+            SourceColorType::Rgb16,
+            2,
+            Some(bits as u8),
+        ),
+        (16, false) => (ColorType::Rgb16, SourceColorType::Rgb16, 2, None),
+        (32, false) => (ColorType::Rgb32, SourceColorType::Rgb32, 4, None),
+        (16, true) | (32, true) => (ColorType::Rgb32F, SourceColorType::Rgb32F, 4, None),
+        (24 | 64, true) => (
+            ColorType::Rgb32F,
+            SourceColorType::Rgb32F,
+            4,
+            Some(bits as u8),
+        ),
         _ => {
             return Err(image_error(
                 action,
@@ -731,15 +877,68 @@ fn rgb_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layou
         narrow: None,
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: bits_vec.to_vec(),
+        wide_bits,
     })
 }
 
-fn rgba_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layout> {
-    let (color_type, source, sample_bytes) = match (bits, float) {
-        (8, false) => (ColorType::Rgba8, SourceColorType::Rgba8, 1),
-        (16, false) => (ColorType::Rgba16, SourceColorType::Rgba16, 2),
-        (32, false) => (ColorType::Rgba32, SourceColorType::Rgba32, 4),
-        (16, true) | (32, true) => (ColorType::Rgba32F, SourceColorType::Rgba32F, 4),
+fn rgba_layout(
+    bits_vec: &[u8],
+    uniform: bool,
+    bits: u16,
+    float: bool,
+    path: &Path,
+    action: &str,
+) -> Result<Layout> {
+    if !uniform {
+        if !float && bits_vec.iter().all(|&b| (1..=8).contains(&b)) {
+            return Ok(Layout {
+                channels: 4,
+                sample_bytes: 1,
+                color_type: ColorType::Rgba8,
+                source: SourceColorType::Rgba8,
+                float: false,
+                signed: false,
+                separated: false,
+                palette: None,
+                narrow: None,
+                ycbcr: None,
+                cicp: None,
+                lab: None,
+                bits_per_sample: bits_vec.to_vec(),
+                wide_bits: None,
+            });
+        }
+        return Err(image_error(
+            action,
+            path,
+            format!("an rgba page of {bits_vec:?} bits is not one this reader decodes"),
+        ));
+    }
+    let (color_type, source, sample_bytes, wide_bits) = match (bits, float) {
+        (1..=7, false) => (
+            ColorType::Rgba8,
+            SourceColorType::Rgba8,
+            1,
+            Some(bits as u8),
+        ),
+        (8, false) => (ColorType::Rgba8, SourceColorType::Rgba8, 1, None),
+        (9..=15, false) => (
+            ColorType::Rgba16,
+            SourceColorType::Rgba16,
+            2,
+            Some(bits as u8),
+        ),
+        (16, false) => (ColorType::Rgba16, SourceColorType::Rgba16, 2, None),
+        (32, false) => (ColorType::Rgba32, SourceColorType::Rgba32, 4, None),
+        (16, true) | (32, true) => (ColorType::Rgba32F, SourceColorType::Rgba32F, 4, None),
+        (24 | 64, true) => (
+            ColorType::Rgba32F,
+            SourceColorType::Rgba32F,
+            4,
+            Some(bits as u8),
+        ),
         _ => {
             return Err(image_error(
                 action,
@@ -760,6 +959,9 @@ fn rgba_layout(bits: u16, float: bool, path: &Path, action: &str) -> Result<Layo
         narrow: None,
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: bits_vec.to_vec(),
+        wide_bits,
     })
 }
 
@@ -787,6 +989,9 @@ fn cmyk_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
         narrow: None,
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: vec![bits as u8; 4],
+        wide_bits: None,
     })
 }
 
@@ -814,6 +1019,9 @@ fn cmyka_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
         narrow: None,
         ycbcr: None,
         cicp: None,
+        lab: None,
+        bits_per_sample: vec![bits as u8; 5],
+        wide_bits: None,
     })
 }
 
@@ -845,9 +1053,14 @@ fn format(layout: &Layout) -> PixelFormat {
         (ColorType::Rgb32 | ColorType::Rgba32, _) => PixelFormat::Rgb32,
         _ => PixelFormat::Rgb32F,
     };
-    match layout.palette {
-        Some(bits) => base.at_depth(palette_depth(bits)),
-        None => base,
+    if let Some(bits) = layout.palette {
+        base.at_depth(palette_depth(bits))
+    } else if let Some(bits) = layout.wide_bits
+        && (9..=15).contains(&bits)
+    {
+        base.at_depth(u32::from(bits))
+    } else {
+        base
     }
 }
 
@@ -1177,12 +1390,15 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     } else {
         read_samples(&ifd, &data, reader.order(), &layout, label, width, height)?
     };
+    let is_wide_int = layout
+        .wide_bits
+        .is_some_and(|bits| (9..=15).contains(&bits));
     if planes > 1 {
         // A frame is written from either planes or one interleaved buffer. The
         // planes are already one per channel, so a three channel file is handed
         // over with the reader's own stride: the frame writer takes each plane
         // out of the buffer where it already is.
-        if layout.channels == 3 && !layout.separated {
+        if layout.channels == 3 && !layout.separated && layout.lab.is_none() && !is_wide_int {
             let in_place = planes_in_place(&buffer, &layout, stride, height)
                 .map_err(|error| image_error("decode", label, error))?;
             return Ok(DecodedImage {
@@ -1208,6 +1424,10 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         }
         buffer = interleave(&buffer, &layout, stride)
             .map_err(|error| image_error("decode", label, error))?;
+    }
+    if let Some(photometric) = layout.lab {
+        let bits = u16::from(layout.bits_per_sample[0]);
+        lab::convert_in_place(&mut buffer, photometric, layout.channels, bits);
     }
     // Associated alpha has the colour multiplied into it already, and every
     // image here carries the two apart.
@@ -1262,9 +1482,42 @@ struct Chunks {
 }
 
 impl Chunks {
-    fn new(ifd: &Ifd, width: u32, height: u32, samples: usize, planar: bool) -> Result<Self> {
+    fn new(
+        ifd: &Ifd,
+        width: u32,
+        height: u32,
+        samples: usize,
+        planar: bool,
+        file_data: &[u8],
+    ) -> Result<Self> {
+        let compression = number(ifd, COMPRESSION, 1) as u16;
+        if compression == OLD_JPEG {
+            let offset = number(ifd, JPEG_INTERCHANGE_FORMAT, 0);
+            let length = number(ifd, JPEG_INTERCHANGE_FORMAT_LENGTH, 0);
+            if offset != 0
+                && file_data
+                    .get(offset as usize..offset as usize + 2)
+                    .is_some_and(|magic| magic == [0xff, 0xd8])
+            {
+                let count = if length > 0 {
+                    length.min(file_data.len().saturating_sub(offset as usize) as u64)
+                } else {
+                    file_data.len().saturating_sub(offset as usize) as u64
+                };
+                return Ok(Self {
+                    offsets: vec![offset],
+                    counts: vec![count],
+                    tiled: false,
+                    chunk_width: width,
+                    chunk_height: height,
+                    across: 1,
+                    down: 1,
+                    height,
+                });
+            }
+        }
         let tiled = ifd.get(TILE_OFFSETS).is_some();
-        let (offsets, counts, chunk_width, chunk_height) = if tiled {
+        let (offsets, mut counts, chunk_width, chunk_height) = if tiled {
             (
                 numbers(ifd, TILE_OFFSETS),
                 numbers(ifd, TILE_BYTE_COUNTS),
@@ -1300,14 +1553,33 @@ impl Chunks {
         let expected = u64::from(across) * u64::from(down) * planes as u64;
         let expected = usize::try_from(expected)
             .map_err(|_| ImgSeqError::new("the page states more chunks than fit in memory"))?;
-        if offsets.len() < expected || counts.len() < expected {
+        if offsets.len() < expected {
             return Err(ImgSeqError::new(
                 "the page lists fewer chunks than it needs",
             ));
         }
+        let offsets = offsets[..expected].to_vec();
+        counts.resize(expected, 0);
+        let file_len = file_data.len() as u64;
+        for i in 0..expected {
+            let offset = offsets[i];
+            if offset == 0 {
+                // Sparse chunk: zero-filled by the reader.
+                counts[i] = 0;
+            } else if counts[i] == 0 {
+                let next = offsets[i + 1..]
+                    .iter()
+                    .copied()
+                    .find(|&next| next > offset)
+                    .unwrap_or(file_len);
+                counts[i] = next
+                    .saturating_sub(offset)
+                    .min(file_len.saturating_sub(offset));
+            }
+        }
         Ok(Self {
-            offsets: offsets[..expected].to_vec(),
-            counts: counts[..expected].to_vec(),
+            offsets,
+            counts,
             tiled,
             chunk_width,
             chunk_height,
@@ -1315,6 +1587,10 @@ impl Chunks {
             down,
             height,
         })
+    }
+
+    fn is_sparse(&self, index: usize) -> bool {
+        self.offsets[index] == 0 && self.counts[index] == 0
     }
 
     fn len(&self) -> usize {
@@ -1356,6 +1632,14 @@ fn chunk_bytes<'a>(data: &'a [u8], chunks: &Chunks, index: usize, path: &Path) -
 fn row_bytes(chunk_width: u32, samples: usize, bits: u32) -> Result<usize> {
     let bits = u64::from(chunk_width) * samples as u64 * u64::from(bits);
     usize::try_from(bits.div_ceil(8))
+        .map_err(|_| ImgSeqError::new("a chunk row is larger than this platform can count"))
+}
+
+/// The bytes one row occupies when samples may have different bit widths.
+fn row_bytes_for(chunk_width: u32, sample_bits: &[u8]) -> Result<usize> {
+    let pixel_bits: u64 = sample_bits.iter().map(|&b| u64::from(b)).sum();
+    let total = u64::from(chunk_width) * pixel_bits;
+    usize::try_from(total.div_ceil(8))
         .map_err(|_| ImgSeqError::new("a chunk row is larger than this platform can count"))
 }
 
@@ -1405,7 +1689,7 @@ impl<'a> ChunkDecoder<'a> {
             return Ok(Cow::Borrowed(&slice[..limit]));
         }
         let mut unpacked = vec![0u8; limit];
-        let written = if matches!(self.compression, 2..=4) {
+        let written = if matches!(self.compression, 2..=4 | CCITT_RLEW) {
             state
                 .unfax_bits(
                     self.compression,
@@ -1436,9 +1720,10 @@ impl<'a> ChunkDecoder<'a> {
 }
 
 /// The shape one chunk's samples have, as the directory and the layout state.
-struct SampleShape {
+struct SampleShape<'a> {
     row_bytes: usize,
     bits: u32,
+    sample_bits: &'a [u8],
     float: bool,
     signed: bool,
     narrow: Option<u8>,
@@ -1450,11 +1735,127 @@ struct SampleShape {
     out_bytes: usize,
 }
 
+/// Converts a 24-bit TIFF float (1 sign, 7 exponent, 16 mantissa) to `f32`.
+#[inline]
+fn f24_to_f32(bits: u32) -> f32 {
+    let magnitude = bits & 0x7f_ffff;
+    let sign = (bits >> 23 & 1) << 31;
+    let value = if magnitude >= (0x7f << 16) {
+        f32::from_bits(0x7f80_0000 | (magnitude << 7))
+    } else {
+        // Bias difference: 127 - 63 = 64.
+        f32::from_bits(magnitude << 7) * f32::from_bits((127 + 64) << 23)
+    };
+    f32::from_bits(value.to_bits() | sign)
+}
+
+/// Scales an integer in `0..=max` to `0..=255` with nearest rounding.
+#[inline]
+fn scale_to_u8(value: u32, bits: u8) -> u8 {
+    let max = (1u32 << bits) - 1;
+    ((value * 255 + max / 2) / max) as u8
+}
+
+/// Reads MSB-first packed bit samples into `out` as 8-bit scaled or 16-bit
+/// left-aligned values.
+fn unpack_bits_row(
+    row: &[u8],
+    sample_bits: &[u8],
+    count: usize,
+    out_bytes: usize,
+    photometric: u16,
+    predictor: u16,
+    out: &mut Vec<u8>,
+) {
+    let uniform = sample_bits.iter().all(|&b| b == sample_bits[0]);
+    let samples = sample_bits.len();
+    if out_bytes == 2 && uniform {
+        let bits = u32::from(sample_bits[0]);
+        let max = (1u32 << bits) - 1;
+        let shift = 16 - bits;
+        let start = out.len();
+        out.resize(start + count * 2, 0);
+        let mut acc = vec![0u32; samples];
+        for i in 0..count {
+            let bit = i * bits as usize;
+            let byte = bit >> 3;
+            let word = if let Some(slice) = row.get(byte..byte + 4) {
+                u32::from_be_bytes(slice.try_into().unwrap())
+            } else {
+                let mut buf = [0u8; 4];
+                if let Some(rest) = row.get(byte..) {
+                    buf[..rest.len()].copy_from_slice(rest);
+                }
+                u32::from_be_bytes(buf)
+            };
+            let mut value = (word << (bit & 7)) >> (32 - bits);
+            if predictor == 2 {
+                let ch = i % samples;
+                acc[ch] = (acc[ch].wrapping_add(value)) & max;
+                value = acc[ch];
+            }
+            if photometric == 0 {
+                value = max - value;
+            }
+            // Left-align in the 16-bit word: `write_decoded_planes` shifts right by `16 - bits`.
+            let aligned = (value << shift) as u16;
+            let slot = start + i * 2;
+            out[slot..slot + 2].copy_from_slice(&aligned.to_ne_bytes());
+        }
+        return;
+    }
+
+    let start = out.len();
+    out.resize(start + count, 0);
+    let mut bit_buf = 0u64;
+    let mut avail = 0u32;
+    let mut input = row.iter();
+    for (i, &b) in sample_bits.iter().cycle().take(count).enumerate() {
+        let bw = u32::from(b);
+        while avail < bw {
+            bit_buf = (bit_buf << 8) | u64::from(*input.next().unwrap_or(&0));
+            avail += 8;
+        }
+        avail -= bw;
+        let max = (1u32 << bw) - 1;
+        let mut value = ((bit_buf >> avail) as u32) & max;
+        if photometric == 0 {
+            value = max - value;
+        }
+        out[start + i] = scale_to_u8(value, b);
+    }
+}
+
 /// Expands and byte-swaps one chunk's samples into the bytes a frame holds.
 fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len() / shape.out_bytes.max(1) * shape.out_bytes);
     let count = shape.chunk_width as usize * shape.chunk_samples;
+    let uniform = shape.sample_bits.iter().all(|&b| b == shape.sample_bits[0]);
     for row in raw.chunks_exact(shape.row_bytes) {
+        if !shape.float && !uniform {
+            unpack_bits_row(
+                row,
+                shape.sample_bits,
+                count,
+                shape.out_bytes,
+                shape.photometric,
+                shape.predictor,
+                &mut out,
+            );
+            continue;
+        }
+        if !shape.float && matches!(shape.bits, 3 | 5 | 6 | 7 | 9..=15) {
+            unpack_bits_row(
+                row,
+                shape.sample_bits,
+                count,
+                shape.out_bytes,
+                shape.photometric,
+                shape.predictor,
+                &mut out,
+            );
+            continue;
+        }
         match (shape.bits, shape.float) {
             (8, false) => {
                 let start = out.len();
@@ -1518,7 +1919,59 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
                     } else {
                         u16::from_be_bytes(*source)
                     };
-                    *target = f16::from_bits(value).to_f32().to_ne_bytes();
+                    let mut v = f16::from_bits(value).to_f32();
+                    if shape.photometric == 0 {
+                        v = 1.0 - v;
+                    }
+                    *target = v.to_ne_bytes();
+                }
+            }
+            (24, true) => {
+                let order_little = shape.predictor != 3 && shape.little;
+                let start = out.len();
+                out.resize(start + count * 4, 0);
+                for (target, source) in out[start..]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row[..count * 3].as_chunks::<3>().0)
+                {
+                    let bits = if order_little {
+                        u32::from_le_bytes([source[0], source[1], source[2], 0])
+                    } else {
+                        u32::from_be_bytes([0, source[0], source[1], source[2]])
+                    };
+                    let mut v = f24_to_f32(bits);
+                    if shape.photometric == 0 {
+                        v = 1.0 - v;
+                    }
+                    *target = v.to_ne_bytes();
+                }
+            }
+            (64, true) => {
+                let order_little = if shape.predictor == 3 {
+                    cfg!(target_endian = "little")
+                } else {
+                    shape.little
+                };
+                let start = out.len();
+                out.resize(start + count * 4, 0);
+                for (target, source) in out[start..]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row[..count * 8].as_chunks::<8>().0)
+                {
+                    let value = if order_little {
+                        f64::from_le_bytes(*source)
+                    } else {
+                        f64::from_be_bytes(*source)
+                    };
+                    let mut v = value as f32;
+                    if shape.photometric == 0 {
+                        v = 1.0 - v;
+                    }
+                    *target = v.to_ne_bytes();
                 }
             }
             (32, false) => {
@@ -1592,10 +2045,10 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
             (1 | 2 | 4, false) => {
                 let bits = shape.narrow.unwrap_or(shape.bits as u8);
                 let start = out.len();
-                out.resize(start + shape.chunk_width as usize, 0);
+                out.resize(start + count, 0);
                 let max = (1u16 << bits) - 1;
                 let mut at = 0usize;
-                for pixel in 0..shape.chunk_width as usize {
+                for pixel in 0..count {
                     let mut value = 0u16;
                     for _ in 0..bits {
                         let byte = row.get(at / 8).copied().unwrap_or(0);
@@ -1663,7 +2116,7 @@ fn read_samples(
     }
     let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
     let little = order == ByteOrder::LittleEndian;
-    let chunks = Chunks::new(ifd, width, height, samples, planar)?;
+    let chunks = Chunks::new(ifd, width, height, samples, planar, data)?;
     let chunk_samples = if planar { 1 } else { samples };
     let out_bytes = layout.sample_bytes;
     let pixels = width as usize * height as usize;
@@ -1672,6 +2125,10 @@ fn read_samples(
     let stride = if planar { plane_bytes } else { 0 };
     let mut buffer = vec![0u8; plane_bytes * samples];
     let t4_options = number(ifd, T4_OPTIONS, 0) as u32;
+    let uniform_bits = layout
+        .bits_per_sample
+        .iter()
+        .all(|&b| b == layout.bits_per_sample[0]);
     let decoder = ChunkDecoder {
         data,
         chunks: &chunks,
@@ -1683,7 +2140,8 @@ fn read_samples(
 
     // Full-width strips write into disjoint slices of `buffer`, so bands can
     // decode directly in place and across threads with zero extra copies.
-    let direct_byte_aligned = !chunks.tiled
+    let direct_byte_aligned = uniform_bits
+        && !chunks.tiled
         && chunks.chunk_width == width
         && matches!(compression, 1 | 5 | 8 | 32773 | 32946 | 34925 | 50000)
         && ((bits == 8 && !layout.float)
@@ -1695,11 +2153,12 @@ fn read_samples(
         && !planar
         && samples == 1
         && bits == 1
-        && matches!(compression, 2..=4);
+        && matches!(compression, 2..=4 | CCITT_RLEW);
     let direct_jpeg = !chunks.tiled
         && chunks.chunk_width == width
         && !planar
         && bits == 8
+        && uniform_bits
         && matches!(compression, OLD_JPEG | MODERN_JPEG);
 
     if direct_byte_aligned || direct_fax || direct_jpeg {
@@ -1725,15 +2184,31 @@ fn read_samples(
             }
         }
         let sample_size = (bits / 8) as usize;
-        let tables = if direct_jpeg {
-            ifd.get(JPEG_TABLES).and_then(Value::as_bytes)
+        let old_tables = if direct_jpeg && compression == OLD_JPEG {
+            assemble_old_jpeg_tables(ifd, data, path)?
         } else {
             None
+        };
+        let tables = if direct_jpeg {
+            ifd.get(JPEG_TABLES)
+                .and_then(Value::as_bytes)
+                .or(old_tables.as_deref())
+        } else {
+            None
+        };
+        let old_subsampling = if direct_jpeg && compression == OLD_JPEG {
+            old_jpeg_subsampling(ifd)
+        } else {
+            (1, 1)
         };
         let work_one =
             |index: usize, dest: &mut [u8], state: &mut codecs::DecompressState| -> Result<()> {
                 let (_, _, _, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
                 debug_assert_eq!(stored_rows, used_rows);
+                if chunks.is_sparse(index) {
+                    dest.fill(0);
+                    return Ok(());
+                }
                 let source = chunk_bytes(data, &chunks, index, path)?;
                 if direct_fax {
                     let (white, black) = if photometric == 0 {
@@ -1759,6 +2234,8 @@ fn read_samples(
                 if direct_jpeg {
                     if jpeg_raster_into(
                         tables,
+                        compression == OLD_JPEG,
+                        old_subsampling,
                         source,
                         photometric,
                         chunk_width,
@@ -1771,7 +2248,16 @@ fn read_samples(
                         return Ok(());
                     }
                     // Strip dimensions differed from JPEG frame: fall back to buffered decode.
-                    let raster = jpeg_raster(ifd, source, photometric, path)?;
+                    let raster = jpeg_raster(
+                        ifd,
+                        data,
+                        source,
+                        photometric,
+                        chunk_width,
+                        used_rows,
+                        samples,
+                        path,
+                    )?;
                     if raster.channels != samples
                         || raster.sample_bytes != out_bytes
                         || raster.width < chunk_width
@@ -1859,6 +2345,9 @@ fn read_samples(
 
     for index in 0..chunks.len() {
         let (plane, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
+        if chunks.is_sparse(index) {
+            continue;
+        }
         let used_columns = chunk_width.min(width - x0);
         if compression == LERC {
             if fill_order != 1 || predictor != 1 {
@@ -1926,7 +2415,16 @@ fn read_samples(
             }
             let skip = chunk_bytes(data, &chunks, index, path)?;
             let raster = match compression {
-                OLD_JPEG | MODERN_JPEG => jpeg_raster(ifd, skip, photometric, path)?,
+                OLD_JPEG | MODERN_JPEG => jpeg_raster(
+                    ifd,
+                    data,
+                    skip,
+                    photometric,
+                    chunk_width,
+                    stored_rows,
+                    samples,
+                    path,
+                )?,
                 JPEG2000 => jpeg2000_raster(skip, samples, bits, layout.float, path)?,
                 _ => {
                     let (strip_width, strip_height, pixels) = crate::formats::webp::decode_packed(
@@ -1969,7 +2467,16 @@ fn read_samples(
             continue;
         }
 
-        let bytes = row_bytes(chunk_width, chunk_samples, bits)?;
+        let chunk_bits: &[u8] = if planar {
+            &layout.bits_per_sample[plane..=plane]
+        } else {
+            &layout.bits_per_sample
+        };
+        let bytes = if uniform_bits {
+            row_bytes(chunk_width, chunk_samples, bits)?
+        } else {
+            row_bytes_for(chunk_width, chunk_bits)?
+        };
         let limit = bytes.checked_mul(stored_rows as usize).ok_or_else(|| {
             image_error(
                 "decode",
@@ -1978,14 +2485,9 @@ fn read_samples(
             )
         })?;
         let mut raw = decoder.decode(&mut state, index, limit, chunk_width, stored_rows)?;
-        if predictor != 1 {
-            if bits <= 4 {
-                return Err(image_error(
-                    "decode",
-                    path,
-                    "a predictor over a sub-byte page is not one this reader undoes",
-                ));
-            }
+        let byte_aligned_pred = (uniform_bits && matches!(bits, 8 | 16 | 32 | 64))
+            || (layout.float && uniform_bits && bits == 24);
+        if predictor != 1 && byte_aligned_pred {
             let size = (bits / 8) as usize;
             let native_bytes = predictor == 3;
             for row in raw.to_mut().chunks_exact_mut(bytes) {
@@ -2016,6 +2518,7 @@ fn read_samples(
                         &SampleShape {
                             row_bytes: bytes,
                             bits,
+                            sample_bits: chunk_bits,
                             float: layout.float,
                             signed: layout.signed,
                             narrow: layout.narrow,
@@ -2051,35 +2554,45 @@ fn read_samples(
             }
             continue;
         }
-        let native_order = match (bits, layout.float) {
-            (16, false) => little == cfg!(target_endian = "little"),
-            (32, true) => little == cfg!(target_endian = "little"),
-            _ => false,
-        };
+        if predictor != 1 && bits <= 4 {
+            return Err(image_error(
+                "decode",
+                path,
+                "a predictor over a sub-byte page is not one this reader undoes",
+            ));
+        }
+        let native_order = uniform_bits
+            && match (bits, layout.float) {
+                (16, false) => little == cfg!(target_endian = "little"),
+                (32, true) => little == cfg!(target_endian = "little"),
+                _ => false,
+            };
         let raw = raw.as_ref();
-        let converted: Cow<'_, [u8]> = if photometric != 0 && (bits == 8 || native_order) {
-            Cow::Borrowed(raw)
-        } else {
-            Cow::Owned(
-                convert_samples(
-                    raw,
-                    &SampleShape {
-                        row_bytes: bytes,
-                        bits,
-                        float: layout.float,
-                        signed: layout.signed,
-                        narrow: layout.narrow,
-                        photometric,
-                        predictor,
-                        little,
-                        chunk_width,
-                        chunk_samples,
-                        out_bytes,
-                    },
+        let converted: Cow<'_, [u8]> =
+            if photometric != 0 && ((bits == 8 && uniform_bits) || native_order) {
+                Cow::Borrowed(raw)
+            } else {
+                Cow::Owned(
+                    convert_samples(
+                        raw,
+                        &SampleShape {
+                            row_bytes: bytes,
+                            bits,
+                            sample_bits: chunk_bits,
+                            float: layout.float,
+                            signed: layout.signed,
+                            narrow: layout.narrow,
+                            photometric,
+                            predictor,
+                            little,
+                            chunk_width,
+                            chunk_samples,
+                            out_bytes,
+                        },
+                    )
+                    .map_err(|error| image_error("decode", path, error))?,
                 )
-                .map_err(|error| image_error("decode", path, error))?,
-            )
-        };
+            };
         let source_row = chunk_width as usize * chunk_samples * out_bytes;
         let target_row = if planar {
             width as usize * out_bytes
@@ -2251,11 +2764,102 @@ fn lerc_native(
     Ok(out)
 }
 
+fn old_jpeg_subsampling(ifd: &Ifd) -> (u8, u8) {
+    match numbers(ifd, YCBCR_SUBSAMPLING).as_slice() {
+        [h @ 1..=4, v @ 1..=4, ..] => (*h as u8, *v as u8),
+        _ => (2, 2),
+    }
+}
+
+/// Builds SOI + DQT + DHT + DRI segments from TIFF 6.0 OldJPEG table tags.
+fn assemble_old_jpeg_tables(ifd: &Ifd, file_data: &[u8], path: &Path) -> Result<Option<Vec<u8>>> {
+    let q_offsets = numbers(ifd, JPEG_Q_TABLES);
+    if q_offsets.is_empty() {
+        return Ok(None);
+    }
+    let mut out = vec![0xff, 0xd8];
+    for (i, &offset) in q_offsets.iter().take(4).enumerate() {
+        let start = usize::try_from(offset)
+            .map_err(|_| image_error("decode", path, "an old jpeg table offset overflows"))?;
+        let table = file_data.get(start..start + 64).ok_or_else(|| {
+            image_error(
+                "decode",
+                path,
+                "an old jpeg quantization table is cut short",
+            )
+        })?;
+        out.extend_from_slice(&[0xff, 0xdb, 0, 67, i as u8]);
+        out.extend_from_slice(table);
+    }
+    for (class, tag) in [(0u8, JPEG_DC_TABLES), (1u8, JPEG_AC_TABLES)] {
+        for (i, &offset) in numbers(ifd, tag).iter().take(4).enumerate() {
+            let start = usize::try_from(offset)
+                .map_err(|_| image_error("decode", path, "an old jpeg table offset overflows"))?;
+            let lengths = file_data.get(start..start + 16).ok_or_else(|| {
+                image_error("decode", path, "an old jpeg huffman table is cut short")
+            })?;
+            let codes: usize = lengths.iter().map(|&v| usize::from(v)).sum();
+            if codes > 256 {
+                return Err(image_error(
+                    "decode",
+                    path,
+                    "an old jpeg huffman table is too large",
+                ));
+            }
+            let table = file_data.get(start..start + 16 + codes).ok_or_else(|| {
+                image_error("decode", path, "an old jpeg huffman table is cut short")
+            })?;
+            out.extend_from_slice(&[0xff, 0xc4]);
+            out.extend_from_slice(&(3 + table.len() as u16).to_be_bytes());
+            out.push((class << 4) | i as u8);
+            out.extend_from_slice(table);
+        }
+    }
+    let restart = number(ifd, JPEG_RESTART_INTERVAL, 0) as u16;
+    if restart != 0 {
+        out.extend_from_slice(&[0xff, 0xdd, 0, 4]);
+        out.extend_from_slice(&restart.to_be_bytes());
+    }
+    Ok(Some(out))
+}
+
+fn write_old_jpeg_frame(
+    width: u32,
+    height: u32,
+    samples: usize,
+    subsampling: (u8, u8),
+    out: &mut Vec<u8>,
+) {
+    let s = samples as u8;
+    let sof_len = 8 + 3 * u16::from(s);
+    out.extend_from_slice(&[0xff, 0xc0]);
+    out.extend_from_slice(&sof_len.to_be_bytes());
+    out.push(8);
+    out.extend_from_slice(&(height as u16).to_be_bytes());
+    out.extend_from_slice(&(width as u16).to_be_bytes());
+    out.push(s);
+    let (h, v) = subsampling;
+    for i in 0..s {
+        let samp = if i == 0 && s == 3 { (h << 4) | v } else { 0x11 };
+        out.extend_from_slice(&[i + 1, samp, i]);
+    }
+    let sos_len = 6 + 2 * u16::from(s);
+    out.extend_from_slice(&[0xff, 0xda]);
+    out.extend_from_slice(&sos_len.to_be_bytes());
+    out.push(s);
+    for i in 0..s {
+        out.extend_from_slice(&[i + 1, (i << 4) | i]);
+    }
+    out.extend_from_slice(&[0, 63, 0]);
+}
+
 /// Decodes one jpeg strip directly into `dest` when dimensions match.
 /// Returns `Ok(false)` if the JPEG frame is larger/smaller than `(width, height)`.
 #[allow(clippy::too_many_arguments)]
 fn jpeg_raster_into(
     tables: Option<&[u8]>,
+    old_jpeg: bool,
+    old_subsampling: (u8, u8),
     strip: &[u8],
     photometric: u16,
     width: u32,
@@ -2269,11 +2873,18 @@ fn jpeg_raster_into(
     use zune_jpeg::JpegDecoder;
 
     let data: &[u8] = match tables {
-        Some(tables) if tables.len() >= 2 && strip.len() >= 2 => {
+        Some(tables) if tables.len() >= 2 => {
             scratch.clear();
-            scratch.reserve(tables.len() - 2 + strip.len() - 2);
-            scratch.extend_from_slice(&tables[..tables.len() - 2]);
-            scratch.extend_from_slice(&strip[2..]);
+            let body = tables.strip_suffix(&[0xff, 0xd9]).unwrap_or(tables);
+            scratch.extend_from_slice(body);
+            if let Some(rest) = strip.strip_prefix(&[0xff, 0xd8]) {
+                scratch.extend_from_slice(rest);
+            } else {
+                if old_jpeg {
+                    write_old_jpeg_frame(width, height, samples, old_subsampling, scratch);
+                }
+                scratch.extend_from_slice(strip);
+            }
             scratch.as_slice()
         }
         _ => strip,
@@ -2306,18 +2917,49 @@ fn jpeg_raster_into(
 }
 
 /// Decodes one jpeg strip into interleaved samples.
-fn jpeg_raster(ifd: &Ifd, strip: &[u8], photometric: u16, path: &Path) -> Result<Raster> {
+#[allow(clippy::too_many_arguments)]
+fn jpeg_raster(
+    ifd: &Ifd,
+    file_data: &[u8],
+    strip: &[u8],
+    photometric: u16,
+    width: u32,
+    height: u32,
+    samples: usize,
+    path: &Path,
+) -> Result<Raster> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     use zune_jpeg::JpegDecoder;
 
-    let tables = ifd.get(JPEG_TABLES).and_then(Value::as_bytes);
+    let is_old = number(ifd, COMPRESSION, 1) as u16 == OLD_JPEG;
+    let old_tables = if is_old && ifd.get(JPEG_TABLES).is_none() {
+        assemble_old_jpeg_tables(ifd, file_data, path)?
+    } else {
+        None
+    };
+    let tables = ifd
+        .get(JPEG_TABLES)
+        .and_then(Value::as_bytes)
+        .or(old_tables.as_deref());
     let data = match tables {
-        // The tables end with EOI and the strip starts with SOI; either one
-        // confuses a decoder that sees both, so one of each is dropped.
-        Some(tables) if tables.len() >= 2 && strip.len() >= 2 => {
-            let mut joined = Vec::with_capacity(tables.len() - 2 + strip.len() - 2);
-            joined.extend_from_slice(&tables[..tables.len() - 2]);
-            joined.extend_from_slice(&strip[2..]);
+        Some(tables) if tables.len() >= 2 => {
+            let body = tables.strip_suffix(&[0xff, 0xd9]).unwrap_or(tables);
+            let mut joined = Vec::with_capacity(body.len() + strip.len() + 64);
+            joined.extend_from_slice(body);
+            if let Some(rest) = strip.strip_prefix(&[0xff, 0xd8]) {
+                joined.extend_from_slice(rest);
+            } else {
+                if is_old {
+                    write_old_jpeg_frame(
+                        width,
+                        height,
+                        samples,
+                        old_jpeg_subsampling(ifd),
+                        &mut joined,
+                    );
+                }
+                joined.extend_from_slice(strip);
+            }
             joined
         }
         _ => strip.to_vec(),
@@ -2458,20 +3100,20 @@ fn ycbcr_planes(
     vert: u8,
 ) -> Result<Vec<Vec<u8>>> {
     let compression = number(ifd, COMPRESSION, 1) as u16;
-    let chunks = Chunks::new(ifd, width, height, 3, false)?;
+    let chunks = Chunks::new(ifd, width, height, 3, false, data)?;
     let (across, down) = (usize::from(horiz), usize::from(vert));
-    let chroma_width = width as usize / across;
-    let chroma_height = height as usize / down;
+    let chroma_width = (width as usize).div_ceil(across);
+    let chroma_height = (height as usize).div_ceil(down);
     let mut luma = vec![0u8; width as usize * height as usize];
     let mut blue = vec![0u8; chroma_width * chroma_height];
     let mut red = vec![0u8; chroma_width * chroma_height];
 
     if matches!(compression, OLD_JPEG | MODERN_JPEG) {
         for index in 0..chunks.len() {
-            let (_, x0, y0, _, used_rows, chunk_width) = chunks.chunk(index);
+            let (_, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
             let used_columns = chunk_width.min(width - x0);
             let strip = chunk_bytes(data, &chunks, index, path)?;
-            let raster = jpeg_raster(ifd, strip, 6, path)?;
+            let raster = jpeg_raster(ifd, data, strip, 6, chunk_width, stored_rows, 3, path)?;
             if raster.channels != 3 || raster.width < used_columns || raster.height < used_rows {
                 return Err(image_error(
                     "decode",
@@ -2516,26 +3158,11 @@ fn ycbcr_planes(
     };
     for index in 0..chunks.len() {
         let (_, x0, y0, stored_rows, _, chunk_width) = chunks.chunk(index);
-        if !(chunk_width as usize).is_multiple_of(across) {
-            return Err(image_error(
-                "decode",
-                path,
-                "the chunks do not hold whole chroma units",
-            ));
+        if chunks.is_sparse(index) {
+            continue;
         }
-        let unit_columns = (chunk_width as usize) / across;
-        let unit_rows = if chunks.tiled {
-            if !(stored_rows as usize).is_multiple_of(down) {
-                return Err(image_error(
-                    "decode",
-                    path,
-                    "the chunks do not hold whole chroma units",
-                ));
-            }
-            stored_rows as usize / down
-        } else {
-            (stored_rows as usize).div_ceil(down)
-        };
+        let unit_columns = (chunk_width as usize).div_ceil(across);
+        let unit_rows = (stored_rows as usize).div_ceil(down);
         let row_bytes = unit_columns * unit;
         let limit = row_bytes * unit_rows;
         let raw = decoder.decode(&mut state, index, limit, chunk_width, stored_rows)?;
@@ -2543,7 +3170,10 @@ fn ycbcr_planes(
         // unit rows needs no per-sample bounds checks, which is the common
         // TIFF-FX case. The three legal samplings are unrolled so the inner
         // loop writes bytes rather than copying one- or two-byte slices.
-        let full_width = x0 == 0 && chunk_width == width;
+        let full_width = x0 == 0
+            && chunk_width == width
+            && (chunk_width as usize).is_multiple_of(across)
+            && matches!((across, down), (1, 1) | (2, 1) | (2, 2));
         let full_height = y0 as usize + unit_rows * down <= height as usize;
         if full_width && full_height {
             let width = width as usize;
@@ -2634,7 +3264,7 @@ fn palette_indices(
     let fill_order = number(ifd, FILL_ORDER, 1) as u16;
     let predictor = number(ifd, PREDICTOR, 1) as u16;
     let _ = order;
-    let chunks = Chunks::new(ifd, width, height, 1, false)?;
+    let chunks = Chunks::new(ifd, width, height, 1, false, data)?;
     let mut indices = vec![0u16; width as usize * height as usize];
     let decoder = ChunkDecoder {
         data,
@@ -2721,7 +3351,8 @@ fn palette_indexed(
     }
     let depth = palette_depth(bits);
     let sample_bytes = if depth == 8 { 1 } else { 2 };
-    let shift = 16 - depth;
+    let in_low_byte = sample_bytes == 1 && colour_map.iter().all(|&v| v < 256);
+    let shift = if in_low_byte { 0 } else { 16 - depth };
     let format = if sample_bytes == 1 {
         PaletteFormat::Rgb8
     } else {
@@ -2767,7 +3398,8 @@ fn palette_buffer(
     }
     let depth = palette_depth(bits);
     let sample_bytes = if depth == 8 { 1 } else { 2 };
-    let shift = 16 - depth;
+    let in_low_byte = sample_bytes == 1 && colour_map.iter().all(|&v| v < 256);
+    let shift = if in_low_byte { 0 } else { 16 - depth };
     let mut out = Vec::with_capacity(indices.len() * 3 * sample_bytes);
     for index in &indices {
         let index = usize::from(*index);
@@ -3606,6 +4238,9 @@ mod tests {
             narrow: None,
             ycbcr: None,
             cicp: None,
+            lab: None,
+            bits_per_sample: vec![8; 4],
+            wide_bits: None,
         };
         assert!(inks_to_channels(&[0; 7], &layout).is_err());
         assert!(
@@ -3630,6 +4265,9 @@ mod tests {
             narrow: None,
             ycbcr: None,
             cicp: None,
+            lab: None,
+            bits_per_sample: vec![8; 3],
+            wide_bits: None,
         };
         // Two pixels, three channels, held as three planes of two samples.
         let planes = [10u8, 11, 20, 21, 30, 31];
@@ -3969,5 +4607,297 @@ mod tests {
                 .flat_map(i32::to_ne_bytes)
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn build_tiff_le(entries: &[(u16, u16, u32, &[u8])], payload: &[u8]) -> Vec<u8> {
+        let mut sorted: Vec<_> = entries.to_vec();
+        sorted.sort_by_key(|&(tag, _, _, _)| tag);
+        let ifd_offset = 8u32;
+        let ifd_size = 2 + sorted.len() * 12 + 4;
+        let mut extra = Vec::new();
+        let data_base = ifd_offset as usize + ifd_size;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&ifd_offset.to_le_bytes());
+        out.extend_from_slice(&(sorted.len() as u16).to_le_bytes());
+        for (tag, ty, count, value) in sorted {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            if value.len() <= 4 {
+                let mut inline = [0u8; 4];
+                inline[..value.len()].copy_from_slice(value);
+                out.extend_from_slice(&inline);
+            } else {
+                let off = (data_base + extra.len()) as u32;
+                out.extend_from_slice(&off.to_le_bytes());
+                extra.extend_from_slice(value);
+            }
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&extra);
+        // Align payload offsets passed in by caller using a fixed helper below.
+        let _ = payload;
+        out
+    }
+
+    fn decode_bytes_tiff(bytes: Vec<u8>) -> (ImageInfo, DecodedImage) {
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        let info = crate::decoder::probe_source(Source::from_bytes(arc), false, false)
+            .expect("tiff probes");
+        let decoded = crate::decoder::decode(&info, Demand::ALL).expect("tiff decodes");
+        (info, decoded)
+    }
+
+    #[test]
+    fn wide_12bit_gray_round_trips_through_raster() {
+        // Two pixels packed MSB-first into 3 bytes: 0x123 (291), 0xFED (4077).
+        let strip = [0x12u8, 0x3f, 0xed];
+        let mut entries: Vec<(u16, u16, u32, [u8; 4])> = vec![
+            (IMAGE_WIDTH, 4, 1, 2u32.to_le_bytes()),
+            (IMAGE_LENGTH, 4, 1, 1u32.to_le_bytes()),
+            (BITS_PER_SAMPLE, 3, 1, [12, 0, 0, 0]),
+            (COMPRESSION, 3, 1, [1, 0, 0, 0]),
+            (PHOTOMETRIC, 3, 1, [1, 0, 0, 0]),
+            (SAMPLES_PER_PIXEL, 3, 1, [1, 0, 0, 0]),
+            (ROWS_PER_STRIP, 4, 1, 1u32.to_le_bytes()),
+            (STRIP_BYTE_COUNTS, 4, 1, (strip.len() as u32).to_le_bytes()),
+        ];
+        let offset = (8 + 2 + (entries.len() + 1) * 12 + 4) as u32;
+        entries.push((STRIP_OFFSETS, 4, 1, offset.to_le_bytes()));
+        let refs: Vec<_> = entries
+            .iter()
+            .map(|(t, ty, c, v)| (*t, *ty, *c, &v[..]))
+            .collect();
+        let mut bytes = build_tiff_le(&refs, &[]);
+        bytes.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(bytes);
+        assert_eq!(info.format, PixelFormat::Gray12);
+        let raster =
+            gambaran_dasar::raster::Raster::from_decoded(decoded, None, None).expect("raster");
+        assert_eq!(raster.bit_depth, 12);
+        let vals: Vec<u16> = raster
+            .data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_ne_bytes(*b))
+            .collect();
+        assert_eq!(vals, [0x123, 0xfed]);
+    }
+
+    #[test]
+    fn rgb565_heterogeneous_bits_scale_to_rgb8() {
+        // One pixel: R=31 (5b), G=0 (6b), B=31 (5b) -> 0b11111_000000_11111 = 0xF81F.
+        let strip = [0xf8u8, 0x1f];
+        let bps: Vec<u8> = [5u16, 6, 5]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut tiff = Vec::new();
+        let w = 2u32;
+        let offset = (8 + 2 + 9 * 12 + 4 + bps.len()) as u32;
+        let strip_off = offset.to_le_bytes();
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &1u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 3, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &w.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &3u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &strip_off[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        tiff.extend_from_slice(&build_tiff_le(&entries, &[]));
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { color_type, buffer } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(color_type, ColorType::Rgb8);
+        assert_eq!(buffer, [255, 0, 255]);
+    }
+
+    #[test]
+    fn float64_and_f24_gray_decode_to_f32() {
+        let mut strip = Vec::new();
+        strip.extend_from_slice(&0.25f64.to_le_bytes());
+        strip.extend_from_slice(&0.75f64.to_le_bytes());
+        let offset = (8 + 2 + 9 * 12 + 4) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 1, &64u16.to_le_bytes()[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &1u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &1u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &offset.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+            (SAMPLE_FORMAT, 3, 1, &3u16.to_le_bytes()[..]),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        // Recompute strip offset since we have 10 entries.
+        let fixed_off = tiff.len() as u32;
+        let off_pos = 8 + 2 + 5 * 12 + 8; // STRIP_OFFSETS (273) sorted index 5
+        tiff[off_pos..off_pos + 4].copy_from_slice(&fixed_off.to_le_bytes());
+        tiff.extend_from_slice(&strip);
+        let (_, decoded) = decode_bytes_tiff(tiff);
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        let vals: Vec<f32> = buffer
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect();
+        assert_eq!(vals, [0.25, 0.75]);
+
+        // f24 bit conversion check for 0.0, 1.0, -0.5.
+        assert_eq!(f24_to_f32(0), 0.0);
+        assert_eq!(f24_to_f32(0x3f_0000), 1.0);
+        assert_eq!(f24_to_f32(0xbe_0000), -0.5);
+    }
+
+    #[test]
+    fn sparse_strip_and_missing_byte_counts_decode() {
+        let strip0 = [10u8, 20, 30, 40];
+        let strip2 = [50u8, 60, 70, 80];
+        let mut tiff = Vec::new();
+        let entry_count = 8usize;
+        let offsets_pos = 8 + 2 + entry_count * 12 + 4;
+        let payload_start = (offsets_pos + 12) as u32;
+        let off_bytes: Vec<u8> = [payload_start, 0u32, payload_start + strip0.len() as u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        // Deliberately omit STRIP_BYTE_COUNTS to exercise missing-counts inference.
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &4u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &3u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 1, &8u16.to_le_bytes()[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &1u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &1u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 3, &off_bytes[..]),
+        ];
+        tiff.extend_from_slice(&build_tiff_le(&entries, &[]));
+        tiff.extend_from_slice(&strip0);
+        tiff.extend_from_slice(&strip2);
+        let (_, decoded) = decode_bytes_tiff(tiff);
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(buffer, [10, 20, 30, 40, 0, 0, 0, 0, 50, 60, 70, 80]);
+    }
+
+    #[test]
+    fn cie_lab_8bit_converts_to_srgb() {
+        // White (L=255, a=0, b=0) and Black (L=0, a=0, b=0).
+        let strip = [255u8, 0, 0, 0, 0, 0];
+        let bps: Vec<u8> = [8u16, 8, 8]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let entry_count = 9usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 3, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &8u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &3u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(buffer, [255, 255, 255, 0, 0, 0]);
+    }
+
+    #[test]
+    fn odd_ycbcr_2x2_converts_to_rgb8() {
+        // 3x3 image with 2x2 subsampling = 2x2 units of 6 bytes each.
+        let mut strip = Vec::new();
+        for _ in 0..4 {
+            strip.extend_from_slice(&[128, 128, 128, 128, 128, 128]);
+        }
+        let bps: Vec<u8> = [8u16, 8, 8]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let entry_count = 9usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &3u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &3u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 3, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &6u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &3u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &3u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(buffer.len(), 3 * 3 * 3);
+        assert!(buffer.iter().all(|&v| v == 128));
+    }
+
+    #[test]
+    fn multithreaded_and_single_threaded_match_exactly() {
+        let info = image_info_at(&fixture("tiff-deflate.tiff"), false, None)
+            .expect("probes")
+            .expect("tiff");
+        let one = gambaran_dasar::threads::with(std::num::NonZeroUsize::new(1), || {
+            decode(&info, Demand::ALL).expect("1T")
+        });
+        let four = gambaran_dasar::threads::with(std::num::NonZeroUsize::new(4), || {
+            decode(&info, Demand::ALL).expect("4T")
+        });
+        let (Pixels::Interleaved { buffer: b1, .. }, Pixels::Interleaved { buffer: b4, .. }) =
+            (one.pixels, four.pixels)
+        else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(b1, b4);
     }
 }
