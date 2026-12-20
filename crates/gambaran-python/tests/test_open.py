@@ -34,7 +34,6 @@ REFUSED = {
     "lossy-planes.bin",
     "lossy-rgb.bin",
     "pnm-ascii-comment.pgm",
-    "tiff-graya-noalpha.tiff",
     # Says LZW and is not.
     "tiff-ycbcr-lzw.tiff",
     "tiff-ycbcr-16bit.tiff",

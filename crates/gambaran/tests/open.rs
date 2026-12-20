@@ -42,7 +42,6 @@ const REFUSED: &[&str] = &[
     "lossy-planes.bin",
     "lossy-rgb.bin",
     "pnm-ascii-comment.pgm",
-    "tiff-graya-noalpha.tiff",
     "tiff-ycbcr-lzw.tiff",
     "tiff-ycbcr-16bit.tiff",
     "yuv420p12.y4m",

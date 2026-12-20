@@ -23,7 +23,9 @@
 //!
 //! A gray page whose second sample is alpha is read, at eight, sixteen and
 //! thirty-two bits; the shape is read from the directory rather than from a
-//! colour type, because TIFF has no colour type beyond the tags.
+//! colour type, because TIFF has no colour type beyond the tags. An extra
+//! sample marked unspecified (zero) is dropped, for gray and RGB alike, as
+//! Pillow does.
 //!
 //! The sample count is checked against the header before anything is handed out:
 //! a chunk table that covers fewer pixels than the directory states is an error
@@ -352,15 +354,19 @@ fn layout_lab(ifd: &Ifd, photometric: u16, path: &Path, action: &str) -> Result<
 /// The layout of a gray page whose second sample is alpha.
 ///
 /// The shape is read from the directory rather than from a colour type: two
-/// samples, and an `ExtraSamples` value that says the second one is alpha.
+/// samples, and an `ExtraSamples` value that says the second one is alpha. An
+/// extra sample the directory marks as unspecified is dropped, as Pillow does.
 fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
     let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
     if samples != 2 {
         return Ok(None);
     }
+    let extra = numbers(ifd, EXTRA_SAMPLES);
+    if extra.first() == Some(&0) {
+        return layout_gray_without_extra(ifd, path, action).map(Some);
+    }
     // One is associated alpha and two is unassociated alpha; anything else is an
     // extra sample that is not alpha, and this reader does not guess at one.
-    let extra = numbers(ifd, EXTRA_SAMPLES);
     if !matches!(extra.first(), Some(1 | 2)) {
         return Err(image_error(
             action,
@@ -418,6 +424,30 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
     }))
 }
 
+/// The layout of a two sample gray page whose second sample is unspecified: the
+/// extra sample is dropped, leaving a plain gray page.
+fn layout_gray_without_extra(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
+    let bits = sample_bits(ifd, 2);
+    if bits[0] != bits[1] {
+        return Err(image_error(
+            action,
+            path,
+            format!(
+                "a gray page with an extra sample of {bits:?} bits is not one this reader takes"
+            ),
+        ));
+    }
+    let width = u16::from(bits[0]);
+    let mut layout = if matches!(width, 1 | 2 | 4) {
+        narrow_gray_layout(ifd, width, path, action)?
+    } else {
+        let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
+        gray_layout(width, sample_format == 3, sample_format == 2, path, action)?
+    };
+    layout.bits_per_sample = bits;
+    Ok(layout)
+}
+
 /// The layout of a gray page of one, two or four bits a sample.
 ///
 /// Returns `None` for a page eight bits or wider, which is left to
@@ -435,6 +465,12 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
             format!("a gray page of {samples} samples at {bits} bits is not one this reader reads"),
         ));
     }
+    narrow_gray_layout(ifd, bits, path, action).map(Some)
+}
+
+/// The layout of a gray page wider than a byte but narrower than a sample word,
+/// or one of the packed one, two and four bit widths.
+fn narrow_gray_layout(ifd: &Ifd, bits: u16, path: &Path, action: &str) -> Result<Layout> {
     let predictor = predictor(ifd);
     if !matches!(predictor, 1 | 2) {
         return Err(image_error(
@@ -445,7 +481,7 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
             ),
         ));
     }
-    Ok(Some(Layout {
+    Ok(Layout {
         channels: 1,
         sample_bytes: 1,
         color_type: ColorType::L8,
@@ -464,7 +500,7 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
         lab: None,
         bits_per_sample: vec![bits as u8],
         wide_bits: None,
-    }))
+    })
 }
 
 /// The layout of a palette page, from the two tags that describe it.
@@ -752,6 +788,9 @@ fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         }
         2 => match samples {
             3 => rgb_layout(&bits_vec, uniform, bits, float, path, action),
+            4 if numbers(ifd, EXTRA_SAMPLES).first() == Some(&0) => {
+                rgb_layout(&bits_vec, uniform, bits, float, path, action)
+            }
             4 => rgba_layout(&bits_vec, uniform, bits, float, path, action),
             _ => Err(image_error(
                 action,
@@ -2136,7 +2175,7 @@ fn read_samples(
             "the floating point predictor over integer samples is not one this reader undoes",
         ));
     }
-    if !matches!(predictor, 1 | 2 | 3) {
+    if !matches!(predictor, 1..=3) {
         return Err(image_error(
             "decode",
             path,
@@ -2150,9 +2189,11 @@ fn read_samples(
     let out_bytes = layout.sample_bytes;
     let pixels = width as usize * height as usize;
     let plane_bytes = pixels * out_bytes;
-    let planes = if planar { samples } else { 1 };
+    let kept = layout.channels;
+    let out_samples = if planar { 1 } else { kept };
+    let planes = if planar { kept } else { 1 };
     let stride = if planar { plane_bytes } else { 0 };
-    let mut buffer = vec![0u8; plane_bytes * samples];
+    let mut buffer = vec![0u8; plane_bytes * kept];
     let t4_options = number(ifd, T4_OPTIONS, 0) as u32;
     let uniform_bits = layout
         .bits_per_sample
@@ -2172,6 +2213,7 @@ fn read_samples(
     let direct_byte_aligned = uniform_bits
         && !chunks.tiled
         && chunks.chunk_width == width
+        && chunk_samples == out_samples
         && matches!(compression, 1 | 5 | 8 | 32773 | 32946 | 34925 | 50000)
         && ((bits == 8 && !layout.float)
             || (bits == 16 && !layout.float)
@@ -2186,6 +2228,7 @@ fn read_samples(
     let direct_jpeg = !chunks.tiled
         && chunks.chunk_width == width
         && !planar
+        && chunk_samples == out_samples
         && bits == 8
         && uniform_bits
         && matches!(compression, OLD_JPEG | MODERN_JPEG);
@@ -2374,6 +2417,9 @@ fn read_samples(
 
     for index in 0..chunks.len() {
         let (plane, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
+        if planar && plane >= kept {
+            continue;
+        }
         if chunks.is_sparse(index) {
             continue;
         }
@@ -2418,19 +2464,22 @@ fn read_samples(
                 out_bytes,
             )?;
             let source_row = chunk_width as usize * chunk_samples * out_bytes;
-            let target_row = if planar {
-                width as usize * out_bytes
-            } else {
-                width as usize * samples * out_bytes
-            };
+            let target_row = width as usize * out_samples * out_bytes;
             let target_base = if planar { plane * plane_bytes } else { 0 };
             for row in 0..used_rows as usize {
                 let from = &converted[row * source_row..];
                 let to = target_base
                     + (y0 as usize + row) * target_row
-                    + x0 as usize * chunk_samples * out_bytes;
-                let len = used_columns as usize * chunk_samples * out_bytes;
-                buffer[to..to + len].copy_from_slice(&from[..len]);
+                    + x0 as usize * out_samples * out_bytes;
+                store_row(
+                    &mut buffer,
+                    from,
+                    used_columns as usize,
+                    chunk_samples,
+                    out_samples,
+                    out_bytes,
+                    to,
+                );
             }
             continue;
         }
@@ -2486,12 +2535,19 @@ fn read_samples(
                 ));
             }
             let source_row = raster.width as usize * samples * out_bytes;
-            let target_row = width as usize * samples * out_bytes;
+            let target_row = width as usize * out_samples * out_bytes;
             for row in 0..used_rows as usize {
                 let from = &raster.bytes[row * source_row..];
-                let to = (y0 as usize + row) * target_row + x0 as usize * samples * out_bytes;
-                let len = used_columns as usize * samples * out_bytes;
-                buffer[to..to + len].copy_from_slice(&from[..len]);
+                let to = (y0 as usize + row) * target_row + x0 as usize * out_samples * out_bytes;
+                store_row(
+                    &mut buffer,
+                    from,
+                    used_columns as usize,
+                    samples,
+                    out_samples,
+                    out_bytes,
+                    to,
+                );
             }
             continue;
         }
@@ -2567,19 +2623,22 @@ fn read_samples(
                 )
             };
             let source_row = chunk_width as usize * chunk_samples * out_bytes;
-            let target_row = if planar {
-                width as usize * out_bytes
-            } else {
-                width as usize * samples * out_bytes
-            };
+            let target_row = width as usize * out_samples * out_bytes;
             let target_base = if planar { plane * plane_bytes } else { 0 };
             for row in 0..used_rows as usize {
                 let from = &converted[row * source_row..];
                 let to = target_base
                     + (y0 as usize + row) * target_row
-                    + x0 as usize * chunk_samples * out_bytes;
-                let len = used_columns as usize * chunk_samples * out_bytes;
-                buffer[to..to + len].copy_from_slice(&from[..len]);
+                    + x0 as usize * out_samples * out_bytes;
+                store_row(
+                    &mut buffer,
+                    from,
+                    used_columns as usize,
+                    chunk_samples,
+                    out_samples,
+                    out_bytes,
+                    to,
+                );
             }
             continue;
         }
@@ -2616,19 +2675,22 @@ fn read_samples(
                 )
             };
         let source_row = chunk_width as usize * chunk_samples * out_bytes;
-        let target_row = if planar {
-            width as usize * out_bytes
-        } else {
-            width as usize * samples * out_bytes
-        };
+        let target_row = width as usize * out_samples * out_bytes;
         let target_base = if planar { plane * plane_bytes } else { 0 };
         for row in 0..used_rows as usize {
             let from = &converted[row * source_row..];
             let to = target_base
                 + (y0 as usize + row) * target_row
-                + x0 as usize * chunk_samples * out_bytes;
-            let len = used_columns as usize * chunk_samples * out_bytes;
-            buffer[to..to + len].copy_from_slice(&from[..len]);
+                + x0 as usize * out_samples * out_bytes;
+            store_row(
+                &mut buffer,
+                from,
+                used_columns as usize,
+                chunk_samples,
+                out_samples,
+                out_bytes,
+                to,
+            );
         }
     }
     Ok((buffer, planes, stride))
@@ -3437,6 +3499,31 @@ fn palette_buffer(
     Ok(out)
 }
 
+/// Writes one decoded row into the frame buffer, dropping any samples past the
+/// channels the layout keeps.
+#[allow(clippy::too_many_arguments)]
+fn store_row(
+    buffer: &mut [u8],
+    from: &[u8],
+    columns: usize,
+    from_samples: usize,
+    to_samples: usize,
+    sample_bytes: usize,
+    to: usize,
+) {
+    if from_samples == to_samples {
+        let len = columns * to_samples * sample_bytes;
+        buffer[to..to + len].copy_from_slice(&from[..len]);
+    } else {
+        let keep = to_samples * sample_bytes;
+        for column in 0..columns {
+            let src = column * from_samples * sample_bytes;
+            buffer[to + column * keep..to + (column + 1) * keep]
+                .copy_from_slice(&from[src..src + keep]);
+        }
+    }
+}
+
 /// Reorders plane-major samples into the interleaved order a frame is written
 /// from.
 fn interleave(buffer: &[u8], layout: &Layout, stride: usize) -> Result<Vec<u8>> {
@@ -3906,6 +3993,23 @@ mod tests {
                 ColorType::La32F,
                 SourceColorType::La32F,
             ),
+            // An extra sample marked unspecified is dropped, leaving a plain
+            // gray page.
+            (
+                "tiff-graya-noalpha.tiff",
+                16,
+                8,
+                ColorType::L8,
+                SourceColorType::L8,
+            ),
+            // A predictor over an uncompressed page is ignored.
+            (
+                "tiff-gray1-pred.tiff",
+                16,
+                8,
+                ColorType::L8,
+                SourceColorType::L1,
+            ),
             // Every compression the fixtures carry, which must not change the
             // header's meaning. These are the three that `default-features =
             // false` silently drops.
@@ -4098,11 +4202,18 @@ mod tests {
             );
         }
 
-        // A page of two samples whose extra sample does not say it is alpha is
-        // refused by name rather than guessed at.
-        let error = image_info_at(&fixture("tiff-graya-noalpha.tiff"), true, None)
-            .expect_err("a two sample page with no alpha is refused");
-        assert!(error.to_string().contains("which is not alpha"), "{error}");
+        // A page of two samples whose extra sample is unspecified drops it, as
+        // Pillow does, leaving the gray picture of its one sample twin.
+        let info = image_info_at(&fixture("tiff-graya-noalpha.tiff"), true, None)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .unwrap_or_else(|| panic!("tiff-graya-noalpha.tiff is taken over"));
+        assert_eq!(info.format, PixelFormat::Gray8);
+        assert_eq!(info.color_type, ColorType::L8);
+        assert_eq!(info.original_color_type, SourceColorType::L8);
+        assert_eq!(
+            read("tiff-graya-noalpha.tiff"),
+            read("tiff-graya8-gray.tiff")
+        );
     }
 
     /// A compressed file reads to the same picture as an uncompressed one,
@@ -4782,6 +4893,87 @@ mod tests {
         };
         assert_eq!(color_type, ColorType::Rgb8);
         assert_eq!(buffer, [255, 0, 255]);
+    }
+
+    #[test]
+    fn rgb_extra_samples_tag_zero_drops_the_fourth_sample() {
+        let strip = [10u8, 20, 30, 99, 40, 50, 60, 88];
+        let bps: Vec<u8> = [8u16, 8, 8, 8]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let entry_count = 10usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 4, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &2u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &4u16.to_le_bytes()[..]),
+            (EXTRA_SAMPLES, 3, 1, &0u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { color_type, buffer } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(color_type, ColorType::Rgb8);
+        assert_eq!(buffer, [10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn rgb_extra_samples_tag_zero_drops_the_fourth_sample_planar() {
+        let bps: Vec<u8> = [8u16, 8, 8, 8]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let entry_count = 11usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len() + 32) as u32;
+        let offsets: Vec<u8> = [0, 2, 4, 6]
+            .into_iter()
+            .flat_map(|delta| (payload_start + delta).to_le_bytes())
+            .collect();
+        let counts: Vec<u8> = [2u32; 4].into_iter().flat_map(u32::to_le_bytes).collect();
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 4, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &2u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &4u16.to_le_bytes()[..]),
+            (PLANAR_CONFIGURATION, 3, 1, &2u16.to_le_bytes()[..]),
+            (EXTRA_SAMPLES, 3, 1, &0u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 4, &offsets[..]),
+            (STRIP_BYTE_COUNTS, 4, 4, &counts[..]),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&[10, 40, 20, 50, 30, 60, 99, 88]);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Strided {
+            planes,
+            buffer,
+            plane_stride,
+            ..
+        } = decoded.pixels
+        else {
+            panic!("expected strided");
+        };
+        assert_eq!(planes, 3);
+        assert_eq!(plane_stride, 2);
+        assert_eq!(buffer, [10, 40, 20, 50, 30, 60]);
     }
 
     #[test]
