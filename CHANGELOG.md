@@ -13,6 +13,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `gambaran-operasi` holds the pure raster operations.
 - **Tests:** Rust integration coverage for the API, operations, formats, limits,
   tone mapping and gain maps.
+- **TIFF:** CIE, ICC and ITU L\*a\*b\* (8- and 16-bit, with optional alpha)
+  converted to sRGB; 3/5/6/7-bit gray, 9 to 15-bit gray/RGB/RGBA,
+  heterogeneous `BitsPerSample` such as RGB565, and 24- and 64-bit float
+  samples; old-style LSB LZW, CCITT RLEW (`32771`), raw Deflate without a
+  zlib header, TIFF 6.0 OldJPEG tables and interchange streams, sparse
+  chunks, inferred missing strip/tile byte counts, odd-dimension and extra
+  YCbCr subsamplings (converted to RGB), and 8-bit low-byte `ColorMap`
+  palettes.
 
 ### Changed
 
@@ -24,12 +32,19 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ### Performance
 
 - **OpenEXR:** PIZ decoding is about 1.63x faster than with `exr`.
+- **TIFF:** custom reusable LZW and 13-bit LUT CCITT fax decoders, reusable
+  Deflate state with raw deflate and `zune-inflate` for horizontal-predictor
+  streams, in-place byte-order and predictor passes, direct-into-buffer
+  strip decoding and scoped multithreaded band decoding (faster than
+  `zune-tiff` across single- and multi-threaded reads).
 
 ### Build
 
 - `exr` is replaced by `rusty_exr`; licence notices collect from
   `crates/gambaran-python`.
 - Bump `zune-core`, `zune-jpeg` and `zune-png` to `39938c3`.
+- Drop `hayro-ccitt` (replaced by our own CCITT fax decoder) and depend on
+  `zune-inflate` directly from the pinned `zune-image` revision.
 
 ## [0.0.3] - 2026-12-17
 
