@@ -489,11 +489,9 @@ fn stored_pixels(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
 
 /// Moves the pixels the descriptor's two direction bits ask for.
 ///
-/// Both the flip and the flop work on the **stored** bytes, so the stride is the
-/// stored pixel size. Doing this after an expansion would stride by the wrong
-/// amount and shear the picture.
-fn fix_orientation(header: &Header, pixels: &mut [u8]) {
-    let stride = header.raw_bytes_per_pixel;
+/// `stride` is the stored pixel size in the bytes being moved. The RLE decode
+/// applies the same movement to decoded pixels instead.
+fn orient_pixels(header: &Header, pixels: &mut [u8], stride: usize) {
     let width = header.width as usize;
     let height = header.height as usize;
     let row = width * stride;
@@ -522,69 +520,249 @@ fn fix_orientation(header: &Header, pixels: &mut [u8]) {
     }
 }
 
-/// Expands the stored pixels into the decoded layout.
-fn expand(header: &Header, stored: &[u8]) -> Result<Vec<u8>> {
-    let pixels = header.width as usize * header.height as usize;
-    let channels = header.channels();
-    let mut out = vec![0u8; pixels * channels];
+/// Moves the stored bytes before the indexed-palette path hands them out.
+fn fix_orientation(header: &Header, pixels: &mut [u8]) {
+    orient_pixels(header, pixels, header.raw_bytes_per_pixel);
+}
 
+/// Checks the dimensions and storage sizes once, before a direct decode.
+fn pixel_counts(header: &Header) -> Result<(usize, usize, usize)> {
+    let pixels = (header.width as usize)
+        .checked_mul(header.height as usize)
+        .ok_or_else(|| ImgSeqError::new("the targa is too large"))?;
+    let channels = header.channels();
     if let Some(map) = &header.color_map {
-        // A mapped pixel is its entry, already r,g,b: `ColorMap::expand` does
-        // the exchange the stored order needs.
-        let stride = header.raw_bytes_per_pixel;
-        for (index, chunk) in stored
-            .chunks_exact(stride)
-            .zip(out.chunks_exact_mut(map.entry_channels))
-        {
-            let value = if stride == 1 {
-                u16::from(index[0])
-            } else {
-                u16::from_le_bytes([index[0], index[1]])
-            };
-            map.expand(value as usize, chunk)?;
-        }
-    } else if header.source == SourceColorType::Rgb5x1 {
-        // Fifteen or sixteen bits is five bits a channel, in two bytes.
-        for (source, target) in stored
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<3>().0.iter_mut())
-        {
-            let value = u16::from_le_bytes(*source);
-            target[0] = bmp::expand((value >> 10) & 0b1_1111, 5);
-            target[1] = bmp::expand((value >> 5) & 0b1_1111, 5);
-            target[2] = bmp::expand(value & 0b1_1111, 5);
-        }
-    } else {
-        let stride = header.raw_bytes_per_pixel;
-        if stride != channels {
+        if map.entry_channels != channels {
             return Err(ImgSeqError::new(
-                "the stored pixel size does not match the decoded one",
+                "the colour map entries do not match the decoded layout",
             ));
         }
-        let raw = stored
-            .get(..out.len())
-            .ok_or_else(|| ImgSeqError::new("the pixel data is truncated"))?;
-        out.copy_from_slice(raw);
-        // The exchange the stored order needs is the caller's, because a plain
-        // copy is a `memcpy` plus the swap the compiler already vectorises and
-        // fusing it here measured 20% slower on the bottom-up pages.
+    } else if header.source != SourceColorType::Rgb5x1 && header.raw_bytes_per_pixel != channels {
+        return Err(ImgSeqError::new(
+            "the stored pixel size does not match the decoded one",
+        ));
+    }
+    let stored = pixels
+        .checked_mul(header.raw_bytes_per_pixel)
+        .ok_or_else(|| ImgSeqError::new("the targa is too large"))?;
+    let output = pixels
+        .checked_mul(channels)
+        .ok_or_else(|| ImgSeqError::new("the targa is too large"))?;
+    Ok((pixels, output, stored))
+}
+
+/// Expands one indexed stored pixel into an output pixel.
+fn expand_index(map: &ColorMap, index: &[u8], out: &mut [u8]) -> Result<()> {
+    let value = if index.len() == 1 {
+        u16::from(index[0])
+    } else {
+        u16::from_le_bytes([index[0], index[1]])
+    };
+    map.expand(value as usize, out)
+}
+
+/// Expands a 15 or 16 bit little-endian pixel into three eight bit samples.
+fn expand_555(source: &[u8], target: &mut [u8]) {
+    let value = u16::from_le_bytes([source[0], source[1]]);
+    target[0] = bmp::expand((value >> 10) & 0b1_1111, 5);
+    target[1] = bmp::expand((value >> 5) & 0b1_1111, 5);
+    target[2] = bmp::expand(value & 0b1_1111, 5);
+}
+
+/// Converts one stored row, or one raw RLE packet, into decoded samples.
+fn convert_row(header: &Header, source: &[u8], target: &mut [u8], reverse: bool) -> Result<()> {
+    let channels = header.channels();
+    if let Some(map) = &header.color_map {
+        let stride = header.raw_bytes_per_pixel;
+        if reverse {
+            for (index, pixel) in source
+                .chunks_exact(stride)
+                .rev()
+                .zip(target.chunks_exact_mut(channels))
+            {
+                expand_index(map, index, pixel)?;
+            }
+        } else {
+            for (index, pixel) in source
+                .chunks_exact(stride)
+                .zip(target.chunks_exact_mut(channels))
+            {
+                expand_index(map, index, pixel)?;
+            }
+        }
+        return Ok(());
+    }
+    if header.source == SourceColorType::Rgb5x1 {
+        let (source, _) = source.as_chunks::<2>();
+        let (target, _) = target.as_chunks_mut::<3>();
+        if reverse {
+            for (source, target) in source.iter().rev().zip(target.iter_mut()) {
+                expand_555(source, target);
+            }
+        } else {
+            for (source, target) in source.iter().zip(target.iter_mut()) {
+                expand_555(source, target);
+            }
+        }
+        return Ok(());
+    }
+    match channels {
+        1 => {
+            if reverse {
+                let (source, _) = source.as_chunks::<1>();
+                let (target, _) = target.as_chunks_mut::<1>();
+                for (source, target) in source.iter().rev().zip(target.iter_mut()) {
+                    *target = *source;
+                }
+            } else {
+                target.copy_from_slice(source);
+            }
+        }
+        2 => {
+            if reverse {
+                let (source, _) = source.as_chunks::<2>();
+                let (target, _) = target.as_chunks_mut::<2>();
+                for (source, target) in source.iter().rev().zip(target.iter_mut()) {
+                    *target = *source;
+                }
+            } else {
+                target.copy_from_slice(source);
+            }
+        }
+        3 => {
+            let (source, _) = source.as_chunks::<3>();
+            let (target, _) = target.as_chunks_mut::<3>();
+            if reverse {
+                for (source, target) in source.iter().rev().zip(target.iter_mut()) {
+                    *target = [source[2], source[1], source[0]];
+                }
+            } else {
+                for (source, target) in source.iter().zip(target.iter_mut()) {
+                    *target = [source[2], source[1], source[0]];
+                }
+            }
+        }
+        4 => {
+            let (source, _) = source.as_chunks::<4>();
+            let (target, _) = target.as_chunks_mut::<4>();
+            if reverse {
+                for (source, target) in source.iter().rev().zip(target.iter_mut()) {
+                    *target = [source[2], source[1], source[0], source[3]];
+                }
+            } else {
+                for (source, target) in source.iter().zip(target.iter_mut()) {
+                    *target = [source[2], source[1], source[0], source[3]];
+                }
+            }
+        }
+        _ => unreachable!("TGA has at most four channels"),
+    }
+    Ok(())
+}
+
+/// Writes one repeated stored pixel into the decoded buffer.
+fn write_repeated_pixel(header: &Header, pixel: &[u8], target: &mut [u8]) -> Result<()> {
+    let channels = header.channels();
+    if let Some(map) = &header.color_map {
+        let mut decoded = [0u8; 4];
+        expand_index(map, pixel, &mut decoded[..channels])?;
+        for destination in target.chunks_exact_mut(channels) {
+            destination.copy_from_slice(&decoded[..channels]);
+        }
+        return Ok(());
+    }
+    if header.source == SourceColorType::Rgb5x1 {
+        let mut decoded = [0u8; 3];
+        expand_555(pixel, &mut decoded);
+        for destination in target.as_chunks_mut::<3>().0 {
+            *destination = decoded;
+        }
+        return Ok(());
+    }
+    match channels {
+        1 => target.fill(pixel[0]),
+        2 => {
+            let decoded = [pixel[0], pixel[1]];
+            for destination in target.as_chunks_mut::<2>().0 {
+                *destination = decoded;
+            }
+        }
+        3 => {
+            let decoded = [pixel[2], pixel[1], pixel[0]];
+            for destination in target.as_chunks_mut::<3>().0 {
+                *destination = decoded;
+            }
+        }
+        4 => {
+            let decoded = [pixel[2], pixel[1], pixel[0], pixel[3]];
+            for destination in target.as_chunks_mut::<4>().0 {
+                *destination = decoded;
+            }
+        }
+        _ => unreachable!("TGA has at most four channels"),
+    }
+    Ok(())
+}
+
+/// Decodes an uncompressed raster directly into its final orientation and layout.
+fn decode_uncompressed(header: &Header, body: &[u8]) -> Result<Vec<u8>> {
+    let (_, output_len, stored_len) = pixel_counts(header)?;
+    let raw = body
+        .get(..stored_len)
+        .ok_or_else(|| ImgSeqError::new("the pixel data is truncated"))?;
+    let mut out = vec![0u8; output_len];
+    let width = header.width as usize;
+    let height = header.height as usize;
+    let stride = header.raw_bytes_per_pixel;
+    let channels = header.channels();
+    let top_down = header.descriptor & TOP_TO_BOTTOM != 0;
+    let reverse = header.descriptor & RIGHT_TO_LEFT != 0;
+    for row in 0..height {
+        let source_row = if top_down { row } else { height - 1 - row };
+        let source = &raw[source_row * width * stride..(source_row + 1) * width * stride];
+        let target = &mut out[row * width * channels..(row + 1) * width * channels];
+        convert_row(header, source, target, reverse)?;
     }
     Ok(out)
 }
 
-/// Swaps the blue and red bytes of every colour pixel, in place.
-///
-/// Targa stores blue first. A grey or grey-with-alpha pixel has nothing to swap,
-/// and the arms of [`expand`] that write a sample at a time already wrote r,g,b.
-fn reverse_encoding(header: &Header, pixels: &mut [u8]) {
+/// Decodes a run-length raster straight into its final layout.
+fn decode_rle(header: &Header, body: &[u8]) -> Result<Vec<u8>> {
+    let (pixels, output_len, _) = pixel_counts(header)?;
+    let mut out = vec![0u8; output_len];
+    let stride = header.raw_bytes_per_pixel;
     let channels = header.channels();
-    if matches!(header.color_type, ColorType::Rgb8 | ColorType::Rgba8) {
-        for chunk in pixels.chunks_exact_mut(channels) {
-            chunk.swap(0, 2);
+    let mut cursor = 0usize;
+    let mut produced = 0usize;
+    while produced < pixels {
+        let packet = *body
+            .get(cursor)
+            .ok_or_else(|| ImgSeqError::new("the run-length data is truncated"))?;
+        cursor += 1;
+        if packet & 0x80 != 0 {
+            let run = (packet & 0x7F) as usize + 1;
+            let pixel = body
+                .get(cursor..cursor + stride)
+                .ok_or_else(|| ImgSeqError::new("the run-length data is truncated"))?;
+            cursor += stride;
+            let take = run.min(pixels - produced);
+            let target = &mut out[produced * channels..(produced + take) * channels];
+            write_repeated_pixel(header, pixel, target)?;
+            produced += run;
+        } else {
+            let want = packet as usize + 1;
+            let take = want.min(pixels - produced);
+            let raw = body
+                .get(cursor..cursor + take * stride)
+                .ok_or_else(|| ImgSeqError::new("the run-length data is truncated"))?;
+            let target = &mut out[produced * channels..(produced + take) * channels];
+            convert_row(header, raw, target, false)?;
+            cursor += take * stride;
+            produced += take;
         }
     }
+    orient_pixels(header, &mut out, channels);
+    Ok(out)
 }
 
 /// What a targa states, when this module reads the file.
@@ -866,31 +1044,15 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
             cicp: None,
         });
     }
-    // An uncompressed targa's bytes are already what `expand` reads, so the copy
-    // into a `stored` buffer is one the picture does not need: it was 0.70 ms of
-    // 3.95 on a 3.24 MB file, and `expand` copies the same bytes again straight
-    // after. The copy is only skipped when nothing has to move first, because the
-    // directions act on the stored stride.
-    let mut buffer = if !header.encoded
-        && header.descriptor & (TOP_TO_BOTTOM | RIGHT_TO_LEFT) == TOP_TO_BOTTOM
-    {
-        let body = data
-            .get(header.data_offset..)
-            .ok_or_else(|| ImgSeqError::new("the targa is truncated"))?;
-        expand(&header, body)
+    let body = data
+        .get(header.data_offset..)
+        .ok_or_else(|| image_error("decode", label, "the targa is truncated"))?;
+    let buffer = if header.encoded {
+        decode_rle(&header, body)
     } else {
-        let mut stored =
-            stored_pixels(&header, &data).map_err(|e| image_error("decode", label, e))?;
-        // The directions move stored bytes, so they run before any expansion.
-        fix_orientation(&header, &mut stored);
-        expand(&header, &stored)
+        decode_uncompressed(&header, body)
     }
     .map_err(|e| image_error("decode", label, e))?;
-    // The colour map and the widening arms write r,g,b themselves; a plain copy
-    // leaves Targa's stored order, which is blue first.
-    if header.color_map.is_none() && header.source != SourceColorType::Rgb5x1 {
-        reverse_encoding(&header, &mut buffer);
-    }
     let read = read_started.elapsed();
 
     Ok(DecodedImage {
