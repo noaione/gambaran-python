@@ -21,7 +21,6 @@ use std::{
     time::Instant,
 };
 
-use crate::pixel::ColorFamily;
 use dav1d::{PixelLayout, PlanarImageComponent};
 
 use crate::{
@@ -30,24 +29,18 @@ use crate::{
         DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
     },
     error::{ImgSeqError, Result},
-    formats::bmff::{Extents, child_boxes, read_iloc},
+    formats::{
+        coded::{Coded, PlanarLayout, alpha_plane, arrange, coded_plane, yuv_format},
+        isobmff::{
+            Meta, Property, child_boxes, file_length, leading_boxes, nclx_cicp, orientation_of,
+        },
+    },
     layout::{ColorType, Orientation},
     pixel::{PixelFormat, Transform},
 };
 
-/// Size limit for the leading boxes of an avif. The metadata of a real file is
-/// orders of magnitude smaller, and a file past it is left to the decoder.
-const HEADER_LIMIT: usize = 1024 * 1024;
-
 /// Bytes of the primary item payload read to find its sequence header.
 const SEQUENCE_HEADER_LIMIT: usize = 4096;
-
-/// `auxC` types that name the auxiliary item holding alpha: the one the avif
-/// specification requires, and the older hevc type that heif writers used.
-const ALPHA_AUX_TYPES: [&[u8]; 2] = [
-    b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-    b"urn:mpeg:hevc:2015:auxid:1",
-];
 
 /// The same, from an open of its own, which is what a caller that did not come
 /// through a probe has.
@@ -76,10 +69,10 @@ pub fn image_info(
     file.rewind().ok()?;
     let file_len = file_length(file).ok()?;
     let boxes = leading_boxes(&mut *file)?;
-    if !has_avif_brand(&boxes) {
+    let meta = Meta::read(&boxes, file_len)?;
+    if !avif_coded(&boxes, &meta) {
         return None;
     }
-    let meta = Meta::read(&boxes, file_len)?;
     if let Some(properties) = meta.primary_properties()
         && properties.iter().any(|p| p.kind == b"av2C")
     {
@@ -199,7 +192,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     {
         return super::av2::decode(info, demand);
     }
-    if !has_avif_brand(&boxes) {
+    if !avif_coded(&boxes, &meta) {
         return Err(image_error("decode", label, "the container is not an avif"));
     }
     let expects_alpha = crate::pixel::alpha_channel(info.color_type).is_some() && demand.alpha;
@@ -234,62 +227,21 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     })
 }
 
-/// Tightly packed planes as they are coded: one for a monochrome picture and
-/// three otherwise.
-pub(crate) struct Coded {
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-    pub(crate) layout: PixelLayout,
-    pub(crate) depth: usize,
-    pub(crate) planes: Vec<Vec<u8>>,
-}
-
-/// Size of plane `index` of a `width` x `height` picture in `layout`.
-pub(crate) fn coded_plane(
-    layout: PixelLayout,
-    index: usize,
-    width: usize,
-    height: usize,
-) -> (usize, usize) {
+/// Maps the decoder's layout onto the shared planar layout.
+fn planar_layout(layout: PixelLayout) -> PlanarLayout {
     match layout {
-        PixelLayout::I420 if index > 0 => (width.div_ceil(2), height.div_ceil(2)),
-        PixelLayout::I422 if index > 0 => (width.div_ceil(2), height),
-        _ => (width, height),
+        PixelLayout::I400 => PlanarLayout::I400,
+        PixelLayout::I420 => PlanarLayout::I420,
+        PixelLayout::I422 => PlanarLayout::I422,
+        PixelLayout::I444 => PlanarLayout::I444,
     }
 }
 
 impl Coded {
-    fn new(width: usize, height: usize, layout: PixelLayout, depth: usize) -> Result<Self> {
-        let count = if layout == PixelLayout::I400 { 1 } else { 3 };
-        let bytes = if depth > 8 { 2 } else { 1 };
-        let planes = (0..count)
-            .map(|index| {
-                let (across, down) = coded_plane(layout, index, width, height);
-                let size = across
-                    .checked_mul(down)
-                    .and_then(|samples| samples.checked_mul(bytes))
-                    .ok_or_else(|| ImgSeqError::new("image is too large"))?;
-                let mut plane = Vec::new();
-                plane
-                    .try_reserve_exact(size)
-                    .map_err(|_| ImgSeqError::new("image does not fit in memory"))?;
-                plane.resize(size, 0);
-                Ok(plane)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            width,
-            height,
-            layout,
-            depth,
-            planes,
-        })
-    }
-
     /// Copies `picture` in with its top left corner at `left`, `top`, clipping
     /// what passes the right or bottom edge.
     fn blit(&mut self, picture: &dav1d::Picture, left: usize, top: usize) -> Result<()> {
-        if picture.pixel_layout() != self.layout
+        if planar_layout(picture.pixel_layout()) != self.layout
             || picture.bits_per_component().map(|bits| bits.0) != Some(self.depth)
         {
             return Err(ImgSeqError::new(
@@ -335,7 +287,7 @@ pub(crate) fn coded_from(picture: &dav1d::Picture) -> Result<Coded> {
     let mut coded = Coded::new(
         picture.width() as usize,
         picture.height() as usize,
-        picture.pixel_layout(),
+        planar_layout(picture.pixel_layout()),
         depth,
     )?;
     coded.blit(picture, 0, 0)?;
@@ -399,7 +351,7 @@ fn decode_picture(
             canvas = Some(Coded::new(
                 size.0,
                 size.1,
-                picture.pixel_layout(),
+                planar_layout(picture.pixel_layout()),
                 tiled.header.depth.into(),
             )?);
         }
@@ -413,60 +365,6 @@ fn decode_picture(
         }
     }
     canvas.ok_or_else(|| image_error("decode", label, "the grid has no tiles"))
-}
-
-/// Lays coded planes out as the planes of the probed format.
-pub(crate) fn arrange(coded: Coded, info: &ImageInfo) -> Result<Vec<Vec<u8>>> {
-    let mismatch = || {
-        ImgSeqError::new(format!(
-            "image '{}' is not the {} its container describes (coded as {:?} {} bit)",
-            info.label_path().display(),
-            info.format.name(),
-            coded.layout,
-            coded.depth,
-        ))
-    };
-    let family = info.format.color_family();
-    let gray = family == ColorFamily::Gray;
-    if coded.depth != info.format.bits_per_sample() as usize
-        || gray != (coded.layout == PixelLayout::I400)
-        || (family == ColorFamily::Rgb && coded.layout != PixelLayout::I444)
-    {
-        return Err(mismatch());
-    }
-    let mut planes = coded.planes;
-    if family == ColorFamily::Rgb {
-        // The identity matrix stores green, blue, red.
-        planes.rotate_right(1);
-    } else if !gray {
-        let layout = match info.format.sub_sampling() {
-            (1, 1) => PixelLayout::I420,
-            (1, 0) => PixelLayout::I422,
-            _ => PixelLayout::I444,
-        };
-        if layout != coded.layout {
-            return Err(mismatch());
-        }
-    }
-    Ok(planes)
-}
-
-/// The alpha plane of a decoded alpha image.
-pub(crate) fn alpha_plane(coded: Coded, info: &ImageInfo) -> Result<Vec<u8>> {
-    if coded.layout != PixelLayout::I400
-        || coded.depth != info.format.alpha_format().bits_per_sample() as usize
-    {
-        return Err(image_error(
-            "decode the alpha item of",
-            info.label_path(),
-            "it is not the depth of the image it belongs to",
-        ));
-    }
-    coded
-        .planes
-        .into_iter()
-        .next()
-        .ok_or_else(|| ImgSeqError::new("the alpha picture holds no plane"))
 }
 
 /// Decodes one coded av1 item into its picture.
@@ -604,24 +502,6 @@ pub(crate) fn take_picture<D: ItemDecoder>(
     }
 }
 
-/// The yuv format a subsampled layout of `depth` bits is handed out as.
-///
-/// `None` for a depth with no format of its own.
-pub(crate) const fn yuv_format(chroma: u8, depth: u8) -> Option<PixelFormat> {
-    match (chroma, depth) {
-        (2, 8) => Some(PixelFormat::Yuv420P8),
-        (1, 8) => Some(PixelFormat::Yuv422P8),
-        (0, 8) => Some(PixelFormat::Yuv444P8),
-        (2, 10) => Some(PixelFormat::Yuv420P10),
-        (1, 10) => Some(PixelFormat::Yuv422P10),
-        (0, 10) => Some(PixelFormat::Yuv444P10),
-        (0, 12) => Some(PixelFormat::Yuv444P12),
-        (2, 12) => Some(PixelFormat::Yuv420P12),
-        (1, 12) => Some(PixelFormat::Yuv422P12),
-        _ => None,
-    }
-}
-
 /// The format the planes of an image are handed out as, or `None` when no
 /// format describes them.
 fn output_format(header: &AvifHeader, cicp: Option<Cicp>) -> Option<PixelFormat> {
@@ -635,76 +515,6 @@ fn output_format(header: &AvifHeader, cicp: Option<Cicp>) -> Option<PixelFormat>
         return Some(PixelFormat::from_color_type(color_type)?.at_depth(header.depth.into()));
     }
     yuv_format(header.chroma, header.depth)
-}
-
-/// The orientation the container's own `irot` and `imir` properties describe.
-///
-/// `irot` states a rotation in units of 90 degrees anticlockwise and `imir` a
-/// mirror whose axis exchanges the top and bottom (axis 0) or the left and right
-/// (axis 1), and the two are applied to the stored image in that order: MIAF
-/// (ISO/IEC 23000-22 section 7.3.6.7) fixes clean aperture, then rotation, then
-/// mirror, so the mirror is taken in the already rotated frame. Every
-/// combination of the two is one of the eight exif orientations, which is what
-/// lets a container-only transform be reported through `ImgSeqOrientation`:
-///
-/// | `irot` | no `imir` | axis 0 | axis 1 |
-/// | --- | --- | --- | --- |
-/// | 0 | 1 | 4 | 2 |
-/// | 1 (90 ccw) | 8 | 5 | 7 |
-/// | 2 | 3 | 2 | 4 |
-/// | 3 (270 ccw) | 6 | 7 | 5 |
-///
-/// A file that states neither is orientation 1, which is what an exif tag that
-/// states nothing means too. A file that states both has two ways to write some
-/// of the mirrored codes - `irot` 1 with axis 0 and `irot` 3 with axis 1 are both
-/// orientation 5 - which is why this reads the pair and not either one.
-fn orientation_of(properties: &[Property<'_>]) -> Orientation {
-    let mut angle = 0u8;
-    let mut mirror = None;
-    for property in properties {
-        let stated = property.payload.first().copied().unwrap_or(0);
-        match property.kind {
-            // Six reserved bits and the angle in the two below them.
-            b"irot" => angle = stated & 0x03,
-            // Seven reserved bits and the axis in the one below them.
-            b"imir" => mirror = Some(stated & 0x01),
-            _ => {}
-        }
-    }
-    match (angle, mirror) {
-        (0, None) => Orientation::NoTransforms,
-        (1, None) => Orientation::Rotate270,
-        (2, None) => Orientation::Rotate180,
-        (3, None) => Orientation::Rotate90,
-        // The two mirror-only cases, and the half turn, where the axes swap:
-        // rotating half a turn and then exchanging the top and bottom leaves the
-        // same picture as exchanging the left and right of the stored one.
-        (0, Some(0)) | (2, Some(1)) => Orientation::FlipVertical,
-        (0, Some(1)) | (2, Some(0)) => Orientation::FlipHorizontal,
-        (1, Some(0)) | (3, Some(1)) => Orientation::Rotate90FlipH,
-        (1, Some(1)) | (3, Some(0)) => Orientation::Rotate270FlipH,
-        // The angle is masked to two bits and the axis to one, so no other pair
-        // reaches here.
-        _ => Orientation::NoTransforms,
-    }
-}
-
-/// The orientation a container's own transform describes, read from the item
-/// properties of its primary image.
-///
-/// `None` means the boxes could not be walked, which is a file whose transform
-/// is unknown rather than absent. This is the ISO base media file format item
-/// metadata walker this module already reads an avif with, and a heif container
-/// holds the same boxes, which is how [`crate::formats::heif`] uses it.
-#[cfg_attr(not(feature = "heif"), allow(dead_code))]
-pub(crate) fn container_orientation(file: &mut InputReader) -> Option<Orientation> {
-    // The `irot` and `imir` items are among the leading boxes, so this reads the
-    // same prefix the probe above reads, out of the same open.
-    file.rewind().ok()?;
-    let file_len = file_length(file).ok()?;
-    let boxes = leading_boxes(&mut *file)?;
-    let meta = Meta::read(&boxes, file_len)?;
-    Some(orientation_of(&meta.primary_properties()?))
 }
 
 /// What the item properties of the primary item state about it.
@@ -836,25 +646,6 @@ fn av1_bit_depth(flags: u8) -> u8 {
     }
 }
 
-/// A property of an item, as one box of the property list.
-struct Property<'a> {
-    kind: &'a [u8; 4],
-    payload: &'a [u8],
-}
-
-/// The item boxes of one avif.
-///
-/// One property of the item property list: the kind of its box, and the range
-/// its payload occupies in the file.
-type Listed = ([u8; 4], Range<usize>);
-
-/// The property numbers of one item, as `ipma` associates them.
-type Associations = Vec<(u32, Vec<u32>)>;
-
-/// The references of a container, as `iref` states them: the kind of the
-/// reference, the item it is from, and the items it is to.
-type References = Vec<([u8; 4], u32, Vec<u32>)>;
-
 /// The tiling a grid item's payload describes.
 ///
 /// Eight bytes: a version and a set of flags, both zero, the row and column
@@ -897,142 +688,8 @@ struct Tiled {
     grid: Grid,
     header: AvifHeader,
 }
-/// Every range in here is an offset into the leading boxes buffer, which is a
-/// prefix of the file, so the same range reads from either.
-struct Meta {
-    /// The leading boxes this was read from.
-    boxes: Vec<u8>,
-    /// Length of the file those boxes came from, which is what an extent that is
-    /// not written into `idat` has to stay inside.
-    file_len: usize,
-    /// The item property list, in the order it was written: its kind and the
-    /// range of its payload.
-    properties: Vec<Listed>,
-    /// The property indices of every item, as `ipma` associates them.
-    associations: Associations,
-    /// The primary item, as `pitm` names it.
-    primary: u32,
-    /// The extents of every item, as `iloc` names them, with the construction
-    /// method that says what their offsets are relative to.
-    extents: Extents,
-    /// The `idat` payload, which is where an extent of construction method one
-    /// is read from.
-    idat: Option<Range<usize>>,
-    /// The item an `auxl` reference points at the primary item from.
-    aux: Option<u32>,
-    /// The tiles the primary item is a grid of, in the order `dimg` lists them.
-    /// EMPTY for a file whose primary item is a coded picture itself.
-    tiles: Vec<u32>,
-    /// The tiles of the alpha item, when it is a grid itself.
-    alpha_tiles: Vec<u32>,
-    /// The properties of the auxiliary item, which have to name alpha.
-    aux_properties: Vec<Listed>,
-}
 
 impl Meta {
-    /// Reads the item boxes of a file whose leading boxes are `boxes` and whose
-    /// length is `file_len`.
-    fn read(boxes: &[u8], file_len: usize) -> Option<Self> {
-        let meta = child(boxes, b"meta", 0)?.1;
-        let meta = meta.get(4..)?;
-        let base = offset_of(boxes, meta)?;
-        // The property list hangs under the item property container, which is
-        // what the `ipco` payload holds, and the associations of every item are
-        // the `ipma` box beside it.
-        let iprp = child(meta, b"iprp", base)?.1;
-        let iprp_base = offset_of(boxes, iprp)?;
-        let ipco = child(iprp, b"ipco", iprp_base)?.1;
-        let properties: Vec<Listed> = child_boxes(ipco, offset_of(boxes, ipco)?)?
-            .into_iter()
-            .map(|(kind, range, _)| (*kind, range))
-            .collect();
-        let idat = child(meta, b"idat", base).and_then(|(_, payload)| {
-            let start = offset_of(boxes, payload)?;
-            (start + payload.len() <= boxes.len()).then_some(start..start + payload.len())
-        });
-        let pitm = child(meta, b"pitm", base)?.1;
-        let primary = match pitm.first()? {
-            0 => u32::from(u16::from_be_bytes(pitm.get(4..6)?.try_into().ok()?)),
-            _ => u32::from_be_bytes(pitm.get(4..8)?.try_into().ok()?),
-        };
-        let associations = read_ipma(child(iprp, b"ipma", iprp_base)?.1)?;
-        let extents = read_iloc(child(meta, b"iloc", base)?.1)?;
-        // `iref` is only written by a file that has something to reference, so a
-        // file without it is a file without an alpha item and without tiles.
-        let references = match child(meta, b"iref", base) {
-            Some((_, payload)) => read_references(payload)?,
-            None => Vec::new(),
-        };
-        let aux = references
-            .iter()
-            .find(|(kind, _, to)| *kind == *b"auxl" && to.contains(&primary))
-            .map(|(_, from, _)| *from);
-        // A tiled avif is one item that references the tiles it is made of, and
-        // its own payload describes the tiling rather than holding a picture.
-        // The reference order is the tile order: top left first, then across and
-        // down, which is what places them.
-        let tiles_of = |item: u32| {
-            references
-                .iter()
-                .find(|(kind, from, _)| *kind == *b"dimg" && *from == item)
-                .map(|(_, _, to)| to.clone())
-                .unwrap_or_default()
-        };
-        let tiles = tiles_of(primary);
-        let alpha_tiles = aux.map(tiles_of).unwrap_or_default();
-        let aux_properties = match aux {
-            Some(item) => associations
-                .iter()
-                .find(|(id, _)| *id == item)
-                .map(|(_, indices)| {
-                    indices
-                        .iter()
-                        .filter_map(|index| property(&properties, *index).cloned())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        Some(Self {
-            boxes: boxes.to_vec(),
-            file_len,
-            properties,
-            associations,
-            primary,
-            extents,
-            idat,
-            aux,
-            tiles,
-            alpha_tiles,
-            aux_properties,
-        })
-    }
-
-    /// The properties of the primary item.
-    fn primary_properties(&self) -> Option<Vec<Property<'_>>> {
-        self.properties_of(self.primary)
-    }
-
-    /// The properties of one item, in the order its association lists them.
-    fn properties_of(&self, item: u32) -> Option<Vec<Property<'_>>> {
-        let (_, indices) = self.associations.iter().find(|(id, _)| *id == item)?;
-        Some(
-            indices
-                .iter()
-                .filter_map(|index| property(&self.properties, *index))
-                .map(|(kind, range)| Property {
-                    kind,
-                    payload: &self.boxes[range.clone()],
-                })
-                .collect(),
-        )
-    }
-
-    /// Whether the primary item is a grid of tiles rather than a coded picture.
-    fn is_grid(&self) -> bool {
-        !self.tiles.is_empty()
-    }
-
     /// Checks a grid item against its tiles, from the payload that describes the
     /// tiling.
     ///
@@ -1070,227 +727,7 @@ impl Meta {
             header: header?,
         })
     }
-
-    /// Whether an auxiliary item that names alpha belongs to the primary item.
-    fn has_alpha(&self) -> bool {
-        self.aux.is_some()
-            && self.aux_properties.iter().any(|(kind, range)| {
-                *kind == *b"auxC"
-                    && ALPHA_AUX_TYPES
-                        .iter()
-                        .any(|aux_type| find_bytes(&self.boxes[range.clone()], aux_type).is_some())
-            })
-    }
-
-    /// Whether this module decodes the primary item of this container itself.
-    ///
-    /// An item split over several extents is read, because those extents are one
-    /// payload split across the container. A grid is [`Self::tiled`]'s question:
-    /// the probe and the decode ask it through the same call, so the two cannot
-    /// disagree about whether this reader joins one. A construction method this
-    /// reader does not follow is not eligible, and neither is a container whose
-    /// item or alpha cannot be located: a range the file does not hold is one
-    /// this reader cannot read either.
-    fn native_eligible(&self) -> bool {
-        self.primary_ranges(usize::MAX).is_ok() && self.alpha_ranges(usize::MAX).is_ok()
-    }
-
-    /// The extents of one item, and what their offsets are relative to.
-    fn extents_of(&self, item: u32) -> Option<(u8, &[(usize, usize)])> {
-        self.extents
-            .iter()
-            .find(|(id, _, _)| *id == item)
-            .map(|(_, method, ranges)| (*method, ranges.as_slice()))
-    }
-
-    /// The byte ranges of the primary item's payload, up to `limit` of them.
-    fn primary_ranges(&self, limit: usize) -> Result<Vec<Range<usize>>> {
-        let (method, ranges) = self
-            .extents_of(self.primary)
-            .ok_or_else(|| ImgSeqError::new("the container does not locate its primary item"))?;
-        self.data_ranges(method, ranges, limit)
-    }
-
-    /// The byte ranges of one tile's payload, up to `limit` of them.
-    fn item_ranges(&self, tile: u32, limit: usize) -> Result<Vec<Range<usize>>> {
-        let (method, ranges) = self
-            .extents_of(tile)
-            .ok_or_else(|| ImgSeqError::new("the container does not locate an item"))?;
-        self.data_ranges(method, ranges, limit)
-    }
-
-    /// The byte ranges of the alpha item's payload, when the container holds one.
-    fn alpha_ranges(&self, limit: usize) -> Result<Option<Vec<Range<usize>>>> {
-        let Some(aux) = self.aux.filter(|_| self.has_alpha()) else {
-            return Ok(None);
-        };
-        let (method, ranges) = self
-            .extents_of(aux)
-            .ok_or_else(|| ImgSeqError::new("the container does not locate its alpha item"))?;
-        self.data_ranges(method, ranges, limit).map(Some)
-    }
-
-    /// The byte ranges an item's payload occupies, up to `limit` bytes of it.
-    ///
-    /// An extent of an item written into `idat` is an offset into that box, and
-    /// every other one is an offset into the file. An item written as several
-    /// extents is one payload split across the container, so every extent of it
-    /// is handed out in the order `iloc` lists them and the caller joins them.
-    ///
-    /// Every range is checked against the container it is written in before it
-    /// is handed out, because the caller allocates it: an offset the file does
-    /// not reach and a length that overflows an address are both errors rather
-    /// than a large allocation or a panic. `limit` caps the length for a caller
-    /// that wants a prefix of the payload.
-    fn data_ranges(
-        &self,
-        method: u8,
-        ranges: &[(usize, usize)],
-        limit: usize,
-    ) -> Result<Vec<Range<usize>>> {
-        if ranges.is_empty() {
-            return Err(ImgSeqError::new("the container lists no data for an item"));
-        }
-        // What every extent's offset is relative to, and where that ends.
-        let (base, container_end, container) = match method {
-            0 => (0, self.file_len, "the file"),
-            1 => {
-                let idat = self
-                    .idat
-                    .as_ref()
-                    .ok_or_else(|| ImgSeqError::new("the container has no idat box"))?;
-                (idat.start, idat.end, "the item data box")
-            }
-            _ => {
-                return Err(ImgSeqError::new(
-                    "the item uses a construction method this reader does not read",
-                ));
-            }
-        };
-        // `limit` caps the *joined* payload rather than each extent, so an
-        // item split over several also ends when the budget does.
-        let mut remaining = limit;
-        let mut out = Vec::with_capacity(ranges.len());
-        for (offset, length) in ranges {
-            if remaining == 0 {
-                break;
-            }
-            let start = base.checked_add(*offset).ok_or_else(|| {
-                ImgSeqError::new(format!("the item is past the end of {container}"))
-            })?;
-            let take = (*length).min(remaining);
-            let end = start.checked_add(take).ok_or_else(|| {
-                ImgSeqError::new(format!("the item is past the end of {container}"))
-            })?;
-            if end > container_end {
-                return Err(ImgSeqError::new(format!(
-                    "the item is {} bytes past the end of {container}",
-                    end - container_end,
-                )));
-            }
-            remaining -= take;
-            out.push(start..end);
-        }
-        Ok(out)
-    }
 }
-
-/// A box of `boxes` with the given kind, as its payload and the offset of that
-/// payload in the file.
-fn child<'a>(boxes: &'a [u8], kind: &[u8; 4], base: usize) -> Option<(&'a [u8; 4], &'a [u8])> {
-    child_boxes(boxes, base)?
-        .into_iter()
-        .find(|(found, _, _)| **found == *kind)
-        .map(|(kind, _, payload)| (kind, payload))
-}
-
-/// Offset of `inner` inside `outer`, which must be a slice of it.
-fn offset_of(outer: &[u8], inner: &[u8]) -> Option<usize> {
-    let start = (inner.as_ptr() as usize).checked_sub(outer.as_ptr() as usize)?;
-    (start + inner.len() <= outer.len()).then_some(start)
-}
-
-/// One property of a property list, by the number `ipma` associates it by, which
-/// counts the list from one.
-fn property(properties: &[Listed], index: u32) -> Option<&Listed> {
-    properties.get(usize::try_from(index).ok()?.checked_sub(1)?)
-}
-
-/// The properties each item is associated with, as `ipma` states them.
-fn read_ipma(payload: &[u8]) -> Option<Associations> {
-    let version = *payload.first()?;
-    let wide = *payload.get(3)? & 1 != 0;
-    let mut at = 4;
-    let count = u32::from_be_bytes(payload.get(at..at + 4)?.try_into().ok()?);
-    at += 4;
-    let mut entries = Vec::new();
-    for _ in 0..count {
-        let item = if version < 1 {
-            let item = u32::from(u16::from_be_bytes(
-                payload.get(at..at + 2)?.try_into().ok()?,
-            ));
-            at += 2;
-            item
-        } else {
-            let item = u32::from_be_bytes(payload.get(at..at + 4)?.try_into().ok()?);
-            at += 4;
-            item
-        };
-        let associations = usize::from(*payload.get(at)?);
-        at += 1;
-        let mut indices = Vec::with_capacity(associations);
-        for _ in 0..associations {
-            if wide {
-                let association = u16::from_be_bytes(payload.get(at..at + 2)?.try_into().ok()?);
-                at += 2;
-                indices.push(u32::from(association & 0x7fff));
-            } else {
-                let association = u32::from(*payload.get(at)?);
-                at += 1;
-                indices.push(association & 0x7f);
-            }
-        }
-        entries.push((item, indices));
-    }
-    Some(entries)
-}
-
-/// The item an `auxl` reference points at the primary item from, which is the
-/// item that holds its alpha, and whether the primary item is a grid of tiles.
-fn read_references(payload: &[u8]) -> Option<References> {
-    let version = *payload.first()?;
-    let body = payload.get(4..)?;
-    let mut references = Vec::new();
-    for (kind, _, reference) in child_boxes(body, 0)? {
-        let (from, count, mut at) = if version == 0 {
-            (
-                u32::from(u16::from_be_bytes(reference.get(..2)?.try_into().ok()?)),
-                usize::from(u16::from_be_bytes(reference.get(2..4)?.try_into().ok()?)),
-                4,
-            )
-        } else {
-            (
-                u32::from_be_bytes(reference.get(..4)?.try_into().ok()?),
-                usize::try_from(u32::from_be_bytes(reference.get(4..8)?.try_into().ok()?)).ok()?,
-                8,
-            )
-        };
-        let width = if version == 0 { 2 } else { 4 };
-        let mut to = Vec::with_capacity(count);
-        for _ in 0..count {
-            let end = at + width;
-            to.push(if version == 0 {
-                u32::from(u16::from_be_bytes(reference.get(at..end)?.try_into().ok()?))
-            } else {
-                u32::from_be_bytes(reference.get(at..end)?.try_into().ok()?)
-            });
-            at = end;
-        }
-        references.push((*kind, from, to));
-    }
-    Some(references)
-}
-
 /// Whether the leading boxes start with a file type that can hold av1 items.
 ///
 /// A file that is not one of these is left to the `image` decoder, which sniffs
@@ -1317,29 +754,12 @@ fn has_avif_brand(boxes: &[u8]) -> bool {
             .any(|brand| BRANDS.contains(&brand.as_slice()))
 }
 
-/// The colour description an `nclx` `colr` payload states.
-///
-/// The payload is the four byte type name, then the primaries, transfer and
-/// matrix code points as big endian 16 bit numbers, then a flag byte whose top
-/// bit says whether the samples use the full range. The other kinds of `colr`
-/// payload hold an ICC profile, which states no codes at all.
-fn nclx_cicp(payload: &[u8]) -> Option<Cicp> {
-    const FULL_RANGE: u8 = 0x80;
-    if payload.get(..4)? != b"nclx" {
-        return None;
-    }
-    // Every code point fits in a byte, so one that does not is a file whose
-    // colour this module does not state.
-    let code = |at: usize| -> Option<u8> {
-        let stored = u16::from_be_bytes(payload.get(at..at + 2)?.try_into().ok()?);
-        u8::try_from(stored).ok()
-    };
-    Some(Cicp {
-        primaries: code(4)?,
-        transfer: code(6)?,
-        matrix: code(8)?,
-        full_range: (payload.get(10)? & FULL_RANGE) != 0,
-    })
+/// Whether this is an avif: either its brand names one, or its primary item is
+/// coded as AV1/AV2 even under a HEIF brand.
+fn avif_coded(boxes: &[u8], meta: &Meta) -> bool {
+    has_avif_brand(boxes)
+        || crate::formats::isobmff::primary_coding(meta)
+            == Some(crate::formats::identify::Format::Avif)
 }
 
 /// The colour description a set of item properties states, when one of them is a
@@ -1542,70 +962,6 @@ impl<'a> Bits<'a> {
     }
 }
 
-/// Offset of `needle` in `haystack`.
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-/// The leading boxes of a file, up to the media data box that holds the coded
-/// image itself.
-///
-/// The boxes read here are a prefix of the file, which is what lets a range into
-/// this buffer be read from the file as well. That is also why the walk stops at
-/// the media data box: a file that puts its item metadata after its media data
-/// is one whose boxes are not a prefix, and it is left to the decoder, which
-/// reads the whole container, rather than described from a buffer whose offsets
-/// would no longer be file offsets. `None` says that, and says that a box of the
-/// prefix is malformed or larger than [`HEADER_LIMIT`].
-fn leading_boxes(reader: &mut impl Read) -> Option<Vec<u8>> {
-    let mut boxes = Vec::new();
-    loop {
-        let mut header = [0; 8];
-        if reader.read_exact(&mut header).is_err() {
-            break;
-        }
-        if &header[4..] == b"mdat" {
-            break;
-        }
-        let start = boxes.len();
-        boxes.extend_from_slice(&header);
-        // A box whose size is one carries a sixty four bit size after its kind,
-        // and that size counts the whole header, extended bytes included.
-        let size = match u32::from_be_bytes(header[..4].try_into().ok()?) {
-            1 => {
-                let mut extended = [0; 8];
-                reader.read_exact(&mut extended).ok()?;
-                boxes.extend_from_slice(&extended);
-                u64::from_be_bytes(extended)
-            }
-            size => u64::from(size),
-        };
-        // A size of zero runs to the end of the file, and a size below the
-        // header it was read with is not a box at all.
-        let header_len = boxes.len() - start;
-        let payload = usize::try_from(size.checked_sub(header_len as u64)?).ok()?;
-        let end = start.checked_add(header_len)?.checked_add(payload)?;
-        if end > HEADER_LIMIT {
-            return None;
-        }
-        boxes.resize(end, 0);
-        reader.read_exact(&mut boxes[start + header_len..]).ok()?;
-    }
-    (!boxes.is_empty()).then_some(boxes)
-}
-
-/// Length of an open file, which is what an extent of an item is bounded by.
-fn file_length(file: &mut InputReader) -> std::io::Result<usize> {
-    usize::try_from(file.stream_len()?).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "the file is larger than this platform can address",
-        )
-    })
-}
-
 /// Reads several byte ranges of an open file and joins them.
 ///
 /// An item written as several extents is one payload split across the
@@ -1671,7 +1027,9 @@ fn decode_error(path: &Path, error: impl std::fmt::Display) -> ImgSeqError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::bmff::read_sized;
+    use crate::formats::isobmff::{
+        ALPHA_AUX_TYPES, HEADER_LIMIT, read_iloc, read_ipma, read_sized,
+    };
 
     #[test]
     fn a_grid_states_its_size_exactly_and_its_tile_counts_minus_one() {

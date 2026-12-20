@@ -1,6 +1,6 @@
 //! HEIC image sequences, decoded with `hpvcd`.
 //!
-//! The container is the one [`super::avif`] reads; the pictures are HEVC, whose
+//! The container parser is [`super::sequence`]'s; the pictures are HEVC, whose
 //! decoder takes them in decode order and gives them back in the order they are
 //! shown, which with B pictures is not the same.
 //!
@@ -13,16 +13,15 @@ use std::{
     sync::mpsc::{Receiver, SyncSender, sync_channel},
 };
 
-use dav1d::PixelLayout;
 use hpvcd::{ChromaFormat, SampleBuf, VideoDecoder, VideoFrame};
 
 use crate::{
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, Pixels, Source, image_error},
+    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
-    formats::avif::{Coded, alpha_plane, arrange},
+    formats::coded::{Coded, PlanarLayout, alpha_plane, arrange},
 };
 
-use super::sequence::{Crop, Sequence};
+use super::sequence::{Crop, cut, presentations};
 use super::{AnimationDecoder, AnimationSource, Rate, SegmentInfo};
 
 type Frames = Receiver<Result<VideoFrame>>;
@@ -126,17 +125,17 @@ fn take(frames: &Frames, crop: Option<Crop>, info: &ImageInfo) -> Result<Coded> 
         .map_err(|error| image_error("decode", label, error))?;
     let yuv = frame.to_yuv();
     let layout = match yuv.chroma {
-        ChromaFormat::Yuv420 => PixelLayout::I420,
-        ChromaFormat::Yuv422 => PixelLayout::I422,
-        ChromaFormat::Yuv444 => PixelLayout::I444,
-        _ => PixelLayout::I400,
+        ChromaFormat::Yuv420 => PlanarLayout::I420,
+        ChromaFormat::Yuv422 => PlanarLayout::I422,
+        ChromaFormat::Yuv444 => PlanarLayout::I444,
+        _ => PlanarLayout::I400,
     };
     let bytes = |plane: SampleBuf| match plane {
         SampleBuf::U8(samples) => samples,
         SampleBuf::U16(samples) => samples.into_iter().flat_map(u16::to_ne_bytes).collect(),
     };
     let mut planes = vec![bytes(yuv.y)];
-    if layout != PixelLayout::I400 {
+    if layout != PlanarLayout::I400 {
         planes.extend([bytes(yuv.cb), bytes(yuv.cr)]);
     }
     let picture = Coded {
@@ -147,7 +146,7 @@ fn take(frames: &Frames, crop: Option<Crop>, info: &ImageInfo) -> Result<Coded> 
         planes,
     };
     match crop {
-        Some(crop) => super::avif::cut(picture, crop, label),
+        Some(crop) => cut(picture, crop, label),
         None if (picture.width, picture.height) == (info.width as usize, info.height as usize) => {
             Ok(picture)
         }
@@ -210,15 +209,29 @@ impl AnimationDecoder for HeifSource {
 }
 
 /// Describes a HEIC sequence's timeline without decoding it.
-pub(super) fn segment_info(
+///
+/// Returns `None` for a file that is not a sequence, which leaves it on the
+/// still-image path.
+///
+/// # Errors
+///
+/// Returns [`ImgSeqError`] when the file is a sequence whose timeline or sample
+/// tables cannot be read.
+pub(crate) fn segment_info(
     mut info: ImageInfo,
     fps: Rate,
-    sequence: Sequence,
-) -> Result<SegmentInfo> {
+    file: &mut InputReader,
+) -> Result<Option<SegmentInfo>> {
     let label = info.label_path();
+    let Some(sequence) = super::sequence::read(file, label)? else {
+        return Ok(None);
+    };
+    if sequence.timing.samples() < 2 {
+        return Ok(None);
+    }
     let incomplete = || image_error("probe", label, "the sample tables are incomplete");
     // Pictures come out in the order they are shown, whatever order they are in.
-    let presentations = super::avif::presentations(&sequence.timing, true, label)?;
+    let presentations = presentations(&sequence.timing, true, label)?;
     let track = |samples: Vec<Range<u64>>, config: Option<Vec<u8>>| match config {
         Some(config) if samples.len() >= presentations.len() => Ok(Track { samples, config }),
         _ => Err(incomplete()),
@@ -248,12 +261,12 @@ pub(super) fn segment_info(
             next: 0,
         }),
     ));
-    Ok(SegmentInfo {
+    Ok(Some(SegmentInfo {
         info,
         rate: Rate::new(i64::from(sequence.timing.timescale), 1),
         presentations,
         decoder: source,
         fps,
         loop_count: None,
-    })
+    }))
 }

@@ -92,6 +92,15 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
             identify::route_from_optional_path(head, name.as_deref())
         }
     });
+    let route = if info.route.is_none() && matches!(route, Some(Format::Avif | Format::Heif)) {
+        info.source
+            .open_reader()
+            .ok()
+            .and_then(|mut file| formats::isobmff::container_coding(&mut file))
+            .or(route)
+    } else {
+        route
+    };
     if let Some(route) = route
         && !format_enabled(route)
     {
@@ -419,7 +428,7 @@ pub fn probe_segment_source_with(
         }
         #[cfg(feature = "heif")]
         Some(Format::Heif) => {
-            crate::animation::avif::segment_info(info.clone(), fps, input.reader()?)?
+            crate::animation::heif::segment_info(info.clone(), fps, input.reader()?)?
         }
         // A jpeg xl's scan still reads the whole source when it holds a timeline,
         // and the header the probe read already said whether it does.
@@ -583,6 +592,11 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
     let route = {
         let head = input.head(crate::formats::identify::HEAD_BYTES)?;
         identify::route_from_optional_path(head, source.as_path())
+    };
+    let route = if matches!(route, Some(Format::Avif | Format::Heif)) {
+        formats::isobmff::container_coding(input.reader()?).or(route)
+    } else {
+        route
     };
     if let Some(route) = route
         && !format_enabled(route)
@@ -884,6 +898,105 @@ mod tests {
 
     /// A probe reads a file's head once, and the timeline decision reads the
     /// route it saved rather than reading the head again.
+    /// An AV1 item in a HEIC-branded container is read by the AVIF reader rather
+    /// than the HEVC one.
+    #[test]
+    #[cfg(all(feature = "avif", feature = "heif"))]
+    fn a_heif_container_with_av1_items_uses_the_avif_reader() {
+        let path = fixture("heic-av1.heic");
+        let info = probe(&path, true, false).expect("the avif content is described");
+        assert_eq!(info.route, Some(crate::formats::identify::Format::Avif));
+        assert_eq!((info.width, info.height), (64, 48));
+        let heif = probe(&fixture("alpha-rgba8.heic"), true, false).expect("the heic is described");
+        assert_eq!(heif.route, Some(crate::formats::identify::Format::Heif));
+        decode(&info, super::Demand::ALL).expect("the av1 item decodes");
+    }
+
+    /// A HEVC item in an AVIF-branded container is handed to the HEIF reader.
+    #[test]
+    #[cfg(all(feature = "avif", feature = "heif"))]
+    fn an_avif_branded_container_with_hevc_items_uses_the_heif_reader() {
+        let mut bytes = std::fs::read(fixture("alpha-rgba8.heic")).expect("the fixture reads");
+        assert_eq!(&bytes[8..12], b"heic");
+        bytes[8..12].copy_from_slice(b"avif");
+        let info = super::probe_bytes(bytes, Some(Path::new("renamed.avif")), true, false)
+            .expect("the hevc content is described");
+        assert_eq!(info.route, Some(crate::formats::identify::Format::Heif));
+        assert_eq!((info.width, info.height), (3, 2));
+        decode(&info, super::Demand::ALL).expect("the hevc item decodes");
+    }
+
+    /// Cross-coded animation containers dispatch on their track codec too.
+    #[test]
+    #[cfg(all(feature = "avif", feature = "heif"))]
+    fn cross_coded_animations_use_the_matching_reader() {
+        let mut avif = std::fs::read(fixture("animation.avif")).expect("the fixture reads");
+        assert_eq!(&avif[8..12], b"avis");
+        avif[8..12].copy_from_slice(b"heic");
+        let segment = super::probe_segment_bytes(
+            avif,
+            Some(Path::new("renamed.heic")),
+            Rate::from_fps(24, 1),
+            true,
+            false,
+        )
+        .expect("the av1 sequence is described");
+        assert!(segment.animated);
+        assert_eq!(
+            segment.info.route,
+            Some(crate::formats::identify::Format::Avif)
+        );
+        assert_eq!(segment.frame_count(), 15);
+
+        let mut heic = std::fs::read(fixture("animation.heic")).expect("the fixture reads");
+        assert_eq!(&heic[8..12], b"hevx");
+        heic[8..12].copy_from_slice(b"avif");
+        let segment = super::probe_segment_bytes(
+            heic,
+            Some(Path::new("renamed.avif")),
+            Rate::from_fps(24, 1),
+            true,
+            false,
+        )
+        .expect("the hevc sequence is described");
+        assert!(segment.animated);
+        assert_eq!(
+            segment.info.route,
+            Some(crate::formats::identify::Format::Heif)
+        );
+        assert_eq!(segment.output_size(), (16, 12));
+    }
+
+    /// A cross-coded container whose real reader is not compiled in reports
+    /// that reader as unsupported rather than guessing at the other one.
+    #[test]
+    #[cfg(all(feature = "heif", not(feature = "avif")))]
+    fn an_av1_item_in_a_heif_container_names_the_avif_reader() {
+        let error = probe(&fixture("heic-av1.heic"), true, false)
+            .expect_err("no avif reader is compiled in");
+        assert!(
+            error
+                .to_string()
+                .contains("the avif reader is not compiled in"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "avif", not(feature = "heif")))]
+    fn a_hevc_item_in_an_avif_container_names_the_heif_reader() {
+        let mut bytes = std::fs::read(fixture("alpha-rgba8.heic")).expect("the fixture reads");
+        bytes[8..12].copy_from_slice(b"avif");
+        let error = super::probe_bytes(bytes, Some(Path::new("renamed.avif")), true, false)
+            .expect_err("no heif reader is compiled in");
+        assert!(
+            error
+                .to_string()
+                .contains("the heif reader is not compiled in"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// A format this build left out is named in the error, rather than read as
     /// a file no reader in this tree knows.
     #[test]
@@ -1367,7 +1480,7 @@ mod tests {
     /// An avif or heif sequence states its timing in the container's
     /// sample tables, which is what the frames are placed by.
     #[test]
-    #[cfg(all(feature = "avif", feature = "heif"))]
+    #[cfg(feature = "heif")]
     fn a_sequence_is_placed_by_its_own_sample_tables() {
         let heic = probe_segment(
             &fixture("animation.heic"),
@@ -1380,6 +1493,7 @@ mod tests {
         assert_eq!(heic.output_size(), (16, 12));
         // Four samples of 150 ms.
         assert_eq!(heic.presentations.len(), 4);
+        #[cfg(feature = "avif")]
         {
             let name = "animation.avif";
             let segment = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)

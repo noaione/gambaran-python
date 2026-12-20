@@ -9,7 +9,8 @@
 //! profile, say) keeps it in the HEVC VUI, which `hpvcd` reports only once it
 //! has decoded. Those are converted to R,G,B here so the matrix is not guessed.
 //!
-//! Not read: AV1 stored in a HEIC, image sequences, and depths above 12 bits.
+//! AV1/AV2 items stored in a HEIC container are handed to the AVIF reader by
+//! the decoder; this module reads HEVC items. Depths above 12 bits are not read.
 //!
 //! `hpvcd` is young, and a panic in it unwinds to the caller.
 
@@ -65,7 +66,7 @@ pub fn image_info(
     let color_type = color_type(header.chroma, depth, header.has_alpha);
     let format = output_format(header.chroma, depth, cicp)?;
     let orientation =
-        crate::formats::avif::container_orientation(file).unwrap_or(Orientation::NoTransforms);
+        crate::formats::isobmff::container_orientation(file).unwrap_or(Orientation::NoTransforms);
     let icc_profile: Option<Arc<[u8]>> = header.color.icc.map(Arc::from);
     Some(ImageInfo {
         extra: gambaran_dasar::decoder::Extra {
@@ -166,12 +167,12 @@ fn output_format(chroma: ChromaFormat, depth: u8, cicp: Option<Cicp>) -> Option<
     if chroma.is_monochrome() || cicp.is_some_and(|cicp| cicp.matrix == 0) {
         return plain();
     }
-    crate::formats::avif::yuv_format(layout_code(chroma), depth)
+    crate::formats::coded::yuv_format(layout_code(chroma), depth)
 }
 
 /// `av1C`'s spelling of a subsampled layout, which [`yuv_format`] takes.
 ///
-/// [`yuv_format`]: crate::formats::avif::yuv_format
+/// [`yuv_format`]: crate::formats::coded::yuv_format
 const fn layout_code(chroma: ChromaFormat) -> u8 {
     match chroma {
         ChromaFormat::Yuv420 => 2,
@@ -425,7 +426,7 @@ mod tests {
 
     #[test]
     fn what_hpvcd_cannot_read_is_refused() {
-        for name in ["heic-av1.heic", "heic-yuv420p16.heic", "mono-alpha.png"] {
+        for name in ["heic-yuv420p16.heic", "mono-alpha.png"] {
             let refused = probe(name, true).is_none_or(|info| decode(&info, Demand::ALL).is_err());
             assert!(refused, "{name}");
         }

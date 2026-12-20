@@ -7,24 +7,25 @@
 //! The decoder is a forward cursor, so a backward request starts again from the
 //! first sample.
 //!
-//! HEIC sequences share the container and are handed to [`super::heif`].
+//! HEIC sequences share the container parser in [`super::sequence`] and have
+//! their own adapter in [`super::heif`].
 
 use std::{
     io::{Read, Seek, SeekFrom},
     ops::Range,
-    path::Path,
 };
 
 use crate::{
     decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
-    formats::avif::{
-        Coded, alpha_plane, arrange, coded_from, coded_plane, new_decoder, take_picture,
+    formats::{
+        avif::{coded_from, new_decoder, take_picture},
+        coded::{Coded, alpha_plane, arrange},
     },
 };
 
-use super::sequence::{Crop, TrackTiming};
-use super::{AnimationDecoder, AnimationSource, Presentation, Rate, SegmentInfo};
+use super::sequence::{Crop, cut, presentations};
+use super::{AnimationDecoder, AnimationSource, Rate, SegmentInfo};
 
 /// Describes a sequence's timeline without decoding it.
 ///
@@ -48,9 +49,6 @@ pub fn segment_info(
         return Ok(None);
     }
     if info.route != Some(crate::formats::identify::Format::Avif) {
-        #[cfg(feature = "heif")]
-        return super::heif::segment_info(info, fps, sequence).map(Some);
-        #[cfg(not(feature = "heif"))]
         return Ok(None);
     }
     let presentations = presentations(&sequence.timing, false, label)?;
@@ -92,78 +90,6 @@ pub fn segment_info(
         fps,
         loop_count: None,
     }))
-}
-
-/// Turns a track's sample durations and composition offsets into presentations.
-///
-/// A sample's presentation time is its decode time -- the sum of the durations
-/// before it -- plus its composition offset, and a track that states none is
-/// presented where it was decoded. A time that lands before zero is clamped
-/// rather than wrapped: a version zero box states its offsets unsigned, and
-/// reading one as the difference it stands for is exactly what a subtraction
-/// gets wrong.
-///
-/// Each presentation is held until the next one starts, so the offsets decide
-/// the holds as well as the instants; the last is held to the end of the track,
-/// which is the decode time after it.
-///
-/// `reordered` is for a decoder that hands pictures out in the order they are
-/// shown: the instants are sorted and counted from the first. Without it, a
-/// track whose offsets put a sample before the one before it is refused, as
-/// there is nowhere to put such a presentation.
-pub(super) fn presentations(
-    timing: &TrackTiming,
-    reordered: bool,
-    path: &Path,
-) -> Result<Vec<Presentation>> {
-    let mut instants = Vec::with_capacity(timing.durations.len());
-    let mut decode = 0i64;
-    let mut last = 0i64;
-    for (index, &duration) in timing.durations.iter().enumerate() {
-        let offset = timing.offsets.get(index).copied().unwrap_or(0);
-        let instant = decode
-            .checked_add(offset)
-            .ok_or_else(|| {
-                ImgSeqError::new(format!("the timeline of '{}' overflows", path.display()))
-            })?
-            .max(0);
-        if instant < last && !reordered {
-            return Err(ImgSeqError::new(format!(
-                "the composition offsets of '{}' put sample {index} before the one before it",
-                path.display()
-            )));
-        }
-        last = instant;
-        instants.push(instant);
-        decode = decode.checked_add(i64::from(duration)).ok_or_else(|| {
-            ImgSeqError::new(format!("the timeline of '{}' overflows", path.display()))
-        })?;
-    }
-    if reordered {
-        instants.sort_unstable();
-        // The offsets delay every picture by the same amount to make room.
-        let first = instants.first().copied().unwrap_or(0);
-        instants.iter_mut().for_each(|instant| *instant -= first);
-    }
-    // The decode time after the last sample is where the track ends, and that is
-    // what holds the last presentation for its own duration.
-    let end = decode;
-    // An edit list can end the track before its media does: a presentation that
-    // starts at or after the end is not shown at all, and the one the end falls
-    // inside is held only to it.
-    let shown = timing.shown.map_or(end, |ticks| ticks.min(end));
-    let mut presentations = Vec::with_capacity(instants.len());
-    for (index, &instant) in instants.iter().enumerate() {
-        if instant >= shown {
-            break;
-        }
-        let next = instants.get(index + 1).copied().unwrap_or(end).min(shown);
-        presentations.push(Presentation {
-            timestamp: instant,
-            duration: Some(next - instant),
-        });
-    }
-    Ok(presentations)
 }
 
 /// One pass over the tracks.
@@ -210,50 +136,6 @@ fn sample(
         return Ok(picture);
     };
     cut(picture, crop, label)
-}
-
-/// Cuts the clean aperture out of a coded picture.
-pub(super) fn cut(picture: Coded, crop: Crop, path: &Path) -> Result<Coded> {
-    let (x, y) = (crop.x as usize, crop.y as usize);
-    let (width, height) = (crop.width as usize, crop.height as usize);
-    let (across, down) = coded_plane(picture.layout, 1, 2, 2);
-    if x.saturating_add(width) > picture.width
-        || y.saturating_add(height) > picture.height
-        // An aperture starting between two chroma samples has no exact cut.
-        || x % (2 / across) != 0
-        || y % (2 / down) != 0
-    {
-        return Err(image_error(
-            "decode",
-            path,
-            "the clean aperture cannot be applied",
-        ));
-    }
-    let bytes = if picture.depth > 8 { 2 } else { 1 };
-    let planes = picture
-        .planes
-        .iter()
-        .enumerate()
-        .map(|(index, plane)| {
-            let stride =
-                coded_plane(picture.layout, index, picture.width, picture.height).0 * bytes;
-            let (left, top) = coded_plane(picture.layout, index, x, y);
-            let (columns, rows) = coded_plane(picture.layout, index, width, height);
-            plane
-                .chunks_exact(stride)
-                .skip(top)
-                .take(rows)
-                .flat_map(|row| &row[left * bytes..(left + columns) * bytes])
-                .copied()
-                .collect()
-        })
-        .collect();
-    Ok(Coded {
-        width,
-        height,
-        planes,
-        ..picture
-    })
 }
 
 impl AnimationDecoder for AvifSource {

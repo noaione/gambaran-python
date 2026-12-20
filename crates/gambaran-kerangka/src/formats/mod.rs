@@ -29,9 +29,10 @@
 mod av2;
 #[cfg(feature = "avif")]
 pub mod avif;
-pub mod bmff;
 #[cfg(feature = "bmp")]
 pub mod bmp;
+#[cfg(any(feature = "avif", feature = "heif"))]
+pub(crate) mod coded;
 #[cfg(feature = "dds")]
 pub mod dds;
 #[cfg(feature = "exr")]
@@ -49,6 +50,7 @@ pub mod icns;
 #[cfg(feature = "ico")]
 pub mod ico;
 pub mod identify;
+pub(crate) mod isobmff;
 #[cfg(feature = "jls")]
 pub mod jls;
 #[cfg(feature = "jp2")]

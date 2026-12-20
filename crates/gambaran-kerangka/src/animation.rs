@@ -5,7 +5,7 @@ pub mod avif;
 #[cfg(feature = "gif")]
 pub mod gif;
 #[cfg(feature = "heif")]
-mod heif;
+pub(crate) mod heif;
 #[cfg(feature = "jxl")]
 pub mod jxl;
 #[cfg(any(feature = "avif", feature = "heif"))]
