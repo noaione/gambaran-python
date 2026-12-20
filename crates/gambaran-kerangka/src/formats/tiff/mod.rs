@@ -133,6 +133,70 @@ struct Layout {
     /// Stored width in bits for uniform non-byte-aligned or wide float samples
     /// (`3 | 5 | 6 | 7`, `9..=15`, `24`, `64`).
     wide_bits: Option<u8>,
+    /// Source sample index of the kept alpha channel, if any. Colour channels
+    /// always occupy source indices `0..base`.
+    alpha_sample: Option<usize>,
+    /// Whether the kept alpha sample is associated (premultiplied).
+    associated_alpha: bool,
+}
+
+/// Resolution of a page's `ExtraSamples` tag.
+struct ExtraPlan {
+    alpha_sample: Option<usize>,
+    associated: bool,
+}
+
+/// Resolves `ExtraSamples` for a page with `base` colour samples and `samples`
+/// total samples per pixel. Unspecified samples (`0`) are dropped; the first
+/// associated (`1`) or unassociated (`2`) sample is kept as alpha. Any other
+/// value is refused rather than guessed at.
+fn extra_samples_plan(
+    ifd: &Ifd,
+    base: usize,
+    samples: usize,
+    allow_untagged_alpha: bool,
+    path: &Path,
+    action: &str,
+) -> Result<ExtraPlan> {
+    if samples <= base {
+        return Ok(ExtraPlan {
+            alpha_sample: None,
+            associated: false,
+        });
+    }
+    let extra = numbers(ifd, EXTRA_SAMPLES);
+    if extra.iter().any(|&v| !matches!(v, 0..=2)) {
+        return Err(image_error(
+            action,
+            path,
+            format!("an extra sample of {extra:?} is not one this reader decodes"),
+        ));
+    }
+    if extra.is_empty() {
+        if allow_untagged_alpha && samples == base + 1 {
+            return Ok(ExtraPlan {
+                alpha_sample: Some(base),
+                associated: false,
+            });
+        }
+        return Err(image_error(
+            action,
+            path,
+            format!("a page of {samples} samples states no extra sample meaning"),
+        ));
+    }
+    for (i, &kind) in extra.iter().enumerate() {
+        if base + i < samples && matches!(kind, 1 | 2) {
+            return Ok(ExtraPlan {
+                alpha_sample: Some(base + i),
+                associated: kind == 1,
+            });
+        }
+    }
+    Ok(ExtraPlan {
+        alpha_sample: None,
+        associated: false,
+    })
 }
 
 /// Expands `BitsPerSample` to `samples` entries (repeating the last value, as
@@ -166,10 +230,11 @@ fn numbers(ifd: &Ifd, tag: u16) -> Vec<u64> {
     ifd.get_u64_vec(tag).unwrap_or_default()
 }
 
-/// The predictor a page applies: uncompressed strips hold their samples as they
-/// are, so the tag is ignored there.
+/// The predictor a page applies. Only stream codecs that TIFF specifies or
+/// common writers pair with a predictor honour the tag; uncompressed strips,
+/// PackBits, fax, JPEG, JPEG 2000 and WebP carry their samples as they are.
 fn predictor(ifd: &Ifd) -> u16 {
-    if number(ifd, COMPRESSION, 1) == 1 {
+    if !matches!(number(ifd, COMPRESSION, 1), 5 | 8 | 32946 | 34925 | 50000) {
         return 1;
     }
     number(ifd, PREDICTOR, 1) as u16
@@ -231,6 +296,23 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
             ),
         ));
     }
+    let pred = predictor(ifd);
+    if !matches!(pred, 1..=3) {
+        return Err(image_error(
+            action,
+            path,
+            format!("a page with predictor {pred} is not one this reader decodes"),
+        ));
+    }
+    if pred == 3 && (!float || !matches!(bits, 16 | 24 | 32 | 64)) {
+        return Err(image_error(
+            action,
+            path,
+            format!(
+                "a floating point predictor over {bits}-bit samples is not one this reader decodes"
+            ),
+        ));
+    }
     let planar = number(ifd, PLANAR_CONFIGURATION, 1) == 2 && samples > 1;
     // A codec that carries its own channel count cannot be asked for a layout
     // it does not have. YCbCr is handled by `layout_ycbcr` below.
@@ -246,12 +328,18 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
                 ),
             ));
         }
-        LERC if !matches!(bits, 8 | 16 | 32) || photometric == 6 => {
+        LERC if !matches!(bits, 8 | 16 | 32)
+            || photometric == 6
+            || number(ifd, PREDICTOR, 1) != 1
+            || number(ifd, FILL_ORDER, 1) != 1 =>
+        {
             return Err(image_error(
                 action,
                 path,
                 format!(
-                    "a lerc page of {bits} bits with photometric {photometric} is not one this reader decodes"
+                    "a lerc page of {bits} bits with photometric {photometric}, predictor {}, fill order {} is not one this reader decodes",
+                    number(ifd, PREDICTOR, 1),
+                    number(ifd, FILL_ORDER, 1),
                 ),
             ));
         }
@@ -310,15 +398,16 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
 
 /// The layout of a CIE / ICC / ITU L*a*b* page, converted to sRGB.
 fn layout_lab(ifd: &Ifd, photometric: u16, path: &Path, action: &str) -> Result<Layout> {
-    let samples = number(ifd, SAMPLES_PER_PIXEL, 3) as u16;
-    if !matches!(samples, 3 | 4) {
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 3) as usize;
+    if samples < 3 {
         return Err(image_error(
             action,
             path,
             format!("a lab page of {samples} samples is not one this reader decodes"),
         ));
     }
-    let bits_vec = sample_bits(ifd, usize::from(samples));
+    let extra = extra_samples_plan(ifd, 3, samples, true, path, action)?;
+    let bits_vec = sample_bits(ifd, samples);
     let bits = bits_vec[0];
     if !matches!(bits, 8 | 16) || bits_vec.iter().any(|&b| b != bits) {
         return Err(image_error(
@@ -327,14 +416,16 @@ fn layout_lab(ifd: &Ifd, photometric: u16, path: &Path, action: &str) -> Result<
             format!("a lab page of {bits_vec:?} bits is not one this reader decodes"),
         ));
     }
-    let (color_type, source, sample_bytes) = match (samples, bits) {
-        (3, 8) => (ColorType::Rgb8, SourceColorType::Rgb8, 1),
-        (4, 8) => (ColorType::Rgba8, SourceColorType::Rgba8, 1),
-        (3, 16) => (ColorType::Rgb16, SourceColorType::Rgb16, 2),
+    let has_alpha = extra.alpha_sample.is_some();
+    let channels = 3 + usize::from(has_alpha);
+    let (color_type, source, sample_bytes) = match (has_alpha, bits) {
+        (false, 8) => (ColorType::Rgb8, SourceColorType::Rgb8, 1),
+        (true, 8) => (ColorType::Rgba8, SourceColorType::Rgba8, 1),
+        (false, 16) => (ColorType::Rgb16, SourceColorType::Rgb16, 2),
         _ => (ColorType::Rgba16, SourceColorType::Rgba16, 2),
     };
     Ok(Layout {
-        channels: usize::from(samples),
+        channels,
         sample_bytes,
         color_type,
         source,
@@ -348,49 +439,45 @@ fn layout_lab(ifd: &Ifd, photometric: u16, path: &Path, action: &str) -> Result<
         lab: Some(photometric),
         bits_per_sample: bits_vec,
         wide_bits: None,
+        alpha_sample: extra.alpha_sample,
+        associated_alpha: extra.associated,
     })
 }
 
-/// The layout of a gray page whose second sample is alpha.
+/// The layout of a gray page with extra samples.
 ///
-/// The shape is read from the directory rather than from a colour type: two
-/// samples, and an `ExtraSamples` value that says the second one is alpha. An
-/// extra sample the directory marks as unspecified is dropped, as Pillow does.
+/// Unspecified extra samples are dropped, as Pillow does; the first associated
+/// or unassociated extra sample is kept as alpha.
 fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
-    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
-    if samples != 2 {
+    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as usize;
+    if samples < 2 {
         return Ok(None);
     }
-    let extra = numbers(ifd, EXTRA_SAMPLES);
-    if extra.first() == Some(&0) {
-        return layout_gray_without_extra(ifd, path, action).map(Some);
+    let extra = extra_samples_plan(ifd, 1, samples, false, path, action)?;
+    let bits = sample_bits(ifd, samples);
+    if extra.alpha_sample.is_none() {
+        return layout_gray_without_extra(ifd, bits, path, action).map(Some);
     }
-    // One is associated alpha and two is unassociated alpha; anything else is an
-    // extra sample that is not alpha, and this reader does not guess at one.
-    if !matches!(extra.first(), Some(1 | 2)) {
+    let width = bits[0];
+    if bits.iter().any(|&b| b != width) {
         return Err(image_error(
             action,
             path,
-            format!(
-                "a gray page of two samples states an extra sample of {extra:?}, which is not alpha"
-            ),
+            format!("a gray page with alpha of {bits:?} bits is not one this reader takes"),
         ));
     }
-    let bits = numbers(ifd, BITS_PER_SAMPLE);
     let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
     // `SampleFormat` defaults to unsigned when the file states none. A half
     // float is widened to `f32` exactly; a signed sample has no gray and alpha
     // mode, so the probe refuses it.
-    let (color_type, source, sample_bytes, wide_bits) = match (bits.as_slice(), sample_format) {
-        ([8, 8], 1) => (ColorType::La8, SourceColorType::La8, 1, None),
-        ([16, 16], 1) => (ColorType::La16, SourceColorType::La16, 2, None),
-        ([b @ 9..=15, b2], 1) if *b == *b2 => {
-            (ColorType::La16, SourceColorType::La16, 2, Some(*b as u8))
-        }
-        ([16, 16], 3) | ([32, 32], 3) => (ColorType::La32F, SourceColorType::La32F, 4, None),
-        ([24, 24], 3) => (ColorType::La32F, SourceColorType::La32F, 4, Some(24)),
-        ([64, 64], 3) => (ColorType::La32F, SourceColorType::La32F, 4, Some(64)),
-        ([8, 8] | [16, 16] | [32, 32], 2) => {
+    let (color_type, source, sample_bytes, wide_bits) = match (width, sample_format) {
+        (8, 1) => (ColorType::La8, SourceColorType::La8, 1, None),
+        (16, 1) => (ColorType::La16, SourceColorType::La16, 2, None),
+        (b @ 9..=15, 1) => (ColorType::La16, SourceColorType::La16, 2, Some(b)),
+        (16 | 32, 3) => (ColorType::La32F, SourceColorType::La32F, 4, None),
+        (24, 3) => (ColorType::La32F, SourceColorType::La32F, 4, Some(24)),
+        (64, 3) => (ColorType::La32F, SourceColorType::La32F, 4, Some(64)),
+        (8 | 16 | 32, 2) => {
             return Err(image_error(
                 action,
                 path,
@@ -398,11 +485,11 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
                     .to_owned(),
             ));
         }
-        (other, _) => {
+        _ => {
             return Err(image_error(
                 action,
                 path,
-                format!("a gray page with alpha of {other:?} bits is not one this reader takes"),
+                format!("a gray page with alpha of {bits:?} bits is not one this reader takes"),
             ));
         }
     };
@@ -419,16 +506,23 @@ fn layout_gray_alpha(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layo
         ycbcr: None,
         cicp: None,
         lab: None,
-        bits_per_sample: bits.into_iter().map(|b| b as u8).collect(),
+        bits_per_sample: bits,
         wide_bits,
+        alpha_sample: extra.alpha_sample,
+        associated_alpha: extra.associated,
     }))
 }
 
-/// The layout of a two sample gray page whose second sample is unspecified: the
-/// extra sample is dropped, leaving a plain gray page.
-fn layout_gray_without_extra(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
-    let bits = sample_bits(ifd, 2);
-    if bits[0] != bits[1] {
+/// The layout of a gray page whose extra samples are all unspecified: the
+/// extra samples are dropped, leaving a plain gray page.
+fn layout_gray_without_extra(
+    ifd: &Ifd,
+    bits: Vec<u8>,
+    path: &Path,
+    action: &str,
+) -> Result<Layout> {
+    let width = bits[0];
+    if bits.iter().any(|&b| b != width) {
         return Err(image_error(
             action,
             path,
@@ -437,7 +531,7 @@ fn layout_gray_without_extra(ifd: &Ifd, path: &Path, action: &str) -> Result<Lay
             ),
         ));
     }
-    let width = u16::from(bits[0]);
+    let width = u16::from(width);
     let mut layout = if matches!(width, 1 | 2 | 4) {
         narrow_gray_layout(ifd, width, path, action)?
     } else {
@@ -468,8 +562,7 @@ fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
     narrow_gray_layout(ifd, bits, path, action).map(Some)
 }
 
-/// The layout of a gray page wider than a byte but narrower than a sample word,
-/// or one of the packed one, two and four bit widths.
+/// The layout of a packed one, two or four bit gray page.
 fn narrow_gray_layout(ifd: &Ifd, bits: u16, path: &Path, action: &str) -> Result<Layout> {
     let predictor = predictor(ifd);
     if !matches!(predictor, 1 | 2) {
@@ -500,6 +593,8 @@ fn narrow_gray_layout(ifd: &Ifd, bits: u16, path: &Path, action: &str) -> Result
         lab: None,
         bits_per_sample: vec![bits as u8],
         wide_bits: None,
+        alpha_sample: None,
+        associated_alpha: false,
     })
 }
 
@@ -547,6 +642,8 @@ fn layout_palette(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         lab: None,
         bits_per_sample: vec![bits],
         wide_bits: None,
+        alpha_sample: None,
+        associated_alpha: false,
     })
 }
 
@@ -680,6 +777,8 @@ fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
         lab: None,
         bits_per_sample: vec![8; 3],
         wide_bits: None,
+        alpha_sample: None,
+        associated_alpha: false,
     })
 }
 
@@ -786,27 +885,43 @@ fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
             }
             gray_layout(bits, float, signed, path, action)
         }
-        2 => match samples {
-            3 => rgb_layout(&bits_vec, uniform, bits, float, path, action),
-            4 if numbers(ifd, EXTRA_SAMPLES).first() == Some(&0) => {
-                rgb_layout(&bits_vec, uniform, bits, float, path, action)
+        2 => {
+            if samples < 3 {
+                return Err(image_error(
+                    action,
+                    path,
+                    format!("an rgb page of {samples} samples is not one this reader reads"),
+                ));
             }
-            4 => rgba_layout(&bits_vec, uniform, bits, float, path, action),
-            _ => Err(image_error(
-                action,
-                path,
-                format!("an rgb page of {samples} samples is not one this reader reads"),
-            )),
-        },
-        5 => match samples {
-            4 => cmyk_layout(bits, path, action),
-            5 => cmyka_layout(bits, path, action),
-            _ => Err(image_error(
-                action,
-                path,
-                format!("a cmyk page of {samples} samples is not one this reader reads"),
-            )),
-        },
+            let extra = extra_samples_plan(ifd, 3, usize::from(samples), true, path, action)?;
+            if extra.alpha_sample.is_none() {
+                rgb_layout(&bits_vec, uniform, bits, float, path, action)
+            } else {
+                rgba_layout(&bits_vec, uniform, bits, float, extra, path, action)
+            }
+        }
+        5 => {
+            if samples < 4 {
+                return Err(image_error(
+                    action,
+                    path,
+                    format!("a cmyk page of {samples} samples is not one this reader reads"),
+                ));
+            }
+            if !uniform {
+                return Err(image_error(
+                    action,
+                    path,
+                    format!("a cmyk page of {bits_vec:?} bits is not one this reader decodes"),
+                ));
+            }
+            let extra = extra_samples_plan(ifd, 4, usize::from(samples), true, path, action)?;
+            if extra.alpha_sample.is_none() {
+                cmyk_layout(&bits_vec, bits, path, action)
+            } else {
+                cmyka_layout(&bits_vec, bits, extra, path, action)
+            }
+        }
         other => Err(image_error(
             action,
             path,
@@ -851,6 +966,8 @@ fn gray_layout(bits: u16, float: bool, signed: bool, path: &Path, action: &str) 
         lab: None,
         bits_per_sample: vec![bits as u8],
         wide_bits,
+        alpha_sample: None,
+        associated_alpha: false,
     })
 }
 
@@ -879,6 +996,8 @@ fn rgb_layout(
                 lab: None,
                 bits_per_sample: bits_vec.to_vec(),
                 wide_bits: None,
+                alpha_sample: None,
+                associated_alpha: false,
             });
         }
         return Err(image_error(
@@ -928,6 +1047,8 @@ fn rgb_layout(
         lab: None,
         bits_per_sample: bits_vec.to_vec(),
         wide_bits,
+        alpha_sample: None,
+        associated_alpha: false,
     })
 }
 
@@ -936,6 +1057,7 @@ fn rgba_layout(
     uniform: bool,
     bits: u16,
     float: bool,
+    extra: ExtraPlan,
     path: &Path,
     action: &str,
 ) -> Result<Layout> {
@@ -956,6 +1078,8 @@ fn rgba_layout(
                 lab: None,
                 bits_per_sample: bits_vec.to_vec(),
                 wide_bits: None,
+                alpha_sample: extra.alpha_sample,
+                associated_alpha: extra.associated,
             });
         }
         return Err(image_error(
@@ -1010,10 +1134,12 @@ fn rgba_layout(
         lab: None,
         bits_per_sample: bits_vec.to_vec(),
         wide_bits,
+        alpha_sample: extra.alpha_sample,
+        associated_alpha: extra.associated,
     })
 }
 
-fn cmyk_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
+fn cmyk_layout(bits_vec: &[u8], bits: u16, path: &Path, action: &str) -> Result<Layout> {
     let (color_type, source, sample_bytes) = match bits {
         8 => (ColorType::Rgb8, SourceColorType::Cmyk8, 1),
         16 => (ColorType::Rgb16, SourceColorType::Cmyk16, 2),
@@ -1038,12 +1164,20 @@ fn cmyk_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
         ycbcr: None,
         cicp: None,
         lab: None,
-        bits_per_sample: vec![bits as u8; 4],
+        bits_per_sample: bits_vec.to_vec(),
         wide_bits: None,
+        alpha_sample: None,
+        associated_alpha: false,
     })
 }
 
-fn cmyka_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
+fn cmyka_layout(
+    bits_vec: &[u8],
+    bits: u16,
+    extra: ExtraPlan,
+    path: &Path,
+    action: &str,
+) -> Result<Layout> {
     let (color_type, source, sample_bytes) = match bits {
         8 => (ColorType::Rgba8, SourceColorType::Cmyk8, 1),
         16 => (ColorType::Rgba16, SourceColorType::Cmyk16, 2),
@@ -1068,8 +1202,10 @@ fn cmyka_layout(bits: u16, path: &Path, action: &str) -> Result<Layout> {
         ycbcr: None,
         cicp: None,
         lab: None,
-        bits_per_sample: vec![bits as u8; 5],
+        bits_per_sample: bits_vec.to_vec(),
         wide_bits: None,
+        alpha_sample: extra.alpha_sample,
+        associated_alpha: extra.associated,
     })
 }
 
@@ -1479,10 +1615,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
     }
     // Associated alpha has the colour multiplied into it already, and every
     // image here carries the two apart.
-    let associated = numbers(&ifd, EXTRA_SAMPLES).first() == Some(&1);
-    let alpha = crate::pixel::alpha_channel(layout.color_type).is_some()
-        || (layout.separated && layout.channels == 5);
-    if associated && alpha {
+    if layout.associated_alpha && layout.alpha_sample.is_some() {
         unassociate(&mut buffer, &layout);
     }
     let color_type = if layout.separated && demand.preserve_cmyk {
@@ -1898,7 +2031,7 @@ fn convert_samples(raw: &[u8], shape: &SampleShape) -> Result<Vec<u8>> {
             );
             continue;
         }
-        if !shape.float && matches!(shape.bits, 3 | 5 | 6 | 7 | 9..=15) {
+        if !shape.float && shape.narrow.is_none() && matches!(shape.bits, 1..=7 | 9..=15) {
             unpack_bits_row(
                 row,
                 shape.sample_bits,
@@ -2190,6 +2323,7 @@ fn read_samples(
     let pixels = width as usize * height as usize;
     let plane_bytes = pixels * out_bytes;
     let kept = layout.channels;
+    let base_channels = kept - usize::from(layout.alpha_sample.is_some());
     let out_samples = if planar { 1 } else { kept };
     let planes = if planar { kept } else { 1 };
     let stride = if planar { plane_bytes } else { 0 };
@@ -2213,7 +2347,9 @@ fn read_samples(
     let direct_byte_aligned = uniform_bits
         && !chunks.tiled
         && chunks.chunk_width == width
-        && chunk_samples == out_samples
+        && (planar
+            || (chunk_samples == out_samples
+                && layout.alpha_sample.is_none_or(|a| a == out_samples - 1)))
         && matches!(compression, 1 | 5 | 8 | 32773 | 32946 | 34925 | 50000)
         && ((bits == 8 && !layout.float)
             || (bits == 16 && !layout.float)
@@ -2229,6 +2365,7 @@ fn read_samples(
         && chunks.chunk_width == width
         && !planar
         && chunk_samples == out_samples
+        && layout.alpha_sample.is_none_or(|a| a == out_samples - 1)
         && bits == 8
         && uniform_bits
         && matches!(compression, OLD_JPEG | MODERN_JPEG);
@@ -2241,13 +2378,18 @@ fn read_samples(
         let mut jobs: Vec<(usize, &mut [u8])> = Vec::with_capacity(total_bands);
         let total_len = buffer.len();
         let mut rest = buffer.as_mut_slice();
-        for plane in 0..planes {
+        for out_plane in 0..planes {
+            let src_plane = if !planar || out_plane < base_channels {
+                out_plane
+            } else {
+                layout.alpha_sample.expect("extra plane is alpha")
+            };
             let (plane_buf, next_plane) =
                 rest.split_at_mut(if planar { plane_bytes } else { total_len });
             rest = next_plane;
             let mut p_rest = plane_buf;
             for band in 0..down {
-                let index = plane * down + band;
+                let index = src_plane * down + band;
                 let (_, _, _, _, used_rows, _) = chunks.chunk(index);
                 let len = used_rows as usize * row_bytes_out;
                 let (band_buf, next_band) = p_rest.split_at_mut(len);
@@ -2417,9 +2559,17 @@ fn read_samples(
 
     for index in 0..chunks.len() {
         let (plane, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
-        if planar && plane >= kept {
-            continue;
-        }
+        let out_plane = if planar {
+            if plane < base_channels {
+                plane
+            } else if layout.alpha_sample == Some(plane) {
+                base_channels
+            } else {
+                continue;
+            }
+        } else {
+            0
+        };
         if chunks.is_sparse(index) {
             continue;
         }
@@ -2465,7 +2615,7 @@ fn read_samples(
             )?;
             let source_row = chunk_width as usize * chunk_samples * out_bytes;
             let target_row = width as usize * out_samples * out_bytes;
-            let target_base = if planar { plane * plane_bytes } else { 0 };
+            let target_base = if planar { out_plane * plane_bytes } else { 0 };
             for row in 0..used_rows as usize {
                 let from = &converted[row * source_row..];
                 let to = target_base
@@ -2476,7 +2626,8 @@ fn read_samples(
                     from,
                     used_columns as usize,
                     chunk_samples,
-                    out_samples,
+                    if planar { 1 } else { base_channels },
+                    if planar { None } else { layout.alpha_sample },
                     out_bytes,
                     to,
                 );
@@ -2544,7 +2695,8 @@ fn read_samples(
                     from,
                     used_columns as usize,
                     samples,
-                    out_samples,
+                    base_channels,
+                    layout.alpha_sample,
                     out_bytes,
                     to,
                 );
@@ -2624,7 +2776,7 @@ fn read_samples(
             };
             let source_row = chunk_width as usize * chunk_samples * out_bytes;
             let target_row = width as usize * out_samples * out_bytes;
-            let target_base = if planar { plane * plane_bytes } else { 0 };
+            let target_base = if planar { out_plane * plane_bytes } else { 0 };
             for row in 0..used_rows as usize {
                 let from = &converted[row * source_row..];
                 let to = target_base
@@ -2635,7 +2787,8 @@ fn read_samples(
                     from,
                     used_columns as usize,
                     chunk_samples,
-                    out_samples,
+                    if planar { 1 } else { base_channels },
+                    if planar { None } else { layout.alpha_sample },
                     out_bytes,
                     to,
                 );
@@ -2676,7 +2829,7 @@ fn read_samples(
             };
         let source_row = chunk_width as usize * chunk_samples * out_bytes;
         let target_row = width as usize * out_samples * out_bytes;
-        let target_base = if planar { plane * plane_bytes } else { 0 };
+        let target_base = if planar { out_plane * plane_bytes } else { 0 };
         for row in 0..used_rows as usize {
             let from = &converted[row * source_row..];
             let to = target_base
@@ -2687,7 +2840,8 @@ fn read_samples(
                 from,
                 used_columns as usize,
                 chunk_samples,
-                out_samples,
+                if planar { 1 } else { base_channels },
+                if planar { None } else { layout.alpha_sample },
                 out_bytes,
                 to,
             );
@@ -3374,14 +3528,7 @@ fn palette_indices(
             )
         })?;
         let mut raw = decoder.decode(&mut state, index, limit, chunk_width, stored_rows)?;
-        if predictor != 1 {
-            if bits != 8 {
-                return Err(image_error(
-                    "decode",
-                    path,
-                    "a predictor over packed palette indices is not one this reader undoes",
-                ));
-            }
+        if predictor != 1 && bits == 8 {
             for row in raw.to_mut().chunks_exact_mut(chunk_row) {
                 if !codecs::unpredict_native(row, predictor, 1, 1, &mut scratch) {
                     return Err(image_error(
@@ -3391,6 +3538,12 @@ fn palette_indices(
                     ));
                 }
             }
+        } else if predictor != 1 && predictor != 2 {
+            return Err(image_error(
+                "decode",
+                path,
+                "the predictor is not one this reader undoes",
+            ));
         }
         let mut row_values = Vec::with_capacity(chunk_width as usize);
         for row in 0..used_rows as usize {
@@ -3401,6 +3554,14 @@ fn palette_indices(
                 bits,
                 &mut row_values,
             );
+            if predictor == 2 && bits < 8 {
+                let max = (1u16 << bits) - 1;
+                let mut acc = 0u16;
+                for v in &mut row_values {
+                    acc = acc.wrapping_add(*v) & max;
+                    *v = acc;
+                }
+            }
             let target = (y0 as usize + row) * width as usize + x0 as usize;
             indices[target..target + used_columns as usize]
                 .copy_from_slice(&row_values[..used_columns as usize]);
@@ -3499,27 +3660,44 @@ fn palette_buffer(
     Ok(out)
 }
 
-/// Writes one decoded row into the frame buffer, dropping any samples past the
-/// channels the layout keeps.
+/// Writes one decoded row into the frame buffer, keeping the `base_channels`
+/// colour samples and, when set, the single alpha sample at `alpha_sample`.
 #[allow(clippy::too_many_arguments)]
 fn store_row(
     buffer: &mut [u8],
     from: &[u8],
     columns: usize,
     from_samples: usize,
-    to_samples: usize,
+    base_channels: usize,
+    alpha_sample: Option<usize>,
     sample_bytes: usize,
     to: usize,
 ) {
-    if from_samples == to_samples {
+    let to_samples = base_channels + usize::from(alpha_sample.is_some());
+    if from_samples == to_samples && alpha_sample.is_none_or(|a| a == to_samples - 1) {
         let len = columns * to_samples * sample_bytes;
         buffer[to..to + len].copy_from_slice(&from[..len]);
-    } else {
-        let keep = to_samples * sample_bytes;
-        for column in 0..columns {
-            let src = column * from_samples * sample_bytes;
-            buffer[to + column * keep..to + (column + 1) * keep]
-                .copy_from_slice(&from[src..src + keep]);
+        return;
+    }
+    let keep = base_channels * sample_bytes;
+    let out_stride = to_samples * sample_bytes;
+    match alpha_sample {
+        None => {
+            for column in 0..columns {
+                let src = column * from_samples * sample_bytes;
+                let dst = to + column * out_stride;
+                buffer[dst..dst + keep].copy_from_slice(&from[src..src + keep]);
+            }
+        }
+        Some(alpha) => {
+            let alpha_off = alpha * sample_bytes;
+            for column in 0..columns {
+                let src = column * from_samples * sample_bytes;
+                let dst = to + column * out_stride;
+                buffer[dst..dst + keep].copy_from_slice(&from[src..src + keep]);
+                buffer[dst + keep..dst + out_stride]
+                    .copy_from_slice(&from[src + alpha_off..src + alpha_off + sample_bytes]);
+            }
         }
     }
 }
@@ -3853,16 +4031,19 @@ mod tests {
     /// modulo the range its samples hold.
     #[test]
     fn a_compressed_sub_byte_predictor_is_undone() {
-        // One row of eight one-bit samples, stored as differences modulo two:
+        use std::io::Write;
+        // Two rows of eight one-bit samples, stored as differences modulo two:
         // `0,1,0,1,1,0,1,0` becomes `0,1,1,1,0,1,1,1` (0x77).
-        let strip = [0x01u8, 0x77, 0x77];
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&[0x77u8, 0x77]).expect("deflate write");
+        let strip = encoder.finish().expect("deflate finish");
         let entry_count = 10usize;
         let payload_start = (8 + 2 + entry_count * 12 + 4) as u32;
         let entries = [
             (IMAGE_WIDTH, 4u16, 1u32, &8u32.to_le_bytes()[..]),
             (IMAGE_LENGTH, 4, 1, &2u32.to_le_bytes()[..]),
             (BITS_PER_SAMPLE, 3, 1, &1u16.to_le_bytes()[..]),
-            (COMPRESSION, 3, 1, &32773u16.to_le_bytes()[..]),
+            (COMPRESSION, 3, 1, &8u16.to_le_bytes()[..]),
             (PHOTOMETRIC, 3, 1, &1u16.to_le_bytes()[..]),
             (SAMPLES_PER_PIXEL, 3, 1, &1u16.to_le_bytes()[..]),
             (ROWS_PER_STRIP, 4, 1, &2u32.to_le_bytes()[..]),
@@ -3883,6 +4064,38 @@ mod tests {
             panic!("expected interleaved");
         };
         assert_eq!(buffer, [0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0]);
+    }
+
+    /// PackBits does not use TIFF predictors, so `PREDICTOR = 2` is ignored.
+    #[test]
+    fn packbits_predictor_is_ignored() {
+        let strip = [0x01u8, 0xaa, 0x55];
+        let entry_count = 10usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 1, &8u16.to_le_bytes()[..]),
+            (COMPRESSION, 3, 1, &32773u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &1u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &1u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (PREDICTOR, 3, 1, &2u16.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (_, decoded) = decode_bytes_tiff(tiff);
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(buffer, [0xaa, 0x55]);
     }
 
     /// The picture one fixture decodes to, in one buffer. A decode hands over
@@ -4410,6 +4623,8 @@ mod tests {
             lab: None,
             bits_per_sample: vec![8; 4],
             wide_bits: None,
+            alpha_sample: None,
+            associated_alpha: false,
         };
         assert!(inks_to_channels(&[0; 7], &layout).is_err());
         assert!(
@@ -4437,6 +4652,8 @@ mod tests {
             lab: None,
             bits_per_sample: vec![8; 3],
             wide_bits: None,
+            alpha_sample: None,
+            associated_alpha: false,
         };
         // Two pixels, three channels, held as three planes of two samples.
         let planes = [10u8, 11, 20, 21, 30, 31];
@@ -5149,5 +5366,304 @@ mod tests {
             panic!("expected interleaved");
         };
         assert_eq!(b1, b4);
+    }
+
+    fn probe_bytes_tiff(bytes: Vec<u8>) -> Result<ImageInfo> {
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        crate::decoder::probe_source(Source::from_bytes(arc), false, false)
+    }
+
+    #[test]
+    fn invalid_and_float_predictors_are_refused_at_probe() {
+        for pred in [99u16, 3u16] {
+            let entry_count = 10usize;
+            let payload_start = (8 + 2 + entry_count * 12 + 4) as u32;
+            let entries = [
+                (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+                (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+                (BITS_PER_SAMPLE, 3, 1, &8u16.to_le_bytes()[..]),
+                (COMPRESSION, 3, 1, &8u16.to_le_bytes()[..]),
+                (PHOTOMETRIC, 3, 1, &1u16.to_le_bytes()[..]),
+                (SAMPLES_PER_PIXEL, 3, 1, &1u16.to_le_bytes()[..]),
+                (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+                (PREDICTOR, 3, 1, &pred.to_le_bytes()[..]),
+                (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+                (STRIP_BYTE_COUNTS, 4, 1, &2u32.to_le_bytes()[..]),
+            ];
+            let mut tiff = build_tiff_le(&entries, &[]);
+            tiff.extend_from_slice(&[0, 0]);
+            assert!(
+                probe_bytes_tiff(tiff).is_err(),
+                "predictor {pred} on u8 deflate should be refused at probe"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_byte_palette_predictor_is_undone() {
+        use std::io::Write;
+        // 4-bit indices: want [1, 3, 2, 0]. Mod-16 diffs: [1, 2, 15, 14] -> [0x12, 0xfe].
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&[0x12u8, 0xfe]).expect("deflate write");
+        let strip = encoder.finish().expect("deflate finish");
+        let mut cmap = vec![0u16; 3 * 16];
+        for i in 0..16u16 {
+            cmap[i as usize] = i * 4096;
+            cmap[16 + i as usize] = (15 - i) * 4096;
+            cmap[32 + i as usize] = 0;
+        }
+        let cmap_bytes: Vec<u8> = cmap.into_iter().flat_map(u16::to_le_bytes).collect();
+        let entry_count = 11usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + cmap_bytes.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &4u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 1, &4u16.to_le_bytes()[..]),
+            (COMPRESSION, 3, 1, &8u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &3u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &1u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (PREDICTOR, 3, 1, &2u16.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+            (COLOR_MAP, 3, 48, &cmap_bytes[..]),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        let expected: Vec<u8> = [1u8, 3, 2, 0]
+            .into_iter()
+            .flat_map(|i| [(i * 16), ((15 - i) * 16), 0])
+            .collect();
+        assert_eq!(buffer, expected);
+    }
+
+    #[test]
+    fn four_bit_rgb_scales_to_full_byte() {
+        // Two 4-bit RGB pixels: (0, 8, 15) and (15, 0, 8) -> 0x08, 0xff, 0x08.
+        let strip = [0x08u8, 0xff, 0x08];
+        let bps: Vec<u8> = [4u16, 4, 4]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let entry_count = 9usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 3, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &2u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &3u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { buffer, .. } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(buffer, [0, 136, 255, 255, 0, 136]);
+    }
+
+    #[test]
+    fn cmyk_extra_sample_zero_drops_to_cmyk() {
+        let strip = [0u8, 0, 0, 0, 77];
+        let bps: Vec<u8> = [8u16; 5].into_iter().flat_map(u16::to_le_bytes).collect();
+        let entry_count = 10usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &1u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 5, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &5u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &5u16.to_le_bytes()[..]),
+            (EXTRA_SAMPLES, 3, 1, &0u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let arc: Arc<[u8]> = Arc::from(tiff);
+        let info = crate::decoder::probe_source(Source::from_bytes(arc), false, false)
+            .expect("cmyk probes");
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let decoded = crate::decoder::decode(
+            &info,
+            Demand {
+                preserve_cmyk: true,
+                ..Demand::ALL
+            },
+        )
+        .expect("cmyk decodes");
+        let Pixels::Interleaved { color_type, buffer } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(color_type, ColorType::Cmyk8);
+        assert_eq!(buffer, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn lab_extra_sample_zero_drops_to_rgb8() {
+        let strip = [255u8, 0, 0, 99];
+        let bps: Vec<u8> = [8u16; 4].into_iter().flat_map(u16::to_le_bytes).collect();
+        let entry_count = 10usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &1u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 4, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &8u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &4u16.to_le_bytes()[..]),
+            (EXTRA_SAMPLES, 3, 1, &0u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (
+                STRIP_BYTE_COUNTS,
+                4,
+                1,
+                &(strip.len() as u32).to_le_bytes()[..],
+            ),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&strip);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { color_type, buffer } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(color_type, ColorType::Rgb8);
+        assert_eq!(buffer, [255, 255, 255]);
+    }
+
+    #[test]
+    fn rgb_multiple_extra_samples_chunky_and_planar() {
+        let bps: Vec<u8> = [8u16; 5].into_iter().flat_map(u16::to_le_bytes).collect();
+        // Chunky: [0, 2] keeps RGB + sample 4 as unassociated alpha.
+        // [0, 1] keeps RGB + sample 4 as associated alpha (unassociated on decode).
+        // [0, 0] drops both extra samples to Rgb8.
+        for (extra, expected_color, expected_buf) in [
+            (
+                [0u16, 2],
+                ColorType::Rgba8,
+                vec![50u8, 0, 0, 128, 10, 20, 30, 200],
+            ),
+            (
+                [0u16, 1],
+                ColorType::Rgba8,
+                vec![100u8, 0, 0, 128, 13, 26, 38, 200],
+            ),
+            ([0u16, 0], ColorType::Rgb8, vec![50u8, 0, 0, 10, 20, 30]),
+        ] {
+            let strip = [50u8, 0, 0, 99, 128, 10, 20, 30, 88, 200];
+            let extra_bytes: Vec<u8> = extra.into_iter().flat_map(u16::to_le_bytes).collect();
+            let entry_count = 10usize;
+            let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+            let entries = [
+                (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+                (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+                (BITS_PER_SAMPLE, 3, 5, &bps[..]),
+                (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+                (PHOTOMETRIC, 3, 1, &2u16.to_le_bytes()[..]),
+                (SAMPLES_PER_PIXEL, 3, 1, &5u16.to_le_bytes()[..]),
+                (EXTRA_SAMPLES, 3, 2, &extra_bytes[..]),
+                (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+                (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+                (
+                    STRIP_BYTE_COUNTS,
+                    4,
+                    1,
+                    &(strip.len() as u32).to_le_bytes()[..],
+                ),
+            ];
+            let mut tiff = build_tiff_le(&entries, &[]);
+            tiff.extend_from_slice(&strip);
+            let (info, decoded) = decode_bytes_tiff(tiff);
+            assert_eq!(info.format, PixelFormat::Rgb8, "extra={extra:?}");
+            let Pixels::Interleaved { color_type, buffer } = decoded.pixels else {
+                panic!("expected interleaved");
+            };
+            assert_eq!(color_type, expected_color, "extra={extra:?}");
+            assert_eq!(buffer, expected_buf, "extra={extra:?}");
+        }
+
+        // Planar: [0, 2] skips plane 3 and maps plane 4 to output plane 3.
+        let extra_bytes: Vec<u8> = [0u16, 2].into_iter().flat_map(u16::to_le_bytes).collect();
+        let entry_count = 11usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len() + 40) as u32;
+        let offsets: Vec<u8> = [0u32, 2, 4, 6, 8]
+            .into_iter()
+            .flat_map(|d| (payload_start + d).to_le_bytes())
+            .collect();
+        let counts: Vec<u8> = [2u32; 5].into_iter().flat_map(u32::to_le_bytes).collect();
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &2u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 5, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &2u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &5u16.to_le_bytes()[..]),
+            (PLANAR_CONFIGURATION, 3, 1, &2u16.to_le_bytes()[..]),
+            (EXTRA_SAMPLES, 3, 2, &extra_bytes[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 5, &offsets[..]),
+            (STRIP_BYTE_COUNTS, 4, 5, &counts[..]),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&[10, 40, 20, 50, 30, 60, 99, 88, 128, 200]);
+        let (info, decoded) = decode_bytes_tiff(tiff);
+        assert_eq!(info.format, PixelFormat::Rgb8);
+        let Pixels::Interleaved { color_type, buffer } = decoded.pixels else {
+            panic!("expected interleaved");
+        };
+        assert_eq!(color_type, ColorType::Rgba8);
+        assert_eq!(buffer, [10, 20, 30, 128, 40, 50, 60, 200]);
+    }
+
+    #[test]
+    fn unknown_extra_sample_is_refused_at_probe() {
+        let bps: Vec<u8> = [8u16; 4].into_iter().flat_map(u16::to_le_bytes).collect();
+        let entry_count = 10usize;
+        let payload_start = (8 + 2 + entry_count * 12 + 4 + bps.len()) as u32;
+        let entries = [
+            (IMAGE_WIDTH, 4u16, 1u32, &1u32.to_le_bytes()[..]),
+            (IMAGE_LENGTH, 4, 1, &1u32.to_le_bytes()[..]),
+            (BITS_PER_SAMPLE, 3, 4, &bps[..]),
+            (COMPRESSION, 3, 1, &1u16.to_le_bytes()[..]),
+            (PHOTOMETRIC, 3, 1, &2u16.to_le_bytes()[..]),
+            (SAMPLES_PER_PIXEL, 3, 1, &4u16.to_le_bytes()[..]),
+            (EXTRA_SAMPLES, 3, 1, &3u16.to_le_bytes()[..]),
+            (ROWS_PER_STRIP, 4, 1, &1u32.to_le_bytes()[..]),
+            (STRIP_OFFSETS, 4, 1, &payload_start.to_le_bytes()[..]),
+            (STRIP_BYTE_COUNTS, 4, 1, &4u32.to_le_bytes()[..]),
+        ];
+        let mut tiff = build_tiff_le(&entries, &[]);
+        tiff.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(probe_bytes_tiff(tiff).is_err());
     }
 }
