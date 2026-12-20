@@ -267,7 +267,6 @@ dependencies = [
  "gambaran-dasar",
  "gamut-ifd",
  "half",
- "hayro-ccitt",
  "hayro-jpeg2000",
  "hpvcd",
  "jxl",
@@ -283,6 +282,7 @@ dependencies = [
  "weezl",
  "wpd",
  "zune-core",
+ "zune-inflate",
  "zune-jpeg",
  "zune-png",
 ]
@@ -343,12 +343,6 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-
-[[package]]
-name = "hayro-ccitt"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
 
 [[package]]
 name = "hayro-jpeg2000"

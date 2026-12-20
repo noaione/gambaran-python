@@ -45,6 +45,8 @@ use crate::{
 };
 
 mod codecs;
+mod fax;
+mod lzw;
 
 const IMAGE_WIDTH: u16 = 256;
 const IMAGE_LENGTH: u16 = 257;
@@ -1357,6 +1359,17 @@ fn row_bytes(chunk_width: u32, samples: usize, bits: u32) -> Result<usize> {
         .map_err(|_| ImgSeqError::new("a chunk row is larger than this platform can count"))
 }
 
+/// How many threads a TIFF decode may use for independent chunk bands.
+fn decode_threads(bands: usize, output_bytes: usize, compression: u16) -> usize {
+    if compression == 1 || bands <= 1 || output_bytes < (1 << 18) {
+        return 1;
+    }
+    let limit = gambaran_dasar::threads::requested().unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    limit.min(bands).max(1)
+}
+
 /// The state one chunk decoder needs, gathered so the call sites stay legible.
 struct ChunkDecoder<'a> {
     data: &'a [u8],
@@ -1370,10 +1383,16 @@ struct ChunkDecoder<'a> {
 impl<'a> ChunkDecoder<'a> {
     /// One chunk's bytes after its codec, reversed for `FillOrder` if needed.
     ///
-    /// An uncompressed chunk is borrowed from the file rather than copied: the
-    /// bytes are already what the caller reads, and a 12 MiB page would
-    /// otherwise pay for a copy it never changes.
-    fn decode(&self, index: usize, limit: usize, columns: u32, rows: u32) -> Result<Cow<'a, [u8]>> {
+    /// An uncompressed chunk with normal bit order is borrowed from the file
+    /// rather than copied.
+    fn decode<'s>(
+        &self,
+        state: &'s mut codecs::DecompressState,
+        index: usize,
+        limit: usize,
+        columns: u32,
+        rows: u32,
+    ) -> Result<Cow<'a, [u8]>> {
         let slice = chunk_bytes(self.data, self.chunks, index, self.path)?;
         if self.compression == 1 && self.fill_order != 2 {
             if slice.len() < limit {
@@ -1385,23 +1404,26 @@ impl<'a> ChunkDecoder<'a> {
             }
             return Ok(Cow::Borrowed(&slice[..limit]));
         }
-        let mut raw = slice.to_vec();
-        if self.fill_order == 2 {
-            raw.iter_mut().for_each(|byte| *byte = byte.reverse_bits());
-        }
-        let mut unpacked = if matches!(self.compression, 2..=4) {
-            let fax = codecs::Fax {
-                compression: self.compression,
-                options: self.options,
-                columns,
-            };
-            codecs::unfax(&raw, &fax, rows)
-                .ok_or_else(|| image_error("decode", self.path, "a fax chunk is cut short"))?
+        let mut unpacked = vec![0u8; limit];
+        let written = if matches!(self.compression, 2..=4) {
+            state
+                .unfax_bits(
+                    self.compression,
+                    self.fill_order,
+                    self.options,
+                    slice,
+                    columns as usize,
+                    rows as usize,
+                    &mut unpacked,
+                )
+                .ok_or_else(|| image_error("decode", self.path, "a fax chunk is cut short"))?;
+            limit
         } else {
-            codecs::unpack(self.compression, &raw, limit)
+            state
+                .unpack_into(self.compression, self.fill_order, 1, slice, &mut unpacked)
                 .map_err(|error| image_error("decode", self.path, error))?
         };
-        if unpacked.len() < limit {
+        if written < limit {
             return Err(image_error(
                 "decode",
                 self.path,
@@ -1649,43 +1671,195 @@ fn read_samples(
     let planes = if planar { samples } else { 1 };
     let stride = if planar { plane_bytes } else { 0 };
     let mut buffer = vec![0u8; plane_bytes * samples];
+    let t4_options = number(ifd, T4_OPTIONS, 0) as u32;
     let decoder = ChunkDecoder {
         data,
         chunks: &chunks,
         path,
         compression,
         fill_order,
-        options: number(ifd, T4_OPTIONS, 0) as u32,
+        options: t4_options,
     };
+
+    // Full-width strips write into disjoint slices of `buffer`, so bands can
+    // decode directly in place and across threads with zero extra copies.
+    let direct_byte_aligned = !chunks.tiled
+        && chunks.chunk_width == width
+        && matches!(compression, 1 | 5 | 8 | 32773 | 32946 | 34925 | 50000)
+        && ((bits == 8 && !layout.float)
+            || (bits == 16 && !layout.float)
+            || (bits == 32 && !layout.float)
+            || (bits == 32 && layout.float));
+    let direct_fax = !chunks.tiled
+        && chunks.chunk_width == width
+        && !planar
+        && samples == 1
+        && bits == 1
+        && matches!(compression, 2..=4);
+    let direct_jpeg = !chunks.tiled
+        && chunks.chunk_width == width
+        && !planar
+        && bits == 8
+        && matches!(compression, OLD_JPEG | MODERN_JPEG);
+
+    if direct_byte_aligned || direct_fax || direct_jpeg {
+        let row_bytes_out = width as usize * chunk_samples * out_bytes;
+        let down = chunks.down as usize;
+        let total_bands = planes * down;
+        let threads = decode_threads(total_bands, buffer.len(), compression);
+        let mut jobs: Vec<(usize, &mut [u8])> = Vec::with_capacity(total_bands);
+        let total_len = buffer.len();
+        let mut rest = buffer.as_mut_slice();
+        for plane in 0..planes {
+            let (plane_buf, next_plane) =
+                rest.split_at_mut(if planar { plane_bytes } else { total_len });
+            rest = next_plane;
+            let mut p_rest = plane_buf;
+            for band in 0..down {
+                let index = plane * down + band;
+                let (_, _, _, _, used_rows, _) = chunks.chunk(index);
+                let len = used_rows as usize * row_bytes_out;
+                let (band_buf, next_band) = p_rest.split_at_mut(len);
+                p_rest = next_band;
+                jobs.push((index, band_buf));
+            }
+        }
+        let sample_size = (bits / 8) as usize;
+        let tables = if direct_jpeg {
+            ifd.get(JPEG_TABLES).and_then(Value::as_bytes)
+        } else {
+            None
+        };
+        let work_one =
+            |index: usize, dest: &mut [u8], state: &mut codecs::DecompressState| -> Result<()> {
+                let (_, _, _, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
+                debug_assert_eq!(stored_rows, used_rows);
+                let source = chunk_bytes(data, &chunks, index, path)?;
+                if direct_fax {
+                    let (white, black) = if photometric == 0 {
+                        (1u8, 0u8)
+                    } else {
+                        (0u8, 1u8)
+                    };
+                    state
+                        .unfax_bytes(
+                            compression,
+                            fill_order,
+                            t4_options,
+                            source,
+                            chunk_width as usize,
+                            used_rows as usize,
+                            white,
+                            black,
+                            dest,
+                        )
+                        .ok_or_else(|| image_error("decode", path, "a fax chunk is cut short"))?;
+                    return Ok(());
+                }
+                if direct_jpeg {
+                    if jpeg_raster_into(
+                        tables,
+                        source,
+                        photometric,
+                        chunk_width,
+                        used_rows,
+                        samples,
+                        dest,
+                        &mut state.jpeg_scratch,
+                        path,
+                    )? {
+                        return Ok(());
+                    }
+                    // Strip dimensions differed from JPEG frame: fall back to buffered decode.
+                    let raster = jpeg_raster(ifd, source, photometric, path)?;
+                    if raster.channels != samples
+                        || raster.sample_bytes != out_bytes
+                        || raster.width < chunk_width
+                        || raster.height < used_rows
+                    {
+                        return Err(image_error(
+                            "decode",
+                            path,
+                            "a chunk decoded to a layout the directory did not describe",
+                        ));
+                    }
+                    let src_row = raster.width as usize * samples * out_bytes;
+                    for r in 0..used_rows as usize {
+                        dest[r * row_bytes_out..(r + 1) * row_bytes_out].copy_from_slice(
+                            &raster.bytes[r * src_row..r * src_row + row_bytes_out],
+                        );
+                    }
+                    return Ok(());
+                }
+                let written = state
+                    .unpack_into(compression, fill_order, predictor, source, dest)
+                    .map_err(|error| image_error("decode", path, error))?;
+                if written < dest.len() {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "a chunk holds less than the page states",
+                    ));
+                }
+                if predictor == 2 {
+                    for row in dest.chunks_exact_mut(row_bytes_out) {
+                        codecs::to_native_in_place(row, sample_size, little);
+                        if !codecs::unpredict_native(
+                            row,
+                            2,
+                            sample_size,
+                            chunk_samples,
+                            &mut state.predictor_scratch,
+                        ) {
+                            return Err(image_error(
+                                "decode",
+                                path,
+                                "the predictor is not one this reader undoes",
+                            ));
+                        }
+                        if photometric == 0 {
+                            codecs::invert_in_place(row, sample_size, layout.float, layout.signed);
+                        }
+                    }
+                } else if predictor == 3 {
+                    for row in dest.chunks_exact_mut(row_bytes_out) {
+                        if !codecs::unpredict_native(
+                            row,
+                            3,
+                            sample_size,
+                            chunk_samples,
+                            &mut state.predictor_scratch,
+                        ) {
+                            return Err(image_error(
+                                "decode",
+                                path,
+                                "the predictor is not one this reader undoes",
+                            ));
+                        }
+                        if photometric == 0 {
+                            codecs::invert_in_place(row, sample_size, layout.float, layout.signed);
+                        }
+                    }
+                } else if sample_size > 1 && little != cfg!(target_endian = "little") {
+                    codecs::to_native_in_place(dest, sample_size, little);
+                    if photometric == 0 {
+                        codecs::invert_in_place(dest, sample_size, layout.float, layout.signed);
+                    }
+                } else if photometric == 0 {
+                    codecs::invert_in_place(dest, sample_size, layout.float, layout.signed);
+                }
+                Ok(())
+            };
+        run_jobs(jobs, threads, work_one)?;
+        return Ok((buffer, planes, stride));
+    }
+
+    let mut state = codecs::DecompressState::default();
     let mut scratch = Vec::new();
 
     for index in 0..chunks.len() {
         let (plane, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
         let used_columns = chunk_width.min(width - x0);
-        // A strip with no predictor, bit order or sub-byte packing is the
-        // whole picture's row bytes: unpack it straight into the frame buffer
-        // instead of through a chunk vector and a row copy.
-        if !planar
-            && !chunks.tiled
-            && chunk_width == width
-            && stored_rows == used_rows
-            && bits == 8
-            && photometric != 0
-            && fill_order == 1
-            && predictor == 1
-            && matches!(compression, 1 | 8 | 32946 | 32773)
-        {
-            let row = width as usize * samples;
-            let start = y0 as usize * row;
-            let length = used_rows as usize * row;
-            let dest = buffer
-                .get_mut(start..start + length)
-                .ok_or_else(|| image_error("decode", path, "a strip runs past the picture"))?;
-            let source = chunk_bytes(data, &chunks, index, path)?;
-            codecs::unpack_into(compression, source, dest)
-                .map_err(|error| image_error("decode", path, error))?;
-            continue;
-        }
         if compression == LERC {
             if fill_order != 1 || predictor != 1 {
                 return Err(image_error(
@@ -1803,7 +1977,7 @@ fn read_samples(
                 "a chunk is larger than this platform can hold",
             )
         })?;
-        let mut raw = decoder.decode(index, limit, chunk_width, stored_rows)?;
+        let mut raw = decoder.decode(&mut state, index, limit, chunk_width, stored_rows)?;
         if predictor != 1 {
             if bits <= 4 {
                 return Err(image_error(
@@ -1813,8 +1987,12 @@ fn read_samples(
                 ));
             }
             let size = (bits / 8) as usize;
+            let native_bytes = predictor == 3;
             for row in raw.to_mut().chunks_exact_mut(bytes) {
-                if !codecs::unpredict(row, predictor, size, chunk_samples, little, &mut scratch) {
+                if predictor == 2 {
+                    codecs::to_native_in_place(row, size, little);
+                }
+                if !codecs::unpredict_native(row, predictor, size, chunk_samples, &mut scratch) {
                     return Err(image_error(
                         "decode",
                         path,
@@ -1822,13 +2000,60 @@ fn read_samples(
                     ));
                 }
             }
+            let native_order = match (bits, layout.float) {
+                (16, false) => true,
+                (32, false) => true,
+                (32, true) => native_bytes || true,
+                _ => false,
+            };
+            let raw = raw.as_ref();
+            let converted: Cow<'_, [u8]> = if photometric != 0 && (bits == 8 || native_order) {
+                Cow::Borrowed(raw)
+            } else {
+                Cow::Owned(
+                    convert_samples(
+                        raw,
+                        &SampleShape {
+                            row_bytes: bytes,
+                            bits,
+                            float: layout.float,
+                            signed: layout.signed,
+                            narrow: layout.narrow,
+                            photometric,
+                            predictor,
+                            little: if predictor == 2 || predictor == 3 {
+                                cfg!(target_endian = "little")
+                            } else {
+                                little
+                            },
+                            chunk_width,
+                            chunk_samples,
+                            out_bytes,
+                        },
+                    )
+                    .map_err(|error| image_error("decode", path, error))?,
+                )
+            };
+            let source_row = chunk_width as usize * chunk_samples * out_bytes;
+            let target_row = if planar {
+                width as usize * out_bytes
+            } else {
+                width as usize * samples * out_bytes
+            };
+            let target_base = if planar { plane * plane_bytes } else { 0 };
+            for row in 0..used_rows as usize {
+                let from = &converted[row * source_row..];
+                let to = target_base
+                    + (y0 as usize + row) * target_row
+                    + x0 as usize * chunk_samples * out_bytes;
+                let len = used_columns as usize * chunk_samples * out_bytes;
+                buffer[to..to + len].copy_from_slice(&from[..len]);
+            }
+            continue;
         }
-        // Samples already in the width and byte order a frame wants need no
-        // expansion or swap: the predictor and the bit order were undone in
-        // place, so the chunk is the row bytes the frame takes.
         let native_order = match (bits, layout.float) {
             (16, false) => little == cfg!(target_endian = "little"),
-            (32, true) => predictor == 3 || little == cfg!(target_endian = "little"),
+            (32, true) => little == cfg!(target_endian = "little"),
             _ => false,
         };
         let raw = raw.as_ref();
@@ -1872,6 +2097,53 @@ fn read_samples(
         }
     }
     Ok((buffer, planes, stride))
+}
+
+/// Runs `work` over `jobs`, executing on the current thread plus `threads - 1`
+/// scoped workers.
+fn run_jobs<T, F>(jobs: Vec<(usize, &mut [T])>, threads: usize, work: F) -> Result<()>
+where
+    T: Send,
+    F: Fn(usize, &mut [T], &mut codecs::DecompressState) -> Result<()> + Sync,
+{
+    if threads <= 1 {
+        let mut state = codecs::DecompressState::default();
+        for (index, dest) in jobs {
+            work(index, dest, &mut state)?;
+        }
+        return Ok(());
+    }
+    let queue = std::sync::Mutex::new(jobs.into_iter());
+    let first_error = std::sync::Mutex::new(None::<ImgSeqError>);
+    let worker = || {
+        let mut state = codecs::DecompressState::default();
+        loop {
+            if first_error.lock().unwrap().is_some() {
+                break;
+            }
+            let next = queue.lock().unwrap().next();
+            let Some((index, dest)) = next else {
+                break;
+            };
+            if let Err(err) = work(index, dest, &mut state) {
+                let mut slot = first_error.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..threads - 1 {
+            scope.spawn(worker);
+        }
+        worker();
+    });
+    match first_error.into_inner().unwrap() {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Expands LERC's native typed samples into the frame's bytes.
@@ -1977,6 +2249,60 @@ fn lerc_native(
         }
     }
     Ok(out)
+}
+
+/// Decodes one jpeg strip directly into `dest` when dimensions match.
+/// Returns `Ok(false)` if the JPEG frame is larger/smaller than `(width, height)`.
+#[allow(clippy::too_many_arguments)]
+fn jpeg_raster_into(
+    tables: Option<&[u8]>,
+    strip: &[u8],
+    photometric: u16,
+    width: u32,
+    height: u32,
+    samples: usize,
+    dest: &mut [u8],
+    scratch: &mut Vec<u8>,
+    path: &Path,
+) -> Result<bool> {
+    use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    use zune_jpeg::JpegDecoder;
+
+    let data: &[u8] = match tables {
+        Some(tables) if tables.len() >= 2 && strip.len() >= 2 => {
+            scratch.clear();
+            scratch.reserve(tables.len() - 2 + strip.len() - 2);
+            scratch.extend_from_slice(&tables[..tables.len() - 2]);
+            scratch.extend_from_slice(&strip[2..]);
+            scratch.as_slice()
+        }
+        _ => strip,
+    };
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder
+        .decode_headers()
+        .map_err(|error| image_error("decode", path, error))?;
+    let (jw, jh) = decoder
+        .dimensions()
+        .ok_or_else(|| image_error("decode", path, "the jpeg states no dimensions"))?;
+    let output = match photometric {
+        6 => ColorSpace::YCbCr,
+        0 | 1 => ColorSpace::Luma,
+        _ => ColorSpace::RGB,
+    };
+    let channels = if output == ColorSpace::Luma { 1 } else { 3 };
+    if jw != width as usize || jh != height as usize || channels != samples {
+        return Ok(false);
+    }
+    decoder.set_options(decoder.options().jpeg_set_out_colorspace(output));
+    decoder
+        .decode_into(dest)
+        .map_err(|error| image_error("decode", path, error))?;
+    Ok(true)
 }
 
 /// Decodes one jpeg strip into interleaved samples.
@@ -2179,6 +2505,7 @@ fn ycbcr_planes(
         ));
     }
     let unit = across * down + 2;
+    let mut state = codecs::DecompressState::default();
     let decoder = ChunkDecoder {
         data,
         chunks: &chunks,
@@ -2211,7 +2538,7 @@ fn ycbcr_planes(
         };
         let row_bytes = unit_columns * unit;
         let limit = row_bytes * unit_rows;
-        let raw = decoder.decode(index, limit, chunk_width, stored_rows)?;
+        let raw = decoder.decode(&mut state, index, limit, chunk_width, stored_rows)?;
         // A strip that covers the screen's full width and a whole number of
         // unit rows needs no per-sample bounds checks, which is the common
         // TIFF-FX case. The three legal samplings are unrolled so the inner
@@ -2306,7 +2633,7 @@ fn palette_indices(
     }
     let fill_order = number(ifd, FILL_ORDER, 1) as u16;
     let predictor = number(ifd, PREDICTOR, 1) as u16;
-    let little = order == ByteOrder::LittleEndian;
+    let _ = order;
     let chunks = Chunks::new(ifd, width, height, 1, false)?;
     let mut indices = vec![0u16; width as usize * height as usize];
     let decoder = ChunkDecoder {
@@ -2318,6 +2645,7 @@ fn palette_indices(
         options: number(ifd, T4_OPTIONS, 0) as u32,
     };
     let mut scratch = Vec::new();
+    let mut state = codecs::DecompressState::default();
     for index in 0..chunks.len() {
         let (_, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
         let used_columns = chunk_width.min(width - x0);
@@ -2331,7 +2659,7 @@ fn palette_indices(
                 "a chunk is larger than this platform can hold",
             )
         })?;
-        let mut raw = decoder.decode(index, limit, chunk_width, stored_rows)?;
+        let mut raw = decoder.decode(&mut state, index, limit, chunk_width, stored_rows)?;
         if predictor != 1 {
             if bits != 8 {
                 return Err(image_error(
@@ -2341,7 +2669,7 @@ fn palette_indices(
                 ));
             }
             for row in raw.to_mut().chunks_exact_mut(chunk_row) {
-                if !codecs::unpredict(row, predictor, 1, 1, little, &mut scratch) {
+                if !codecs::unpredict_native(row, predictor, 1, 1, &mut scratch) {
                     return Err(image_error(
                         "decode",
                         path,
