@@ -93,6 +93,35 @@ impl Format {
         }
     }
 
+    /// The format's name, as errors and logs spell it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Avif => "avif",
+            Self::Bmp => "bmp",
+            Self::Dds => "dds",
+            Self::Exr => "exr",
+            Self::Farbfeld => "farbfeld",
+            Self::Gif => "gif",
+            Self::Heif => "heif",
+            Self::Hdr => "hdr",
+            Self::Icns => "icns",
+            Self::Ico => "ico",
+            Self::Jls => "jls",
+            Self::Jp2 => "jp2",
+            Self::Jpeg => "jpeg",
+            Self::Jxr => "jxr",
+            Self::Jxl => "jxl",
+            Self::Png => "png",
+            Self::Pfm => "pfm",
+            Self::Pnm => "pnm",
+            Self::Qoi => "qoi",
+            Self::Tga => "tga",
+            Self::Tiff => "tiff",
+            Self::Webp => "webp",
+        }
+    }
+
     /// Whether a leading signature can name this format at all.
     ///
     /// Targa is one: it has no leading magic, only an optional footer, so its

@@ -51,6 +51,7 @@ pub mod icns;
 pub mod ico;
 pub mod identify;
 pub(crate) mod isobmff;
+pub use isobmff::Crop;
 #[cfg(feature = "jls")]
 pub mod jls;
 #[cfg(feature = "jp2")]

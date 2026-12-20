@@ -2,7 +2,7 @@
 //! (or darker) each pixel gets on another display, and the numbers to read it by.
 //! ISO 21496-1 in JPEG, AVIF, HEIF and JPEG XL, and the XMP form of Ultra HDR.
 
-use crate::formats::isobmff::{child_boxes, read_iloc};
+use crate::formats::isobmff::{Meta, child_boxes, nclx_cicp};
 
 /// Per channel values are red, green, blue; one channel maps repeat theirs.
 #[derive(Clone, Copy, Debug)]
@@ -343,11 +343,12 @@ fn be(data: &[u8], at: usize, size: usize) -> Option<u32> {
 
 /// The `tmap` item of a HEIF or AVIF file names the picture and its map.
 fn bmff(data: &[u8]) -> Option<GainMap> {
-    let (_, meta_range, meta) = child_boxes(data, 0)?
+    let meta = Meta::read_bytes(data)?;
+    let (_, meta_range, meta_payload) = child_boxes(data, 0)?
         .into_iter()
         .find(|(kind, _, _)| *kind == b"meta")?;
     // `meta`, `iinf` and `iref` start with a version and flags.
-    let children = child_boxes(meta.get(4..)?, meta_range.start + 4)?;
+    let children = child_boxes(meta_payload.get(4..)?, meta_range.start + 4)?;
     let child = |wanted: &[u8; 4]| children.iter().find(|(kind, _, _)| *kind == wanted);
     let info = child(b"iinf")?.2;
     let listed = info.get(if *info.first()? == 0 { 6 } else { 8 }..)?;
@@ -360,36 +361,38 @@ fn bmff(data: &[u8]) -> Option<GainMap> {
                 .then(|| be(entry, 4, wide))?
         })?;
 
-    let references = child(b"iref")?.2;
-    let wide = if *references.first()? == 0 { 2 } else { 4 };
-    let map = child_boxes(references.get(4..)?, 0)?
+    // The `dimg` reference from the tone map names the base picture and then
+    // the map itself, which is the picture this decode turns into the primary.
+    let map = meta
+        .references
+        .iter()
+        .find(|(kind, from, _)| *kind == *b"dimg" && *from == tone_map)?
+        .2
+        .get(1)
+        .copied()?;
+    let payload = meta
+        .item_ranges(tone_map, usize::MAX)
+        .ok()?
         .into_iter()
-        .filter(|(kind, _, _)| *kind == b"dimg")
-        .find_map(|(_, _, body)| {
-            // from, count, then the base picture and the map.
-            (be(body, 0, wide)? == tone_map).then(|| be(body, wide + 2 + wide, wide))?
+        .try_fold(Vec::new(), |mut payload, range| {
+            payload.extend_from_slice(data.get(range)?);
+            Some(payload)
         })?;
-
-    let (_, method, extents) = read_iloc(child(b"iloc")?.2)?
-        .into_iter()
-        .find(|(item, _, _)| *item == tone_map)?;
-    let from = if method == 1 { child(b"idat")?.2 } else { data };
-    let mut payload = Vec::new();
-    for (offset, length) in extents {
-        payload.extend_from_slice(from.get(offset..offset.checked_add(length)?)?);
-    }
     // A version byte, then the metadata.
     let params = iso(payload.get(1..)?)?;
 
     // The same file with the map as its picture is how the map is decoded.
-    let (_, primary, body) = child(b"pitm")?;
-    let wide = if *body.first()? == 0 { 2 } else { 4 };
+    let wide = if *data.get(meta.pitm.start)? == 0 {
+        2
+    } else {
+        4
+    };
     let mut image = data.to_vec();
     image
-        .get_mut(primary.start + 4..primary.start + 4 + wide)?
+        .get_mut(meta.pitm.start + 4..meta.pitm.start + 4 + wide)?
         .copy_from_slice(&map.to_be_bytes()[4 - wide..]);
 
-    let (alternate_icc, alternate_primaries) = colour_of(child(b"iprp")?.2, tone_map);
+    let (alternate_icc, alternate_primaries) = colour_of(&meta, tone_map);
     Some(GainMap {
         params,
         image,
@@ -400,44 +403,20 @@ fn bmff(data: &[u8]) -> Option<GainMap> {
 }
 
 /// The `colr` properties of `item`: ICC bytes and the primaries code.
-fn colour_of(properties: &[u8], item: u32) -> (Option<Vec<u8>>, Option<u8>) {
-    let found = || {
-        let children = child_boxes(properties, 0)?;
-        let child = |wanted: &[u8; 4]| children.iter().find(|(kind, _, _)| *kind == wanted);
-        let list = child_boxes(child(b"ipco")?.2, 0)?;
-        let associations = child(b"ipma")?.2;
-        let item_size = if *associations.first()? == 0 { 2 } else { 4 };
-        let index_size = if *associations.get(3)? & 1 != 0 { 2 } else { 1 };
-        let mut at = 8;
-        for _ in 0..be(associations, 4, 4)? {
-            let id = be(associations, at, item_size)?;
-            let count = be(associations, at + item_size, 1)? as usize;
-            at += item_size + 1;
-            let indices = at..at + count * index_size;
-            at = indices.end;
-            if id != item {
-                continue;
-            }
-            let (mut icc, mut primaries) = (None, None);
-            for from in indices.step_by(index_size) {
-                // The top bit says the property is essential.
-                let mask = (1 << (index_size * 8 - 1)) - 1;
-                let index = (be(associations, from, index_size)? & mask) as usize;
-                let (kind, _, body) = list.get(index.checked_sub(1)?)?;
-                if *kind != b"colr" {
-                    continue;
-                }
-                match body.get(..4)? {
-                    b"nclx" => primaries = be(body, 4, 2).map(|code| code as u8),
-                    b"prof" | b"rICC" => icc = body.get(4..).map(<[u8]>::to_vec),
-                    _ => {}
-                }
-            }
-            return Some((icc, primaries));
+fn colour_of(meta: &Meta, item: u32) -> (Option<Vec<u8>>, Option<u8>) {
+    let mut icc = None;
+    let mut primaries = None;
+    for property in meta.properties_of(item).unwrap_or_default() {
+        if *property.kind != *b"colr" {
+            continue;
         }
-        None
-    };
-    found().unwrap_or_default()
+        match property.payload.get(..4) {
+            Some(b"nclx") => primaries = nclx_cicp(property.payload).map(|cicp| cicp.primaries),
+            Some(b"prof" | b"rICC") => icc = property.payload.get(4..).map(<[u8]>::to_vec),
+            _ => {}
+        }
+    }
+    (icc, primaries)
 }
 
 #[cfg(test)]

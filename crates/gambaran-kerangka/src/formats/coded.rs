@@ -1,8 +1,11 @@
 //! Tightly packed decoded planes shared by the AVIF and HEIF paths.
 
+use std::path::Path;
+
 use crate::{
     decoder::{ImageInfo, image_error},
     error::{ImgSeqError, Result},
+    formats::Crop,
     pixel::{ColorFamily, PixelFormat},
 };
 
@@ -93,6 +96,7 @@ pub(crate) fn arrange(coded: Coded, info: &ImageInfo) -> Result<Vec<Vec<u8>>> {
     {
         return Err(mismatch());
     }
+    let (width, height) = (coded.width, coded.height);
     let mut planes = coded.planes;
     if family == ColorFamily::Rgb {
         // The identity matrix stores green, blue, red.
@@ -106,6 +110,14 @@ pub(crate) fn arrange(coded: Coded, info: &ImageInfo) -> Result<Vec<Vec<u8>>> {
         if layout != coded.layout {
             return Err(mismatch());
         }
+    }
+    if planes.len() != info.format.plane_count()
+        || planes
+            .iter()
+            .enumerate()
+            .any(|(index, plane)| plane.len() != info.format.plane_bytes(index, width, height))
+    {
+        return Err(mismatch());
     }
     Ok(planes)
 }
@@ -144,4 +156,48 @@ pub(crate) const fn yuv_format(chroma: u8, depth: u8) -> Option<PixelFormat> {
         (1, 12) => Some(PixelFormat::Yuv422P12),
         _ => None,
     }
+}
+
+/// Cuts the clean aperture out of a coded picture.
+pub(crate) fn cut(picture: Coded, crop: Crop, path: &Path) -> Result<Coded> {
+    let (x, y) = (crop.x as usize, crop.y as usize);
+    let (width, height) = (crop.width as usize, crop.height as usize);
+    let (across, down) = coded_plane(picture.layout, 1, 2, 2);
+    if x.saturating_add(width) > picture.width
+        || y.saturating_add(height) > picture.height
+        // An aperture starting between two chroma samples has no exact cut.
+        || x % (2 / across) != 0
+        || y % (2 / down) != 0
+    {
+        return Err(image_error(
+            "decode",
+            path,
+            "the clean aperture cannot be applied",
+        ));
+    }
+    let bytes = if picture.depth > 8 { 2 } else { 1 };
+    let planes = picture
+        .planes
+        .iter()
+        .enumerate()
+        .map(|(index, plane)| {
+            let stride =
+                coded_plane(picture.layout, index, picture.width, picture.height).0 * bytes;
+            let (left, top) = coded_plane(picture.layout, index, x, y);
+            let (columns, rows) = coded_plane(picture.layout, index, width, height);
+            plane
+                .chunks_exact(stride)
+                .skip(top)
+                .take(rows)
+                .flat_map(|row| &row[left * bytes..(left + columns) * bytes])
+                .copied()
+                .collect()
+        })
+        .collect();
+    Ok(Coded {
+        width,
+        height,
+        planes,
+        ..picture
+    })
 }

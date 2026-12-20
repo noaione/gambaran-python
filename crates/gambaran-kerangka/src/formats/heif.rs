@@ -26,8 +26,12 @@ use crate::{
         DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
     },
     error::Result,
+    formats::{
+        Crop,
+        coded::{Coded, PlanarLayout, alpha_plane, arrange, cut},
+    },
     layout::{ColorType, Orientation},
-    pixel::{ColorFamily, PixelFormat, Transform},
+    pixel::{PixelFormat, Transform},
 };
 
 /// What the container states about the primary image.
@@ -38,6 +42,17 @@ pub fn image_info(
     apply_rotation: bool,
     route: Option<crate::formats::identify::Format>,
     file: &mut InputReader,
+) -> Option<ImageInfo> {
+    let meta = crate::formats::isobmff::Meta::read_file(file);
+    image_info_meta(source, apply_rotation, route, meta.as_ref())
+}
+
+/// [`image_info`] from a container walk the caller already made, when it has one.
+pub(crate) fn image_info_meta(
+    source: &Source,
+    apply_rotation: bool,
+    route: Option<crate::formats::identify::Format>,
+    meta: Option<&crate::formats::isobmff::Meta>,
 ) -> Option<ImageInfo> {
     if !crate::formats::identify::route_agrees_source(
         route,
@@ -65,8 +80,9 @@ pub fn image_info(
     });
     let color_type = color_type(header.chroma, depth, header.has_alpha);
     let format = output_format(header.chroma, depth, cicp)?;
-    let orientation =
-        crate::formats::isobmff::container_orientation(file).unwrap_or(Orientation::NoTransforms);
+    let orientation = meta
+        .and_then(crate::formats::isobmff::Meta::orientation)
+        .unwrap_or(Orientation::NoTransforms);
     let icc_profile: Option<Arc<[u8]>> = header.color.icc.map(Arc::from);
     Some(ImageInfo {
         extra: gambaran_dasar::decoder::Extra {
@@ -127,22 +143,14 @@ fn aperture(clap: Option<CleanAperture>, width: u32, height: u32) -> Option<(u32
     ))
 }
 
-/// Cuts a `width` x `height` window at `x`, `y` out of a tightly packed plane
-/// whose rows hold `stride` samples.
-fn window(
-    plane: &[u8],
-    stride: usize,
-    (x, y): (usize, usize),
-    (width, height): (usize, usize),
-    bytes: usize,
-) -> Vec<u8> {
-    plane
-        .chunks_exact(stride * bytes)
-        .skip(y)
-        .take(height)
-        .flat_map(|row| &row[x * bytes..(x + width) * bytes])
-        .copied()
-        .collect()
+/// The planar layout of a decoded HEVC picture.
+pub(crate) const fn planar_layout(chroma: ChromaFormat) -> PlanarLayout {
+    match chroma {
+        ChromaFormat::Yuv420 => PlanarLayout::I420,
+        ChromaFormat::Yuv422 => PlanarLayout::I422,
+        ChromaFormat::Yuv444 => PlanarLayout::I444,
+        _ => PlanarLayout::I400,
+    }
 }
 
 fn color_type(chroma: ChromaFormat, depth: u8, alpha: bool) -> ColorType {
@@ -212,7 +220,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         matrix: cicp.matrix as u8,
         full_range: cicp.full_range,
     });
-    let (planes, alpha) = arrange(info, picture, expects_alpha)?;
+    let (planes, alpha) = lay_out(info, picture, expects_alpha)?;
 
     Ok(DecodedImage {
         width: info.width,
@@ -232,22 +240,31 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 type Planes = (Vec<Vec<u8>>, Option<Vec<u8>>);
 
 /// Lays the decoder's planes out as the format names them.
-fn arrange(info: &ImageInfo, picture: DecodedYuv, expects_alpha: bool) -> Result<Planes> {
+fn lay_out(info: &ImageInfo, picture: DecodedYuv, expects_alpha: bool) -> Result<Planes> {
     let label = info.label_path();
-    let (width, height) = (info.width as usize, info.height as usize);
+    let (coded_width, coded_height) = (picture.width(), picture.height());
     let bytes = info.format.bytes_per_sample();
-    let coded = (picture.width(), picture.height());
-    let shown = aperture(picture.clean_aperture, coded.0 as u32, coded.1 as u32);
-    if !shown.is_some_and(|(_, _, w, h)| (w, h) == (info.width, info.height))
-        || (picture.bit_depth.bits() > 8) != (bytes == 2)
-    {
+    let depth = usize::from(picture.bit_depth.bits());
+    let Some((x, y, width, height)) = aperture(
+        picture.clean_aperture,
+        coded_width as u32,
+        coded_height as u32,
+    ) else {
+        return Err(image_error(
+            "decode",
+            label,
+            "the clean aperture is not a whole number of samples",
+        ));
+    };
+    if (width, height) != (info.width, info.height) || (depth > 8) != (bytes == 2) {
         return Err(image_error(
             "decode",
             label,
             "the picture is not the size or depth the container states",
         ));
     }
-    let mut planes = match &picture.planes {
+    let layout = planar_layout(picture.chroma);
+    let planes = match &picture.planes {
         YuvBuffer::U8(p) => [Some(&p.y), p.cb.as_ref(), p.cr.as_ref()]
             .into_iter()
             .flatten()
@@ -259,6 +276,23 @@ fn arrange(info: &ImageInfo, picture: DecodedYuv, expects_alpha: bool) -> Result
             .map(tight16)
             .collect(),
     };
+    if planes.len() != if layout == PlanarLayout::I400 { 1 } else { 3 } {
+        return Err(image_error("decode", label, "a chroma plane is missing"));
+    }
+    let crop = Crop {
+        width,
+        height,
+        x,
+        y,
+    };
+    let colour = Coded {
+        width: coded_width,
+        height: coded_height,
+        layout,
+        depth,
+        planes,
+    };
+    let planes = arrange(cut(colour, crop, label)?, info)?;
     let alpha = match picture.alpha.as_ref().filter(|_| expects_alpha) {
         Some(SamplePlane::U8(plane)) => Some(tight8(plane)),
         Some(SamplePlane::U16(plane)) => Some(tight16(plane)),
@@ -267,56 +301,19 @@ fn arrange(info: &ImageInfo, picture: DecodedYuv, expects_alpha: bool) -> Result
         }
         None => None,
     };
-    let luma = coded.0 * coded.1 * bytes;
-    if alpha.as_ref().is_some_and(|alpha| alpha.len() != luma)
-        || planes.first().is_none_or(|plane| plane.len() != luma)
-    {
-        return Err(image_error("decode", label, "a plane has the wrong size"));
-    }
-    let (x, y) = shown.map_or((0, 0), |(x, y, _, _)| (x as usize, y as usize));
-    let alpha = alpha.map(|alpha| window(&alpha, coded.0, (x, y), (width, height), bytes));
-    planes[0] = window(&planes[0], coded.0, (x, y), (width, height), bytes);
-
-    if picture.chroma.is_monochrome() {
-        planes.truncate(1);
-    } else {
-        let (across, down) = (picture.chroma.sub_w(), picture.chroma.sub_h());
-        let stride = coded.0.div_ceil(across);
-        let chroma = stride * coded.1.div_ceil(down) * bytes;
-        if planes.len() != 3 || planes[1..].iter().any(|plane| plane.len() != chroma) {
-            return Err(image_error("decode", label, "a chroma plane is missing"));
+    let alpha = match alpha {
+        Some(plane) => {
+            let alpha = Coded {
+                width: coded_width,
+                height: coded_height,
+                layout: PlanarLayout::I400,
+                depth,
+                planes: vec![plane],
+            };
+            Some(alpha_plane(cut(alpha, crop, label)?, info)?)
         }
-        if !x.is_multiple_of(across) || !y.is_multiple_of(down) {
-            return Err(image_error(
-                "decode",
-                label,
-                "the clean aperture starts between two chroma samples",
-            ));
-        }
-        let sub = (width.div_ceil(across), height.div_ceil(down));
-        for plane in &mut planes[1..] {
-            *plane = window(plane, stride, (x / across, y / down), sub, bytes);
-        }
-        if info.format.color_family() == ColorFamily::Rgb {
-            // The identity matrix stores green, blue, red.
-            if sub != (width, height) {
-                return Err(image_error("decode", label, "identity colour is not 4:4:4"));
-            }
-            planes.rotate_right(1);
-        }
-    }
-    if planes.len() != info.format.plane_count()
-        || planes
-            .iter()
-            .enumerate()
-            .any(|(index, plane)| plane.len() != info.format.plane_bytes(index, width, height))
-    {
-        return Err(image_error(
-            "decode",
-            label,
-            "the planes are not the ones the container describes",
-        ));
-    }
+        None => None,
+    };
     Ok((planes, alpha))
 }
 

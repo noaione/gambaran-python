@@ -19,12 +19,13 @@ use crate::{
     decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
     formats::{
+        Crop,
         avif::{coded_from, new_decoder, take_picture},
-        coded::{Coded, alpha_plane, arrange},
+        coded::{Coded, alpha_plane, arrange, cut},
     },
 };
 
-use super::sequence::{Crop, cut, presentations};
+use super::sequence::presentations;
 use super::{AnimationDecoder, AnimationSource, Rate, SegmentInfo};
 
 /// Describes a sequence's timeline without decoding it.

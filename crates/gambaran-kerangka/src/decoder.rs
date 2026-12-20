@@ -14,34 +14,6 @@ use crate::{
     formats::identify::{self, Format},
 };
 
-/// The name this format is known by, for error messages.
-fn format_name(format: Format) -> &'static str {
-    match format {
-        Format::Avif => "avif",
-        Format::Bmp => "bmp",
-        Format::Dds => "dds",
-        Format::Exr => "exr",
-        Format::Farbfeld => "farbfeld",
-        Format::Gif => "gif",
-        Format::Heif => "heif",
-        Format::Hdr => "hdr",
-        Format::Icns => "icns",
-        Format::Ico => "ico",
-        Format::Jls => "jls",
-        Format::Jp2 => "jp2",
-        Format::Jpeg => "jpeg",
-        Format::Jxr => "jxr",
-        Format::Jxl => "jxl",
-        Format::Png => "png",
-        Format::Pfm => "pfm",
-        Format::Pnm => "pnm",
-        Format::Qoi => "qoi",
-        Format::Tga => "tga",
-        Format::Tiff => "tiff",
-        Format::Webp => "webp",
-    }
-}
-
 /// Whether this build includes the reader for `format`.
 fn format_enabled(format: Format) -> bool {
     match format {
@@ -107,7 +79,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
         return Some(Err(ImgSeqError::new(format!(
             "image '{}': the {} reader is not compiled in",
             info.label_path().display(),
-            format_name(route),
+            route.name(),
         ))));
     }
     let _ = &demand;
@@ -593,18 +565,24 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         let head = input.head(crate::formats::identify::HEAD_BYTES)?;
         identify::route_from_optional_path(head, source.as_path())
     };
-    let route = if matches!(route, Some(Format::Avif | Format::Heif)) {
-        formats::isobmff::container_coding(input.reader()?).or(route)
+    let (route, container) = if matches!(route, Some(Format::Avif | Format::Heif)) {
+        let container = formats::isobmff::Meta::read_file(input.reader()?);
+        let route = container
+            .as_ref()
+            .and_then(formats::isobmff::Meta::coding)
+            .or(route);
+        (route, container)
     } else {
-        route
+        (route, None)
     };
+    let _ = &container;
     if let Some(route) = route
         && !format_enabled(route)
     {
         return Err(ImgSeqError::new(format!(
             "image '{}': the {} reader is not compiled in",
             label.display(),
-            format_name(route),
+            route.name(),
         )));
     }
     // A module that reads the window asks for it here, and the read is the same one
@@ -618,10 +596,15 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         // the picture at all.
         #[cfg(feature = "heif")]
         Some(Format::Heif) => {
-            formats::heif::image_info(&source, apply_rotation, route, input.reader()?)
+            formats::heif::image_info_meta(&source, apply_rotation, route, container.as_ref())
         }
         #[cfg(feature = "avif")]
-        Some(Format::Avif) => formats::avif::image_info(&source, apply_rotation, input.reader()?),
+        Some(Format::Avif) => {
+            let file = input.reader()?;
+            container.as_ref().and_then(|meta| {
+                formats::avif::image_info_meta(&source, apply_rotation, file, meta)
+            })
+        }
         // A jpeg xl is read here whether or not the `image` crate could reach a
         // decoder for one, which it cannot: it has no jpeg xl format of its own.
         // These two answer with a description rather than with an option: the

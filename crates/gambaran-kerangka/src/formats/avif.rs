@@ -64,13 +64,19 @@ pub fn image_info(
     apply_rotation: bool,
     file: &mut InputReader,
 ) -> Option<ImageInfo> {
-    // The container walk starts at the front of the file, whatever the caller
-    // left the reader at.
-    file.rewind().ok()?;
-    let file_len = file_length(file).ok()?;
-    let boxes = leading_boxes(&mut *file)?;
-    let meta = Meta::read(&boxes, file_len)?;
-    if !avif_coded(&boxes, &meta) {
+    let meta = Meta::read_file(file)?;
+    image_info_meta(source, apply_rotation, file, &meta)
+}
+
+/// [`image_info`] from a container walk the caller already made.
+pub(crate) fn image_info_meta(
+    source: &Source,
+    apply_rotation: bool,
+    file: &mut InputReader,
+    meta: &Meta,
+) -> Option<ImageInfo> {
+    let file_len = meta.file_len;
+    if !avif_coded(&meta.boxes, meta) {
         return None;
     }
     if let Some(properties) = meta.primary_properties()
@@ -1027,9 +1033,7 @@ fn decode_error(path: &Path, error: impl std::fmt::Display) -> ImgSeqError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::isobmff::{
-        ALPHA_AUX_TYPES, HEADER_LIMIT, read_iloc, read_ipma, read_sized,
-    };
+    use crate::formats::isobmff::ALPHA_AUX_TYPES;
 
     #[test]
     fn a_grid_states_its_size_exactly_and_its_tile_counts_minus_one() {
@@ -1047,7 +1051,6 @@ mod tests {
         }
     }
     use std::collections::VecDeque;
-    use std::io::Cursor;
 
     use crate::layout::SourceColorType;
 
@@ -1346,34 +1349,6 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_box_states_the_codes_it_holds() {
-        assert_eq!(
-            nclx_cicp(&nclx(1, 13, 6, true)),
-            Some(Cicp {
-                primaries: 1,
-                transfer: 13,
-                matrix: 6,
-                full_range: true,
-            })
-        );
-        assert_eq!(
-            nclx_cicp(&nclx(9, 18, 0, false)),
-            Some(Cicp {
-                primaries: 9,
-                transfer: 18,
-                matrix: 0,
-                full_range: false,
-            })
-        );
-        // An opaque profile states no codes at all, and neither does a code
-        // point that does not fit in a byte.
-        assert_eq!(nclx_cicp(b"prof\0\0\0\0\0\0\0\0"), None);
-        let mut wide = nclx(1, 13, 6, true);
-        wide[8..10].copy_from_slice(&256u16.to_be_bytes());
-        assert_eq!(nclx_cicp(&wide), None);
-    }
-
-    #[test]
     fn a_sequence_header_states_the_colour_of_the_bitstream() {
         let payload = with_sequence_header(&reduced_header(true));
         assert_eq!(
@@ -1523,131 +1498,6 @@ mod tests {
         let capped = meta.primary_ranges(4).expect("the extents are located");
         let total: usize = capped.iter().map(|range| range.end - range.start).sum();
         assert_eq!(total, 4, "the limit bounds the join");
-    }
-
-    #[test]
-    fn an_item_written_into_the_item_data_box_is_read_from_there() {
-        // Version one of `iloc`, with a construction method, which is how a
-        // writer that keeps its item data inside `meta` locates an item.
-        let mut payload = vec![1, 0, 0, 0, 0x44, 0x40];
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&0u16.to_be_bytes());
-        payload.extend_from_slice(&16u32.to_be_bytes());
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&0u32.to_be_bytes());
-        payload.extend_from_slice(&4u32.to_be_bytes());
-        assert_eq!(read_iloc(&payload), Some(vec![(1, 1, vec![(16, 4)])]));
-    }
-
-    /// A box with a sixty four bit size, which is how a writer states one larger
-    /// than four gigabytes and how the header of such a box is sixteen bytes.
-    fn boxed_extended(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(16 + payload.len());
-        bytes.extend_from_slice(&1u32.to_be_bytes());
-        bytes.extend_from_slice(kind);
-        bytes.extend_from_slice(&u64::try_from(16 + payload.len()).unwrap().to_be_bytes());
-        bytes.extend_from_slice(payload);
-        bytes
-    }
-
-    /// The size of a box with an extended header counts that whole header, so
-    /// the bytes the walk reads are the bytes the file holds: a walk that sized
-    /// the buffer by eight instead would drop the last eight bytes of the box
-    /// and start the next one at the wrong offset.
-    #[test]
-    fn an_extended_size_box_is_read_with_its_own_header() {
-        for payload in [vec![1; 4], vec![2; 24]] {
-            let mut file = boxed(b"ftyp", b"avif\0\0\0\0");
-            file.extend_from_slice(&boxed_extended(b"meta", &payload));
-            file.extend_from_slice(&boxed(b"free", &[3; 8]));
-            let boxes = leading_boxes(&mut Cursor::new(&file))
-                .unwrap_or_else(|| panic!("the boxes are read: {} bytes", payload.len()));
-            assert_eq!(boxes, file, "a {} byte payload", payload.len());
-        }
-    }
-
-    /// A box that states a size it cannot have ends the walk, which leaves the
-    /// file to the decoder rather than to a reader that guessed at it.
-    #[test]
-    fn a_box_that_is_not_a_box_ends_the_walk() {
-        // A size of zero runs to the end of the file, which is the media data
-        // box of every file this reads and never a box of the metadata.
-        let mut zero = boxed(b"ftyp", b"avif\0\0\0\0");
-        zero.extend_from_slice(&0u32.to_be_bytes());
-        zero.extend_from_slice(b"meta");
-        assert_eq!(leading_boxes(&mut Cursor::new(&zero)), None);
-
-        // A size below the header it was read with.
-        let mut short = boxed(b"ftyp", b"avif\0\0\0\0");
-        short.extend_from_slice(&4u32.to_be_bytes());
-        short.extend_from_slice(b"meta");
-        assert_eq!(leading_boxes(&mut Cursor::new(&short)), None);
-
-        // A box that states more than the file holds.
-        let mut long = boxed(b"ftyp", b"avif\0\0\0\0");
-        long.extend_from_slice(&64u32.to_be_bytes());
-        long.extend_from_slice(b"meta");
-        long.extend_from_slice(&[0; 4]);
-        assert_eq!(leading_boxes(&mut Cursor::new(&long)), None);
-
-        // An extended header the file stops inside.
-        let mut partial = boxed(b"ftyp", b"avif\0\0\0\0");
-        partial.extend_from_slice(&1u32.to_be_bytes());
-        partial.extend_from_slice(b"meta");
-        partial.extend_from_slice(&[0; 4]);
-        assert_eq!(leading_boxes(&mut Cursor::new(&partial)), None);
-
-        // A box whose metadata alone is past the limit this reads.
-        let mut huge = boxed(b"ftyp", b"avif\0\0\0\0");
-        huge.extend_from_slice(&u32::try_from(HEADER_LIMIT + 1).unwrap().to_be_bytes());
-        huge.extend_from_slice(b"meta");
-        assert_eq!(leading_boxes(&mut Cursor::new(&huge)), None);
-
-        // Nothing at all, and a file with no whole box in it.
-        assert_eq!(leading_boxes(&mut Cursor::new(Vec::new())), None);
-        assert_eq!(leading_boxes(&mut Cursor::new(vec![0; 4])), None);
-    }
-
-    /// The walk stops at the media data box because the buffer it builds is a
-    /// prefix of the file, which is what lets a range into that buffer be read
-    /// from the file as well. A file that writes its item metadata after the
-    /// media data is therefore one this walker cannot describe, and it is left
-    /// to the decoder rather than described from offsets that mean something
-    /// else.
-    #[test]
-    fn a_container_whose_metadata_follows_its_media_data_is_left_to_the_decoder() {
-        let mut file = boxed(b"ftyp", b"avif\0\0\0\0");
-        file.extend_from_slice(&boxed(b"mdat", &[0; 8]));
-        file.extend_from_slice(&boxed(b"meta", &[0; 8]));
-        let boxes = leading_boxes(&mut Cursor::new(&file)).expect("the leading boxes are read");
-        assert_eq!(boxes.len(), 16, "the walk stopped at the media data box");
-        assert!(Meta::read(&boxes, file.len()).is_none());
-    }
-
-    /// The width of an `iloc` field is stated by the box, and a width wider than
-    /// an address is one no extent of this file could be written with.
-    #[test]
-    fn a_field_wider_than_an_address_is_not_read() {
-        let mut at = 0;
-        assert_eq!(read_sized(&[0; 16], &mut at, 16), None);
-        assert_eq!(read_sized(&[0; 8], &mut at, 8), Some(0));
-    }
-
-    /// A base offset and an extent offset that together leave the address space
-    /// are a container this walk does not describe rather than a panic.
-    #[test]
-    fn an_extent_that_leaves_the_address_space_is_not_read() {
-        let mut payload = vec![0, 0, 0, 0, 0x88, 0x80];
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&0u16.to_be_bytes());
-        payload.extend_from_slice(&u64::MAX.to_be_bytes());
-        payload.extend_from_slice(&1u16.to_be_bytes());
-        payload.extend_from_slice(&u64::MAX.to_be_bytes());
-        payload.extend_from_slice(&1u64.to_be_bytes());
-        assert_eq!(read_iloc(&payload), None);
     }
 
     /// A run of thirty two zeros describes a value no thirty two bit number
@@ -1809,17 +1659,6 @@ mod tests {
         assert_eq!(planes.len(), 3);
         assert_eq!(planes[0].len(), 64 * 48, "the luma plane is the page");
         assert_eq!(planes[1].len(), 32 * 24, "and the chroma is subsampled");
-    }
-
-    #[test]
-    fn an_association_table_of_the_wide_shape_is_read() {
-        // Version zero with the wide flag, whose association indices are
-        // sixteen bit, and whose essential flag is the top bit.
-        let payload = [0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0x81, 0x02];
-        assert_eq!(read_ipma(&payload), Some(vec![(1, vec![258])]));
-        // Version one, whose item ids are thirty two bit.
-        let payload = [1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 2, 3, 0x84];
-        assert_eq!(read_ipma(&payload), Some(vec![(2, vec![3, 4])]));
     }
 
     #[test]
@@ -2322,158 +2161,6 @@ mod tests {
             (picture.width(), picture.height()),
             (info.width, info.height)
         );
-    }
-
-    /// The 4x3 grid the container-transform tests rearrange: one distinct sample
-    /// per position, so a rotation, a mirror and a lost transpose are all
-    /// visible.
-    fn container_grid() -> Vec<Vec<u8>> {
-        (0..3)
-            .map(|row| (0..4).map(|column| (row * 4 + column + 1) as u8).collect())
-            .collect()
-    }
-
-    /// A property list of the transform a container states.
-    fn stated(angle: Option<u8>, mirror: Option<u8>) -> Vec<Property<'static>> {
-        static IROT: [u8; 4] = *b"irot";
-        static IMIR: [u8; 4] = *b"imir";
-        static IROT_PAYLOADS: [u8; 4] = [0, 1, 2, 3];
-        static IMIR_PAYLOADS: [u8; 2] = [0, 1];
-        let mut properties = Vec::new();
-        if let Some(angle) = angle {
-            let at = usize::from(angle);
-            properties.push(Property {
-                kind: &IROT,
-                payload: &IROT_PAYLOADS[at..=at],
-            });
-        }
-        if let Some(axis) = mirror {
-            let at = usize::from(axis);
-            properties.push(Property {
-                kind: &IMIR,
-                payload: &IMIR_PAYLOADS[at..=at],
-            });
-        }
-        properties
-    }
-
-    /// One quarter turn anticlockwise, as `irot` states it.
-    fn rotated_ccw(grid: &[Vec<u8>]) -> Vec<Vec<u8>> {
-        let (width, height) = (grid[0].len(), grid.len());
-        (0..width)
-            .map(|row| {
-                (0..height)
-                    .map(|column| grid[column][width - 1 - row])
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// The mirror `imir` states: axis 0 exchanges the top and bottom, axis 1 the
-    /// left and right.
-    fn mirrored(grid: &[Vec<u8>], axis: u8) -> Vec<Vec<u8>> {
-        let (width, height) = (grid[0].len(), grid.len());
-        if axis == 0 {
-            (0..height)
-                .map(|row| grid[height - 1 - row].clone())
-                .collect()
-        } else {
-            (0..height)
-                .map(|row| {
-                    (0..width)
-                        .map(|column| grid[row][width - 1 - column])
-                        .collect()
-                })
-                .collect()
-        }
-    }
-
-    /// A grid rearranged by the transform an exif code names.
-    fn rearranged(orientation: Orientation, grid: &[Vec<u8>]) -> Vec<Vec<u8>> {
-        let transform = Transform::from_orientation(orientation);
-        let (width, height) = (grid[0].len(), grid.len());
-        let (output_width, output_height) = transform.output_size(width, height);
-        (0..output_height)
-            .map(|row| {
-                (0..output_width)
-                    .map(|column| {
-                        let (x, y) = transform.source_of(column, row, output_width, output_height);
-                        grid[y][x]
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// The mapping from the container's two properties onto an exif code, checked
-    /// against the operations the properties name rather than against the table
-    /// itself: every combination of the four angles and the three mirror states
-    /// has to rearrange a labelled grid exactly the way the code's transform
-    /// does.
-    #[test]
-    fn every_container_transform_is_the_exif_orientation_it_maps_to() {
-        let stored = container_grid();
-        for angle in 0..4u8 {
-            for mirror in [None, Some(0), Some(1)] {
-                // MIAF (ISO/IEC 23000-22 section 7.3.6.7): clean aperture first,
-                // then rotation, then mirror, so the mirror is taken in the
-                // already rotated frame.
-                let mut expected = stored.clone();
-                for _ in 0..angle {
-                    expected = rotated_ccw(&expected);
-                }
-                if let Some(axis) = mirror {
-                    expected = mirrored(&expected, axis);
-                }
-                let orientation = orientation_of(&stated(Some(angle), mirror));
-                assert_eq!(
-                    rearranged(orientation, &stored),
-                    expected,
-                    "irot {angle} imir {mirror:?} mapped to {orientation:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_container_that_states_no_transform_is_orientation_one() {
-        assert_eq!(orientation_of(&[]), Orientation::NoTransforms);
-        assert_eq!(
-            orientation_of(&stated(Some(0), None)),
-            Orientation::NoTransforms
-        );
-    }
-
-    #[test]
-    fn the_reserved_bits_of_a_transform_are_not_part_of_it() {
-        // `irot` keeps six reserved bits above its angle and `imir` seven above
-        // its axis, so a writer that sets them states the same transform.
-        const IROT: [u8; 4] = *b"irot";
-        const IMIR: [u8; 4] = *b"imir";
-        static HIGH: [u8; 1] = [0xFD];
-        static LOW: [u8; 1] = [0x01];
-        let properties = vec![
-            Property {
-                kind: &IROT,
-                payload: &HIGH,
-            },
-            Property {
-                kind: &IMIR,
-                payload: &HIGH,
-            },
-        ];
-        assert_eq!(orientation_of(&properties), Orientation::Rotate270FlipH);
-        let properties = vec![
-            Property {
-                kind: &IROT,
-                payload: &LOW,
-            },
-            Property {
-                kind: &IMIR,
-                payload: &LOW,
-            },
-        ];
-        assert_eq!(orientation_of(&properties), Orientation::Rotate270FlipH);
     }
 
     /// The container-transform fixtures, as the code and the two sizes each

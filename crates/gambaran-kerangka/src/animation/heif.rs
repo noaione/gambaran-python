@@ -13,15 +13,19 @@ use std::{
     sync::mpsc::{Receiver, SyncSender, sync_channel},
 };
 
-use hpvcd::{ChromaFormat, SampleBuf, VideoDecoder, VideoFrame};
+use hpvcd::{SampleBuf, VideoDecoder, VideoFrame};
 
 use crate::{
     decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
     error::{ImgSeqError, Result},
-    formats::coded::{Coded, PlanarLayout, alpha_plane, arrange},
+    formats::{
+        Crop,
+        coded::{Coded, PlanarLayout, alpha_plane, arrange, cut},
+        heif::planar_layout,
+    },
 };
 
-use super::sequence::{Crop, cut, presentations};
+use super::sequence::presentations;
 use super::{AnimationDecoder, AnimationSource, Rate, SegmentInfo};
 
 type Frames = Receiver<Result<VideoFrame>>;
@@ -124,12 +128,7 @@ fn take(frames: &Frames, crop: Option<Crop>, info: &ImageInfo) -> Result<Coded> 
         .map_err(|_| image_error("decode", label, "the sequence ended early"))?
         .map_err(|error| image_error("decode", label, error))?;
     let yuv = frame.to_yuv();
-    let layout = match yuv.chroma {
-        ChromaFormat::Yuv420 => PlanarLayout::I420,
-        ChromaFormat::Yuv422 => PlanarLayout::I422,
-        ChromaFormat::Yuv444 => PlanarLayout::I444,
-        _ => PlanarLayout::I400,
-    };
+    let layout = planar_layout(yuv.chroma);
     let bytes = |plane: SampleBuf| match plane {
         SampleBuf::U8(samples) => samples,
         SampleBuf::U16(samples) => samples.into_iter().flat_map(u16::to_ne_bytes).collect(),

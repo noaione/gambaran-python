@@ -24,11 +24,12 @@ use std::{
     path::Path,
 };
 
+pub use crate::formats::Crop;
+
 use super::Presentation;
 use crate::{
     decoder::{InputReader, image_error},
     error::{ImgSeqError, Result},
-    formats::coded::{Coded, coded_plane},
 };
 
 /// A box header: its kind and the range its payload covers.
@@ -124,15 +125,6 @@ impl TrackTiming {
     pub fn samples(&self) -> usize {
         self.durations.len()
     }
-}
-
-/// The clean aperture a track's samples state, when they state one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Crop {
-    pub width: u32,
-    pub height: u32,
-    pub x: u32,
-    pub y: u32,
 }
 
 /// What a sequence container states about its first visual track.
@@ -887,56 +879,13 @@ pub(crate) fn presentations(
     Ok(presentations)
 }
 
-/// Cuts the clean aperture out of a coded picture.
-pub(crate) fn cut(picture: Coded, crop: Crop, path: &Path) -> Result<Coded> {
-    let (x, y) = (crop.x as usize, crop.y as usize);
-    let (width, height) = (crop.width as usize, crop.height as usize);
-    let (across, down) = coded_plane(picture.layout, 1, 2, 2);
-    if x.saturating_add(width) > picture.width
-        || y.saturating_add(height) > picture.height
-        // An aperture starting between two chroma samples has no exact cut.
-        || x % (2 / across) != 0
-        || y % (2 / down) != 0
-    {
-        return Err(image_error(
-            "decode",
-            path,
-            "the clean aperture cannot be applied",
-        ));
-    }
-    let bytes = if picture.depth > 8 { 2 } else { 1 };
-    let planes = picture
-        .planes
-        .iter()
-        .enumerate()
-        .map(|(index, plane)| {
-            let stride =
-                coded_plane(picture.layout, index, picture.width, picture.height).0 * bytes;
-            let (left, top) = coded_plane(picture.layout, index, x, y);
-            let (columns, rows) = coded_plane(picture.layout, index, width, height);
-            plane
-                .chunks_exact(stride)
-                .skip(top)
-                .take(rows)
-                .flat_map(|row| &row[left * bytes..(left + columns) * bytes])
-                .copied()
-                .collect()
-        })
-        .collect();
-    Ok(Coded {
-        width,
-        height,
-        planes,
-        ..picture
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{Crop, Sequence, read};
+    use super::{Sequence, read};
     use crate::error::Result;
+    use crate::formats::Crop;
 
     fn fixture(name: &str) -> PathBuf {
         crate::fixture(name)
