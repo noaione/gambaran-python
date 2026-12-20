@@ -6,7 +6,30 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Nothing yet!
+### Added
+
+- **Rust API:** `gambaran` crate with lazy image loading, metadata, conversion,
+  resizing, tone mapping, ICC transforms, gain maps and editing operations;
+  `gambaran-operasi` holds the pure raster operations.
+- **Tests:** Rust integration coverage for the API, operations, formats, limits,
+  tone mapping and gain maps.
+
+### Changed
+
+- **Crates:** the pyo3 bindings move to `gambaran-python` (Python package and
+  import stay `gambaran`), and `crates/gambaran` is now the Rust API.
+- **OpenEXR:** decoding uses `rusty_exr` instead of `exr`, and probing reads only
+  the header prefix instead of the whole file.
+
+### Performance
+
+- **OpenEXR:** PIZ decoding is about 1.63x faster than with `exr`.
+
+### Build
+
+- `exr` is replaced by `rusty_exr`; licence notices collect from
+  `crates/gambaran-python`.
+- Bump `zune-core`, `zune-jpeg` and `zune-png` to `39938c3`.
 
 ## [0.0.3] - 2026-12-17
 

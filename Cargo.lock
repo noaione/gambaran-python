@@ -1023,12 +1023,12 @@ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 [[package]]
 name = "zune-core"
 version = "0.5.5"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=99228f4097b39b476bea749bc6bc63632cfcdd8c#99228f4097b39b476bea749bc6bc63632cfcdd8c"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
 
 [[package]]
 name = "zune-inflate"
 version = "0.2.55"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=99228f4097b39b476bea749bc6bc63632cfcdd8c#99228f4097b39b476bea749bc6bc63632cfcdd8c"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
 dependencies = [
  "simd-adler32",
 ]
@@ -1036,7 +1036,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.17"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=99228f4097b39b476bea749bc6bc63632cfcdd8c#99228f4097b39b476bea749bc6bc63632cfcdd8c"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
 dependencies = [
  "zune-core",
 ]
@@ -1044,7 +1044,7 @@ dependencies = [
 [[package]]
 name = "zune-png"
 version = "0.5.3"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=99228f4097b39b476bea749bc6bc63632cfcdd8c#99228f4097b39b476bea749bc6bc63632cfcdd8c"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
 dependencies = [
  "bytemuck",
  "zune-core",

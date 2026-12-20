@@ -94,16 +94,16 @@ hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = [
     "simd"
 ] }
 # JPEG + PNG
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "99228f4097b39b476bea749bc6bc63632cfcdd8c", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "39938c3bae996f8b341bee9f2f0880be0be361bf", default-features = false, features = [
     "std"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "99228f4097b39b476bea749bc6bc63632cfcdd8c", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "39938c3bae996f8b341bee9f2f0880be0be361bf", default-features = false, features = [
     "std",
     "neon",
     "x86",
     "arith"
 ] }
-zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "99228f4097b39b476bea749bc6bc63632cfcdd8c", default-features = false, features = [
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "39938c3bae996f8b341bee9f2f0880be0be361bf", default-features = false, features = [
     "std",
     "sse"
 ] }
