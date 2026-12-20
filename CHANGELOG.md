@@ -8,6 +8,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Cargo features:** `gambaran` and `gambaran-kerangka` gate each format behind a
+  feature (`avif`, `bmp`, `dds`, `exr`, `farbfeld`, `gif`, `hdr`, `heif`, `icns`,
+  `ico`, `jls`, `jp2`, `jpeg`, `jxl`, `jxr`, `pfm`, `png`, `pnm`, `qoi`, `tga`,
+  `tiff` and `webp`), all enabled by default. Selecting a subset drops the
+  decoders and optional dependencies it does not need; a file whose reader was
+  left out reports that its reader is not compiled in. `heif` enables `avif`,
+  `ico` enables `bmp` and `png`, `icns` enables `png` and `jp2`, and `tga`
+  enables `bmp`.
 - **Rust API:** `gambaran` crate with lazy image loading, metadata, conversion,
   resizing, tone mapping, ICC transforms, gain maps and editing operations;
   `gambaran-operasi` holds the pure raster operations.

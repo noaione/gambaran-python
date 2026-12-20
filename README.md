@@ -206,7 +206,8 @@ range.
 ## building from source
 
 requires Rust 1.95+, Python 3.12+, [dav1d](https://code.videolan.org/videolan/dav1d)
-discoverable via `pkg-config`, and `nasm` on x86-64 (x86-64 builds require AVX2).
+discoverable via `pkg-config` (the default features include `avif` and `heif`),
+and `nasm` on x86-64 (x86-64 builds require AVX2).
 `tools/build-dav1d.sh` (Linux/macOS) and `tools/setup-windows.ps1` (Windows)
 provide the pinned `dav1d`.
 
@@ -217,6 +218,23 @@ cd crates/gambaran-python
 ../../.venv/bin/maturin develop --release
 ../../.venv/bin/python -m pytest -q
 ```
+
+## cargo features
+
+the `gambaran` and `gambaran-kerangka` crates enable every format by default, and
+each format has its own cargo feature: `avif`, `bmp`, `dds`, `exr`, `farbfeld`, `gif`, `hdr`, `heif`, `icns`, `ico`, `jls`, `jp2`, `jpeg`, `jxl`, `jxr`, `pfm`, `png`, `pnm`, `qoi`, `tga`, `tiff`, and `webp`.
+
+some formats pull in the readers their payloads use: `heif` enables `avif`,
+`ico` enables `bmp` and `png`, `icns` enables `png` and `jp2`, and `tga` enables
+`bmp`. `tiff` brings the crates its strips decode with (JPEG, JPEG 2000, LERC and
+WebP) without enabling those standalone formats. `avif` is the only feature that
+needs the native `dav1d` library.
+
+```toml
+gambaran = { version = "...", default-features = false, features = ["png", "jpeg"] }
+```
+
+the Python package always builds with every format.
 
 ## rust extension interop
 
