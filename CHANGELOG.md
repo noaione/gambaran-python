@@ -42,6 +42,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- **DDS:** DXT1, DXT3 and DXT5 decode straight into the output scanlines with
+  AArch64 NEON and x86\_64 SSSE3 kernels, scoped multithreading on surfaces of
+  1 MP and larger, and partial file reads that skip trailing mipmaps and extra
+  surfaces; large DXT1/DXT3/DXT5 surfaces decode about 6x to 8x faster on one
+  thread and 8x to 17x faster with multithreading.
 - **OpenEXR:** PIZ decoding is about 1.63x faster than with `exr`.
 - **TGA:** uncompressed and RLE rasters decode straight into the output buffer
   instead of an intermediate copy, reading large RGB/RGBA images about 1.2x to
