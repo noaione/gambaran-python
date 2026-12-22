@@ -71,6 +71,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Bump `hpvcd` to `0.3.10` and `pic-scale` to `0.7.18`, which pulls `novtb`
   `0.2.1` and `pxfm` `0.2.2`.
 - Bump `jxl` to specific git pin to improve lossless decoding.
+- AVIF drives `dav1d-sys` directly instead of wrapping `dav1d`, allocating decoded
+  pictures into the reader's own planes; the AVIF and AV2 readers share
+  `formats/avif`.
 - Enable more `moxcms` features.
 - Disable default features on the decoder dependencies and list only the
   features they use (`std` for `half` and `weezl`, `part2` and `legacy-decode`

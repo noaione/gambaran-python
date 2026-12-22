@@ -20,7 +20,7 @@ use crate::{
     error::{ImgSeqError, Result},
     formats::{
         Crop,
-        avif::{coded_from, new_decoder, take_picture},
+        avif::{Decoder, coded_from, new_decoder, take_picture},
         coded::{Coded, alpha_plane, arrange, cut},
     },
 };
@@ -96,8 +96,8 @@ pub fn segment_info(
 /// One pass over the tracks.
 struct Pass {
     file: InputReader,
-    colour: dav1d::Decoder,
-    alpha: dav1d::Decoder,
+    colour: Decoder,
+    alpha: Decoder,
 }
 
 struct AvifSource {
@@ -113,7 +113,7 @@ struct AvifSource {
 /// Decodes sample `range` and cuts it to the aperture.
 fn sample(
     file: &mut InputReader,
-    decoder: &mut dav1d::Decoder,
+    decoder: &mut Decoder,
     range: &Range<u64>,
     crop: Option<Crop>,
     info: &ImageInfo,

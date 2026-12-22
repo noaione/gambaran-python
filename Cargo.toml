@@ -93,7 +93,7 @@ jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "183b96192edcc6ae249
     "all-simd"
 ] }
 # AV1
-dav1d = { version = "0.12.1", default-features = false }
+dav1d-sys = { version = "0.9.1", default-features = false }
 # AV2
 tealdust = { version = "0.1.8", default-features = false, features = [
     "adaptive_cdf",

@@ -14,14 +14,27 @@
 //! to 4:4:4. Image sequences are in [`crate::animation::avif`].
 
 use std::{
+    ffi::c_int,
     io::{Read, Seek, SeekFrom},
+    mem,
     ops::Range,
     path::Path,
+    ptr,
     sync::Arc,
     time::Instant,
 };
 
-use dav1d::{PixelLayout, PlanarImageComponent};
+mod av2;
+mod dav1d;
+
+use dav1d_sys::{
+    DAV1D_ERR_AGAIN, DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
+    DAV1D_PIXEL_LAYOUT_I444, Dav1dPicAllocator, Dav1dPixelLayout, Dav1dSettings,
+    dav1d_default_settings,
+};
+
+pub(crate) use self::dav1d::Decoder;
+use self::dav1d::{Picture, message};
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
@@ -82,7 +95,7 @@ pub(crate) fn image_info_meta(
     if let Some(properties) = meta.primary_properties()
         && properties.iter().any(|p| p.kind == b"av2C")
     {
-        return super::av2::image_info(source, apply_rotation, file, orientation_of(&properties));
+        return av2::image_info(source, apply_rotation, file, orientation_of(&properties));
     }
     if !meta.native_eligible() {
         return None;
@@ -196,7 +209,7 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         .primary_properties()
         .is_some_and(|p| p.iter().any(|p| p.kind == b"av2C"))
     {
-        return super::av2::decode(info, demand);
+        return av2::decode(info, demand);
     }
     if !avif_coded(&boxes, &meta) {
         return Err(image_error("decode", label, "the container is not an avif"));
@@ -234,34 +247,31 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
 }
 
 /// Maps the decoder's layout onto the shared planar layout.
-fn planar_layout(layout: PixelLayout) -> PlanarLayout {
+fn planar_layout(layout: Dav1dPixelLayout) -> PlanarLayout {
     match layout {
-        PixelLayout::I400 => PlanarLayout::I400,
-        PixelLayout::I420 => PlanarLayout::I420,
-        PixelLayout::I422 => PlanarLayout::I422,
-        PixelLayout::I444 => PlanarLayout::I444,
+        DAV1D_PIXEL_LAYOUT_I400 => PlanarLayout::I400,
+        DAV1D_PIXEL_LAYOUT_I420 => PlanarLayout::I420,
+        DAV1D_PIXEL_LAYOUT_I422 => PlanarLayout::I422,
+        DAV1D_PIXEL_LAYOUT_I444 => PlanarLayout::I444,
+        _ => unreachable!("dav1d returned an unknown pixel layout"),
     }
 }
 
 impl Coded {
     /// Copies `picture` in with its top left corner at `left`, `top`, clipping
     /// what passes the right or bottom edge.
-    fn blit(&mut self, picture: &dav1d::Picture, left: usize, top: usize) -> Result<()> {
-        if planar_layout(picture.pixel_layout()) != self.layout
-            || picture.bits_per_component().map(|bits| bits.0) != Some(self.depth)
+    fn blit(&mut self, picture: &Picture, left: usize, top: usize) -> Result<()> {
+        if planar_layout(picture.p.layout) != self.layout
+            || picture.bits_per_component() != Some(self.depth)
         {
             return Err(ImgSeqError::new(
                 "a coded picture is not the layout or depth of its image",
             ));
         }
         let bytes = if self.depth > 8 { 2 } else { 1 };
-        let (width, height) = (picture.width() as usize, picture.height() as usize);
+        let width = picture.p.w.max(0) as usize;
+        let height = picture.p.h.max(0) as usize;
         for (index, target) in self.planes.iter_mut().enumerate() {
-            let component = [
-                PlanarImageComponent::Y,
-                PlanarImageComponent::U,
-                PlanarImageComponent::V,
-            ][index];
             let (plane_width, plane_height) =
                 coded_plane(self.layout, index, self.width, self.height);
             let (source_width, source_height) = coded_plane(self.layout, index, width, height);
@@ -269,11 +279,10 @@ impl Coded {
             let (x, y) = coded_plane(self.layout, index, left, top);
             let rows = source_height.min(plane_height.saturating_sub(y));
             let row = source_width.min(plane_width.saturating_sub(x)) * bytes;
-            let stride = picture.stride(component) as usize;
-            let data = picture.plane(component);
+            let stride = picture.stride[usize::from(index != 0)].unsigned_abs();
+            let data = picture.plane(index);
             for line in 0..rows {
                 let source = data
-                    .as_ref()
                     .get(line * stride..line * stride + row)
                     .ok_or_else(|| ImgSeqError::new("a coded plane is shorter than its rows"))?;
                 let to = ((y + line) * plane_width + x) * bytes;
@@ -284,20 +293,62 @@ impl Coded {
     }
 }
 
-/// A decoded picture as tightly packed planes.
-pub(crate) fn coded_from(picture: &dav1d::Picture) -> Result<Coded> {
+/// A decoded picture as tightly packed planes, copied out of the decoder's
+/// buffers.
+///
+/// For a picture a decoder is still sequencing frames out of: the decoder
+/// reads it as a reference frame, so the buffers stay its own until they are
+/// copied.
+pub(crate) fn coded_from(picture: &Picture) -> Result<Coded> {
     let depth = picture
         .bits_per_component()
-        .map(|bits| bits.0)
         .ok_or_else(|| ImgSeqError::new("the coded picture states no depth"))?;
     let mut coded = Coded::new(
-        picture.width() as usize,
-        picture.height() as usize,
-        planar_layout(picture.pixel_layout()),
+        picture.p.w.max(0) as usize,
+        picture.p.h.max(0) as usize,
+        planar_layout(picture.p.layout),
         depth,
     )?;
     coded.blit(picture, 0, 0)?;
     Ok(coded)
+}
+
+/// A decoded picture as tightly packed planes, taking the buffers the allocator
+/// handed out instead of copying into new ones.
+///
+/// The decoder that produced `picture` has to be dropped first: it keeps
+/// pictures it has decoded as reference frames and reads them for later
+/// frames, which are the buffers this is about to take. `decode_item` drops its
+/// decoder before it returns the picture, so a still decode lands here.
+fn coded_from_owned(mut picture: Picture) -> Result<Coded> {
+    let depth = picture
+        .bits_per_component()
+        .ok_or_else(|| ImgSeqError::new("the coded picture states no depth"))?;
+    let layout = planar_layout(picture.p.layout);
+    let width = picture.p.w.max(0) as usize;
+    let height = picture.p.h.max(0) as usize;
+    let bytes = if depth > 8 { 2 } else { 1 };
+    let buffers = picture
+        .take_buffers()
+        .ok_or_else(|| ImgSeqError::new("the picture was not allocated by this reader"))?;
+    let mut planes = Vec::with_capacity(buffers.len());
+    for (index, buffer) in buffers.into_iter().enumerate() {
+        let (across, down) = coded_plane(layout, index, width, height);
+        let row = across
+            .checked_mul(bytes)
+            .ok_or_else(|| ImgSeqError::new("image plane row is too large"))?;
+        if row.checked_mul(down).is_none() {
+            return Err(ImgSeqError::new("image plane is too large"));
+        }
+        planes.push(buffer.tighten(row, down));
+    }
+    Ok(Coded {
+        width,
+        height,
+        layout,
+        depth,
+        planes,
+    })
 }
 
 /// Decodes one image item, joining the tiles when it is a grid.
@@ -321,14 +372,15 @@ fn decode_picture(
     if tiles.is_empty() {
         let coded = read(meta.item_ranges(item, usize::MAX)?)?;
         let picture = decode_item(&coded, info)?;
-        if (picture.width() as usize, picture.height() as usize) != size {
+        let (width, height) = (picture.p.w.max(0) as usize, picture.p.h.max(0) as usize);
+        if (width, height) != size {
             return Err(image_error(
                 "decode",
                 label,
                 "the coded picture is not the size its container states",
             ));
         }
-        return coded_from(&picture);
+        return coded_from_owned(picture);
     }
     let descriptor = read(meta.item_ranges(item, 8)?)?;
     let tiled = meta
@@ -346,7 +398,8 @@ fn decode_picture(
     for (index, tile) in tiles.iter().enumerate() {
         let coded = read(meta.item_ranges(*tile, usize::MAX)?)?;
         let picture = decode_item(&coded, info)?;
-        if (picture.width(), picture.height()) != (tiled.header.width, tiled.header.height) {
+        let (width, height) = (picture.p.w.max(0) as u32, picture.p.h.max(0) as u32);
+        if (width, height) != (tiled.header.width, tiled.header.height) {
             return Err(image_error(
                 "decode",
                 label,
@@ -357,7 +410,7 @@ fn decode_picture(
             canvas = Some(Coded::new(
                 size.0,
                 size.1,
-                planar_layout(picture.pixel_layout()),
+                planar_layout(picture.p.layout),
                 tiled.header.depth.into(),
             )?);
         }
@@ -385,20 +438,26 @@ fn decode_picture(
 /// picture is ready on the first call — so an `Again` after the decoder has all
 /// of the item is the file saying it has no picture. `n_threads` is left at its
 /// default, so the tile threads that decode one page in parallel are unchanged.
-fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<dav1d::Picture> {
+fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<Picture> {
     let label = info.label_path();
     let mut decoder = new_decoder(label)?;
     take_picture(&mut decoder, coded, label)
 }
 
 /// A decoder that hands each picture over as soon as its data is in.
-pub(crate) fn new_decoder(label: &Path) -> Result<dav1d::Decoder> {
-    let mut settings = dav1d::Settings::new();
-    settings.set_max_frame_delay(1);
+pub(crate) fn new_decoder(label: &Path) -> Result<Decoder> {
+    let mut settings: Dav1dSettings = unsafe { mem::zeroed() };
+    unsafe { dav1d_default_settings(&mut settings) };
+    settings.max_frame_delay = 1;
     if let Some(threads) = gambaran_dasar::threads::requested() {
-        settings.set_n_threads(threads as u32);
+        settings.n_threads = threads as c_int;
     }
-    dav1d::Decoder::with_settings(&settings).map_err(|error| decode_error(label, error))
+    settings.allocator = Dav1dPicAllocator {
+        cookie: ptr::null_mut(),
+        alloc_picture_callback: Some(self::dav1d::alloc_picture),
+        release_picture_callback: Some(self::dav1d::release_picture),
+    };
+    Decoder::open(&settings).map_err(|code| decode_error(label, message(code)))
 }
 
 /// Whether the decoder has taken all of the input it was given.
@@ -421,40 +480,38 @@ pub(crate) trait ItemDecoder {
     type Picture;
 
     /// Submits the item, reporting whether the decoder took all of it.
-    fn submit(&mut self, coded: &[u8]) -> std::result::Result<Submission, dav1d::Error>;
+    fn submit(&mut self, coded: &[u8]) -> std::result::Result<Submission, c_int>;
 
     /// Takes the next decoded picture, or reports that none is ready.
-    fn next_picture(&mut self) -> std::result::Result<Self::Picture, dav1d::Error>;
+    fn next_picture(&mut self) -> std::result::Result<Self::Picture, c_int>;
 
     /// Hands the decoder the input it kept, reporting whether it took it now.
-    fn submit_pending(&mut self) -> std::result::Result<Submission, dav1d::Error>;
+    fn submit_pending(&mut self) -> std::result::Result<Submission, c_int>;
 }
 
-impl ItemDecoder for dav1d::Decoder {
-    type Picture = dav1d::Picture;
+impl ItemDecoder for Decoder {
+    type Picture = Picture;
 
-    fn submit(&mut self, coded: &[u8]) -> std::result::Result<Submission, dav1d::Error> {
-        Submission::of(self.send_data(coded.to_vec(), None, None, None))
+    fn submit(&mut self, coded: &[u8]) -> std::result::Result<Submission, c_int> {
+        Submission::of(self.send_data(coded.to_vec()))
     }
 
-    fn next_picture(&mut self) -> std::result::Result<Self::Picture, dav1d::Error> {
+    fn next_picture(&mut self) -> std::result::Result<Self::Picture, c_int> {
         self.get_picture()
     }
 
-    fn submit_pending(&mut self) -> std::result::Result<Submission, dav1d::Error> {
+    fn submit_pending(&mut self) -> std::result::Result<Submission, c_int> {
         Submission::of(self.send_pending_data())
     }
 }
 
 impl Submission {
     /// What a submission that answered `result` left behind.
-    fn of(
-        result: std::result::Result<(), dav1d::Error>,
-    ) -> std::result::Result<Self, dav1d::Error> {
+    fn of(result: std::result::Result<(), c_int>) -> std::result::Result<Self, c_int> {
         match result {
             Ok(()) => Ok(Self::Complete),
-            Err(dav1d::Error::Again) => Ok(Self::Pending),
-            Err(error) => Err(error),
+            Err(DAV1D_ERR_AGAIN) => Ok(Self::Pending),
+            Err(code) => Err(code),
         }
     }
 }
@@ -481,18 +538,18 @@ pub(crate) fn take_picture<D: ItemDecoder>(
 ) -> Result<D::Picture> {
     let mut submission = decoder
         .submit(coded)
-        .map_err(|error| decode_error(path, error))?;
+        .map_err(|code| decode_error(path, message(code)))?;
     loop {
         match decoder.next_picture() {
             Ok(picture) => return Ok(picture),
             // The decoder has all of the item and has no picture to give.
-            Err(dav1d::Error::Again) if submission == Submission::Complete => {
+            Err(DAV1D_ERR_AGAIN) if submission == Submission::Complete => {
                 return Err(image_error("decode", path, "the item holds no picture"));
             }
-            Err(dav1d::Error::Again) => {
+            Err(DAV1D_ERR_AGAIN) => {
                 submission = decoder
                     .submit_pending()
-                    .map_err(|error| decode_error(path, error))?;
+                    .map_err(|code| decode_error(path, message(code)))?;
                 if submission == Submission::Pending {
                     // The decoder refuses input while reporting that it has no
                     // output to drain, so neither direction can progress.
@@ -503,7 +560,7 @@ pub(crate) fn take_picture<D: ItemDecoder>(
                     ));
                 }
             }
-            Err(error) => return Err(decode_error(path, error)),
+            Err(code) => return Err(decode_error(path, message(code))),
         }
     }
 }
@@ -1034,6 +1091,7 @@ fn decode_error(path: &Path, error: impl std::fmt::Display) -> ImgSeqError {
 mod tests {
     use super::*;
     use crate::formats::isobmff::ALPHA_AUX_TYPES;
+    use dav1d_sys::DAV1D_ERR_NOPROTOOPT;
 
     #[test]
     fn a_grid_states_its_size_exactly_and_its_tile_counts_minus_one() {
@@ -1975,15 +2033,15 @@ mod tests {
     /// worse failure than one that panics.
     struct Scripted {
         initial: Submission,
-        pictures: VecDeque<std::result::Result<u8, dav1d::Error>>,
-        submissions: VecDeque<std::result::Result<Submission, dav1d::Error>>,
+        pictures: VecDeque<std::result::Result<u8, c_int>>,
+        submissions: VecDeque<std::result::Result<Submission, c_int>>,
     }
 
     impl Scripted {
         fn new(
             initial: Submission,
-            pictures: impl IntoIterator<Item = std::result::Result<u8, dav1d::Error>>,
-            submissions: impl IntoIterator<Item = std::result::Result<Submission, dav1d::Error>>,
+            pictures: impl IntoIterator<Item = std::result::Result<u8, c_int>>,
+            submissions: impl IntoIterator<Item = std::result::Result<Submission, c_int>>,
         ) -> Self {
             Self {
                 initial,
@@ -2001,17 +2059,17 @@ mod tests {
     impl ItemDecoder for Scripted {
         type Picture = u8;
 
-        fn submit(&mut self, _coded: &[u8]) -> std::result::Result<Submission, dav1d::Error> {
+        fn submit(&mut self, _coded: &[u8]) -> std::result::Result<Submission, c_int> {
             Ok(self.initial)
         }
 
-        fn next_picture(&mut self) -> std::result::Result<u8, dav1d::Error> {
+        fn next_picture(&mut self) -> std::result::Result<u8, c_int> {
             self.pictures
                 .pop_front()
                 .expect("the loop asked for a picture the case does not describe")
         }
 
-        fn submit_pending(&mut self) -> std::result::Result<Submission, dav1d::Error> {
+        fn submit_pending(&mut self) -> std::result::Result<Submission, c_int> {
             self.submissions
                 .pop_front()
                 .expect("the loop submitted pending input the case does not describe")
@@ -2031,7 +2089,7 @@ mod tests {
         // backpressure the loop has to drain and resubmit.
         let mut decoder = Scripted::new(
             Submission::Pending,
-            [Err(dav1d::Error::Again), Ok(9)],
+            [Err(DAV1D_ERR_AGAIN), Ok(9)],
             [Ok(Submission::Complete)],
         );
         assert_eq!(decoder.run().expect("the picture is handed back"), 9);
@@ -2044,7 +2102,7 @@ mod tests {
         // how the loop decides, so it must not ask.
         let mut decoder = Scripted::new(
             Submission::Complete,
-            [Err(dav1d::Error::Again), Err(dav1d::Error::Again)],
+            [Err(DAV1D_ERR_AGAIN), Err(DAV1D_ERR_AGAIN)],
             [],
         );
         let error = decoder
@@ -2067,7 +2125,7 @@ mod tests {
         // neither direction can move and no further call would help.
         let mut decoder = Scripted::new(
             Submission::Pending,
-            [Err(dav1d::Error::Again)],
+            [Err(DAV1D_ERR_AGAIN)],
             [Ok(Submission::Pending)],
         );
         let error = decoder
@@ -2081,11 +2139,7 @@ mod tests {
 
     #[test]
     fn a_decode_error_is_reported_as_it_is() {
-        let mut decoder = Scripted::new(
-            Submission::Complete,
-            [Err(dav1d::Error::UnsupportedBitstream)],
-            [],
-        );
+        let mut decoder = Scripted::new(Submission::Complete, [Err(DAV1D_ERR_NOPROTOOPT)], []);
         let error = decoder.run().expect_err("a decoder error is an error");
         assert!(
             error.to_string().contains("Unsupported bitstream"),
@@ -2158,8 +2212,8 @@ mod tests {
         let info = image_info_at(path, true).expect("the container describes it");
         let picture = decode_item(&fixture_payload(path), &info).expect("the item is decoded");
         assert_eq!(
-            (picture.width(), picture.height()),
-            (info.width, info.height)
+            (picture.p.w, picture.p.h),
+            (info.width as c_int, info.height as c_int)
         );
     }
 

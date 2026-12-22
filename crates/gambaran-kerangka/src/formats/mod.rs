@@ -26,8 +26,6 @@
 //! of its samples and decodes the still image itself with zune-png.
 
 #[cfg(feature = "avif")]
-mod av2;
-#[cfg(feature = "avif")]
 pub mod avif;
 #[cfg(feature = "bmp")]
 pub mod bmp;

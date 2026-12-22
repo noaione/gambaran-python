@@ -33,7 +33,7 @@ default = [
     "tiff",
     "webp",
 ]
-avif = ["dep:dav1d", "dep:tealdust"]
+avif = ["dep:dav1d-sys", "dep:tealdust"]
 bmp = []
 dds = []
 exr = ["dep:rusty_exr"]
@@ -83,7 +83,7 @@ lerc-core = { workspace = true, optional = true }
 rusty_exr = { workspace = true, optional = true }
 hpvcd = { workspace = true, optional = true }
 jxl = { workspace = true, optional = true }
-dav1d = { workspace = true, optional = true }
+dav1d-sys = { workspace = true, optional = true }
 tealdust = { workspace = true, optional = true }
 hayro-jpeg2000 = { workspace = true, optional = true }
 zune-core = { workspace = true, optional = true }
