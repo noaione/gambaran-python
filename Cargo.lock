@@ -367,9 +367,9 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hpvcd"
-version = "0.3.9"
+version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50cc70b9e09571ad9b6c2663a091686d6c19927460c93cc7e03d3374c71282de"
+checksum = "91e77f971e42227316ccc8ebfd9d4456a44563698700af3cd9efc3e807eb0c6a"
 
 [[package]]
 name = "hybrid-array"
@@ -459,8 +459,7 @@ dependencies = [
 [[package]]
 name = "libblur"
 version = "0.24.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e55c06cc8e0d2f652307bfe40de55b9eef41bd63443e3e5e52b676592fb1d92d"
+source = "git+https://github.com/awxkee/libblur.git?rev=47cd8883c2a269d3305bbba67a34271c8c0ec380#47cd8883c2a269d3305bbba67a34271c8c0ec380"
 dependencies = [
  "novtb",
  "num-complex",
@@ -495,12 +494,12 @@ dependencies = [
 
 [[package]]
 name = "novtb"
-version = "0.1.14"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c58999961f640b9d7b5a842bd6b09131352d21df0e5d5d9e5bdc7e230923bc6"
+checksum = "b1c52fcd2ebff38112c094e3bad2d94e0aa7b3dc18a5c804eff3de2c5b9bbecd"
 dependencies = [
  "core_affinity",
- "rayon",
+ "libc",
 ]
 
 [[package]]
@@ -586,9 +585,9 @@ checksum = "e36e2e787cbaa846b7809c9c6ca250a97c3fe81c116eddb6c4441b988a418f9b"
 
 [[package]]
 name = "pic-scale"
-version = "0.7.17"
+version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45a58f792f64a1f3689df418e5dd22b6b0b6b9a9eaa054ec2781e529fcbb1fc3"
+checksum = "08309d4344bcf569476558c93dd1f8dce76f40e597f0d0e38b436f5c698b7d70"
 dependencies = [
  "novtb",
  "num-traits",
@@ -627,9 +626,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
+checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "pyo3"

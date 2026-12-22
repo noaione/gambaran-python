@@ -67,8 +67,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Bump `zune-core`, `zune-jpeg` and `zune-png` to `9c159d7`.
 - Drop `hayro-ccitt` (replaced by our own CCITT fax decoder) and depend on
   `zune-inflate` directly from the pinned `zune-image` revision.
-- Bump `lzma-rust2` to `0.27.0` and `pure_jpegls` to `4.1.0`
-- Enable more `moxcms` and `libblur` features.
+- Bump `lzma-rust2` to `0.27.0` and `pure_jpegls` to `4.1.0`.
+- Bump `hpvcd` to `0.3.10` and `pic-scale` to `0.7.18`, which pulls `novtb`
+  `0.2.1` and `pxfm` `0.2.2`.
+- Enable more `moxcms` features.
+- Disable default features on the decoder dependencies and list only the
+  features they use (`std` for `half` and `weezl`, `part2` and `legacy-decode`
+  for `pure_jpegls`, `asm` and `threads` for `wpd`); `pure_jpegls` no longer
+  builds its encoder.
 
 ## [0.0.3] - 2026-12-17
 

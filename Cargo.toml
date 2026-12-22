@@ -46,14 +46,15 @@ moxcms = { version = "0.9.3", default-features = false, features = [
     "neon_shaper_fixed_point_paths",
     "neon_shaper_optimized_paths",
 ] }
-libblur = { version = "0.24.4", default-features = false, features = [
+# TODO: Replace with proper version
+libblur = { git = "https://github.com/awxkee/libblur.git", rev = "47cd8883c2a269d3305bbba67a34271c8c0ec380", default-features = false, features = [
     "avx",
-    "avx512",
+    # "avx512",
     "neon",
     "rdm",
     "sse"
 ] }
-pic-scale = { version = "0.7.17", default-features = false, features = [
+pic-scale = { version = "0.7.18", default-features = false, features = [
     "avx",
     "avx512",
     "neon",
@@ -64,23 +65,29 @@ pic-scale = { version = "0.7.17", default-features = false, features = [
 
 ## Decoders
 # TIFF's directory structure only; every chunk codec is decoded by this tree
-gamut-ifd = { version = "3.0.0", features = ["bigtiff"] }
-half = "2.7.1"
+gamut-ifd = { version = "3.0.0", default-features = false, features = ["bigtiff"] }
+half = { version = "2.7.1", default-features = false, features = ["std"] }
 # Compressors the tiff and gif readers decode themselves
-weezl = "0.2.1"
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-fdeflate = "0.3.7"
+weezl = { version = "0.2.1", default-features = false, features = ["std"] }
+flate2 = { version = "1.1.11", default-features = false, features = [
+    "zlib-rs",
+    "runtime_detection"
+] }
+fdeflate = { version = "0.3.7", default-features = false }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
 lerc-reader = { version = "0.5.2", default-features = false }
-lerc-core = "0.5.2"
+lerc-core = { version = "0.5.2", default-features = false }
 # JPEG-LS
-pure_jpegls = "4.1.0"
+pure_jpegls = { version = "4.1.0", default-features = false, features = [
+    "part2",
+    "legacy-decode"
+] }
 # JPEG-XR
-openreadout-jpegxr = "0.4.0"
-rusty_exr = "0.2.5"
+openreadout-jpegxr = { version = "0.4.0", default-features = false }
+rusty_exr = { version = "0.2.5", default-features = false }
 # HEIC (HEVC) stills
-hpvcd = { version = "0.3.9", default-features = false, features = [
+hpvcd = { version = "0.3.10", default-features = false, features = [
     "avx",
     "sse",
     "neon",
@@ -121,7 +128,10 @@ zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d
 # QOI
 qoi = { version = "0.4.1", default-features = false, features = ["std"] }
 # WebP; not published on crates.io, so pinned by revision
-wpd = { git = "https://github.com/halidecx/wpd.git", rev = "32db2ea1759d2ebf05b6c38bc0d99d84b5876c17" }
+wpd = { git = "https://github.com/halidecx/wpd.git", default-features = false, rev = "32db2ea1759d2ebf05b6c38bc0d99d84b5876c17", features = [
+    "asm",
+    "threads"
+] }
 
 [profile.release]
 opt-level = 3
