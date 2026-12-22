@@ -19,9 +19,10 @@
 //! code describes: the raster it hands over is the *display* picture and the size
 //! it reports is the display size, and this module reports the code, turning
 //! rotation off by applying that code *inverted* to what the decoder produced,
-//! which is the stored picture. The decoder stays at its default
-//! `adjust_orientation`: asking for the codestream order would make the header
-//! report the stored size, and a probe names the display size beside the code
+//! which is the stored picture. The header's decoder asks for the codestream
+//! order (`adjust_orientation` off), because a decoder that has applied the code
+//! reports `Identity` in place of the file's own code; the header turns the
+//! stored size it states into the display size a probe names beside the code
 //! whether rotation will be applied or not. See
 //! `docs/improvements/11-jxl-direct.md`.
 
@@ -42,7 +43,10 @@ use jxl::api::{
 
 use crate::{
     color::{Cicp, UNSPECIFIED},
-    decoder::{DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error},
+    decoder::{
+        DecodeTimings, DecodedImage, ImageInfo, InputReader, Pixels, Source, image_error,
+        orientation_size,
+    },
     error::{ImgSeqError, Result},
     pixel::{PixelFormat, Transform, inverse_orientation},
 };
@@ -127,61 +131,6 @@ pub struct Header {
     intensity_target: f32,
 }
 
-/// Unpacks an ICC profile stored in the codestream's own coding, as gain map
-/// bundles store theirs. The decoder only reads that inside an image header, so
-/// one is written in front of it.
-pub(crate) fn decompress_icc(compressed: &[u8]) -> Option<Vec<u8>> {
-    // (bits, value), low bit first.
-    const HEADER: [(u32, u32); 13] = [
-        // An 8x8 picture.
-        (1, 1),
-        (5, 0),
-        (3, 1),
-        // Metadata, not all default and without the extra fields.
-        (1, 0),
-        (1, 0),
-        // 8-bit integer, 16-bit buffers suffice, no extra channels, xyb.
-        (3, 0),
-        (1, 1),
-        (2, 0),
-        (1, 1),
-        // Colours: an RGB ICC profile follows.
-        (2, 0b10),
-        (2, 0),
-        // No extensions, default transform data.
-        (2, 0),
-        (1, 1),
-    ];
-    let mut stream = vec![0xff, 0x0a];
-    let mut used = 0;
-    let mut push = |bits: u32, value: u32| {
-        for n in 0..bits {
-            if used % 8 == 0 {
-                stream.push(0);
-            }
-            if let Some(last) = stream.last_mut() {
-                *last |= ((value >> n & 1) as u8) << (used % 8);
-            }
-            used += 1;
-        }
-    };
-    for (bits, value) in HEADER {
-        push(bits, value);
-    }
-    for &byte in compressed {
-        push(8, u32::from(byte));
-    }
-    stream.extend_from_slice(&[0; 16]);
-    let source = crate::decoder::Source::from_bytes(stream);
-    let mut file = source.open_reader().ok()?;
-    let label = source.label_path();
-    let decoder = header_over(&mut file, label).ok()?;
-    match decoder.embedded_color_profile()? {
-        JxlColorProfile::Icc(bytes) => Some(bytes.clone()),
-        JxlColorProfile::Simple(_) => None,
-    }
-}
-
 impl Header {
     /// Reads everything the codestream states, from a decoder that has read the
     /// file header and nothing else.
@@ -191,7 +140,16 @@ impl Header {
         let info = decoder
             .basic_info()
             .ok_or_else(|| image_error("decode", path, "the decoder holds no image info"))?;
-        let (width, height) = size_of(info.size, path)?;
+        let (raw_width, raw_height) = size_of(info.size, path)?;
+        let orientation = orientation_of(info.orientation);
+        // A decoder asked for the codestream order states the stored size and
+        // the file's own code; one that has applied the code states the display
+        // size and `Identity`. Both give the display size here.
+        let (width, height) = orientation_size(
+            Transform::from_orientation(orientation),
+            raw_width,
+            raw_height,
+        );
         let extra_channels = info.extra_channels.len();
         let has_alpha = info
             .extra_channels
@@ -217,7 +175,7 @@ impl Header {
         Ok(Self {
             width,
             height,
-            orientation: orientation_of(info.orientation),
+            orientation,
             color_type,
             jxl_color_type,
             data_format,
@@ -368,6 +326,24 @@ fn cicp_of(profile: &JxlColorProfile) -> Option<Cicp> {
         matrix: UNSPECIFIED,
         full_range: true,
     })
+}
+
+/// The alternate colour a gain map bundle states: an icc profile, or the h.273
+/// primaries code its color encoding names.
+///
+/// The map applies in linear light, so the transfer function is not part of
+/// what is returned; a code the crate cannot name leaves the primaries out
+/// rather than stating an unspecified one.
+pub(crate) fn profile_colours(profile: &JxlColorProfile) -> (Option<Vec<u8>>, Option<u8>) {
+    match profile {
+        JxlColorProfile::Icc(bytes) => (Some(bytes.clone()), None),
+        JxlColorProfile::Simple(_) => {
+            let primaries = cicp_of(profile)
+                .map(|cicp| cicp.primaries)
+                .filter(|&primaries| primaries != UNSPECIFIED);
+            (None, primaries)
+        }
+    }
 }
 
 /// The h.273 primaries code the codestream's primaries and white point state.
@@ -642,7 +618,11 @@ fn header_over(file: &mut InputReader, path: &Path) -> Result<JxlDecoder> {
     // same reader below, so it needs the file from its first byte.
     std::io::Seek::rewind(file).map_err(|error| image_error("open", path, error))?;
     check_signature(file, path)?;
-    let mut decoder = JxlDecoder::new(JxlDecoderOptions::default());
+    let mut options = JxlDecoderOptions::default();
+    // A decoder that has applied the orientation reports `Identity` in place
+    // of the file's code, which is what a probe has to name.
+    options.adjust_orientation = false;
+    let mut decoder = JxlDecoder::new(options);
     to_image_info(&mut decoder, file, path)?;
     Ok(decoder)
 }

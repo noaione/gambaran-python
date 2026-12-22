@@ -265,33 +265,50 @@ fn jxl(data: &[u8]) -> Option<GainMap> {
     let body = child_boxes(data, 0)?
         .into_iter()
         .find_map(|(kind, _, body)| (kind == b"jhgm").then_some(body))?;
+    if *body.first()? != 0 {
+        return None;
+    }
     let mut data = Reader(body.get(1..)?);
     let length = usize::from(u16::from_be_bytes(data.take()?));
     let params = iso(data.0.get(..length)?)?;
     data.0 = data.0.get(length..)?;
-    let [colour] = data.take()?;
-    let alternate_primaries = jxl_primaries(data.0.get(..usize::from(colour))?);
-    data.0 = data.0.get(usize::from(colour)..)?;
+    let [colour_len] = data.take()?;
+    let colour_len = usize::from(colour_len);
+    let colour = data.0.get(..colour_len)?;
+    data.0 = data.0.get(colour_len..)?;
     let profile = data.u32()? as usize;
-    #[cfg(feature = "jxl")]
-    let alternate_icc = data
-        .0
-        .get(..profile)
-        .filter(|bytes| !bytes.is_empty())
-        .and_then(crate::formats::jxl::decompress_icc);
-    #[cfg(not(feature = "jxl"))]
-    let alternate_icc = None::<Vec<u8>>;
+    let icc = data.0.get(..profile)?;
+    data.0 = data.0.get(profile..)?;
+    let (alternate_icc, alternate_primaries) = alternate_colour(colour, icc);
     Some(GainMap {
         params,
-        image: data.0.get(profile..)?.to_vec(),
+        image: data.0.to_vec(),
         upright: false,
         alternate_icc,
         alternate_primaries,
     })
 }
 
+/// The alternate colour a `jhgm` payload names, decoded the way the frame
+/// header's color encoding is.
+#[cfg(feature = "jxl")]
+fn alternate_colour(colour: &[u8], icc: &[u8]) -> (Option<Vec<u8>>, Option<u8>) {
+    if colour.is_empty() && icc.is_empty() {
+        return (None, None);
+    }
+    jxl::api::JxlColorProfile::from_raw_bytes(colour, icc).map_or((None, None), |profile| {
+        crate::formats::jxl::profile_colours(&profile)
+    })
+}
+
+#[cfg(not(feature = "jxl"))]
+fn alternate_colour(colour: &[u8], _icc: &[u8]) -> (Option<Vec<u8>>, Option<u8>) {
+    (None, jxl_primaries(colour))
+}
+
 /// The primaries a JPEG XL `ColorEncoding` bundle names, as their H.273 code.
 /// `None` for custom ones, gray, or a bundle that defers to an ICC profile.
+#[cfg(not(feature = "jxl"))]
 fn jxl_primaries(bundle: &[u8]) -> Option<u8> {
     let mut at = 0;
     let mut bits = |count: usize| {
