@@ -70,6 +70,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Bump `lzma-rust2` to `0.27.0` and `pure_jpegls` to `4.1.0`.
 - Bump `hpvcd` to `0.3.10` and `pic-scale` to `0.7.18`, which pulls `novtb`
   `0.2.1` and `pxfm` `0.2.2`.
+- Bump `jxl` to specific git pin to improve lossless decoding.
 - Enable more `moxcms` features.
 - Disable default features on the decoder dependencies and list only the
   features they use (`std` for `half` and `weezl`, `part2` and `legacy-decode`

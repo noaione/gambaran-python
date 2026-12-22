@@ -89,7 +89,9 @@ hpvcd = { version = "0.3.10", default-features = false, features = [
     "neon",
 ] }
 # JXL
-jxl = { version = "0.8.0", default-features = false, features = ["all-simd"] }
+jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "183b96192edcc6ae24903252da94398b5c9f9233", default-features = false, features = [
+    "all-simd"
+] }
 # AV1
 dav1d = { version = "0.12.1", default-features = false }
 # AV2
