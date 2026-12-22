@@ -1885,7 +1885,7 @@ impl<'a> ChunkDecoder<'a> {
             limit
         } else {
             state
-                .unpack_into(self.compression, self.fill_order, 1, slice, &mut unpacked)
+                .unpack_into(self.compression, self.fill_order, slice, &mut unpacked)
                 .map_err(|error| image_error("decode", self.path, error))?
         };
         if written < limit {
@@ -2492,7 +2492,7 @@ fn read_samples(
                     return Ok(());
                 }
                 let written = state
-                    .unpack_into(compression, fill_order, predictor, source, dest)
+                    .unpack_into(compression, fill_order, source, dest)
                     .map_err(|error| image_error("decode", path, error))?;
                 if written < dest.len() {
                     return Err(image_error(
@@ -4032,12 +4032,9 @@ mod tests {
     /// modulo the range its samples hold.
     #[test]
     fn a_compressed_sub_byte_predictor_is_undone() {
-        use std::io::Write;
         // Two rows of eight one-bit samples, stored as differences modulo two:
         // `0,1,0,1,1,0,1,0` becomes `0,1,1,1,0,1,1,1` (0x77).
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(&[0x77u8, 0x77]).expect("deflate write");
-        let strip = encoder.finish().expect("deflate finish");
+        let strip = zune_inflate::DeflateEncoder::new(&[0x77u8, 0x77]).encode_zlib();
         let entry_count = 10usize;
         let payload_start = (8 + 2 + entry_count * 12 + 4) as u32;
         let entries = [
@@ -5402,11 +5399,8 @@ mod tests {
 
     #[test]
     fn sub_byte_palette_predictor_is_undone() {
-        use std::io::Write;
         // 4-bit indices: want [1, 3, 2, 0]. Mod-16 diffs: [1, 2, 15, 14] -> [0x12, 0xfe].
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(&[0x12u8, 0xfe]).expect("deflate write");
-        let strip = encoder.finish().expect("deflate finish");
+        let strip = zune_inflate::DeflateEncoder::new(&[0x12u8, 0xfe]).encode_zlib();
         let mut cmap = vec![0u16; 3 * 16];
         for i in 0..16u16 {
             cmap[i as usize] = i * 4096;

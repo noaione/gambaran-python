@@ -1,9 +1,9 @@
 //! The decompressors and predictors a TIFF strip or tile goes through.
 //!
 //! The container is read by `gamut-ifd`; LZW and CCITT fax use this module's
-//! own reusable decoders, Deflate reuses a `flate2::Decompress` (`zlib-rs`),
-//! LZMA and Zstandard use their own crates, JPEG uses `zune-jpeg`, JPEG 2000
-//! uses `hayro-jpeg2000`, LERC uses `lerc-reader`, and WebP stays with `wpd`.
+//! own reusable decoders, Deflate uses `zune-inflate`, LZMA and Zstandard use
+//! their own crates, JPEG uses `zune-jpeg`, JPEG 2000 uses `hayro-jpeg2000`,
+//! LERC uses `lerc-reader`, and WebP stays with `wpd`.
 
 use std::io::{self, Read};
 
@@ -30,7 +30,6 @@ pub(super) const ZSTD: u16 = 50000;
 pub(super) struct DecompressState {
     lzw: Option<lzw::LzwDecoder>,
     fax: Option<fax::FaxDecoder>,
-    zlib: Option<flate2::Decompress>,
     pub(super) predictor_scratch: Vec<u8>,
     flip_scratch: Vec<u8>,
     pub(super) jpeg_scratch: Vec<u8>,
@@ -51,7 +50,6 @@ impl DecompressState {
         &mut self,
         compression: u16,
         fill_order: u16,
-        predictor: u16,
         data: &[u8],
         dest: &mut [u8],
     ) -> io::Result<usize> {
@@ -66,7 +64,7 @@ impl DecompressState {
                 .lzw
                 .get_or_insert_with(lzw::LzwDecoder::new)
                 .decode_into(data, dest),
-            c if DEFLATE.contains(&c) => inflate_into(&mut self.zlib, data, dest, predictor),
+            c if DEFLATE.contains(&c) => inflate_into(data, dest),
             PACKBITS => packbits_into(data, dest),
             LZMA => {
                 let mut out = if data.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0]) {
@@ -140,16 +138,9 @@ impl DecompressState {
 
 /// Inflates a zlib-wrapped or raw deflate chunk directly into `dest`.
 ///
-/// Horizontal-predictor streams have small literal alphabets and long repeated
-/// match distances where `zune-inflate` outperforms `zlib-rs`; dense streams
-/// stay on `flate2`/`zlib-rs`. Both run on raw deflate without Adler-32
-/// checksum overhead, matching `zune-tiff`.
-fn inflate_into(
-    zlib: &mut Option<flate2::Decompress>,
-    data: &[u8],
-    dest: &mut [u8],
-    predictor: u16,
-) -> io::Result<usize> {
+/// The zlib header is skipped so the decoder runs on raw deflate without
+/// Adler-32 checksum overhead, matching `zune-tiff`.
+fn inflate_into(data: &[u8], dest: &mut [u8]) -> io::Result<usize> {
     let raw = match data {
         [a, b, rest @ ..]
             if a & 0x0f == 8 && (u16::from(*a) << 8 | u16::from(*b)).is_multiple_of(31) =>
@@ -158,31 +149,18 @@ fn inflate_into(
         }
         _ => data,
     };
-    if predictor == 2 {
-        let mut decoder = zune_inflate::StreamingDecoder::new();
-        decoder.set_limit(dest.len());
-        let status = decoder.decode_chunk(raw, true, dest);
-        let written = decoder.current_dest_offset().min(dest.len());
-        if written == dest.len() || matches!(status, zune_inflate::DecodeStatus::Finished) {
-            return Ok(written);
-        }
-    }
-    let decompressor = zlib.get_or_insert_with(|| flate2::Decompress::new(false));
-    decompressor.reset(false);
-    let status = decompressor.decompress(raw, dest, flate2::FlushDecompress::Finish);
-    let written = decompressor.total_out() as usize;
+    let mut decoder = zune_inflate::StreamingDecoder::new();
+    decoder.set_limit(dest.len());
+    let status = decoder.decode_chunk(raw, true, dest);
+    let written = decoder.current_dest_offset().min(dest.len());
     match status {
-        Ok(flate2::Status::StreamEnd | flate2::Status::Ok | flate2::Status::BufError)
-            if written == dest.len() =>
-        {
-            Ok(written)
-        }
-        Ok(flate2::Status::StreamEnd) => Ok(written),
-        Ok(status) => Err(io::Error::other(format!(
+        zune_inflate::DecodeStatus::Finished => Ok(written),
+        zune_inflate::DecodeStatus::NeedsMoreOutput { .. } if written == dest.len() => Ok(written),
+        zune_inflate::DecodeStatus::Error(error) => Err(io::Error::other(error)),
+        status => Err(io::Error::other(format!(
             "deflate stream stopped early ({status:?}, {written}/{})",
             dest.len()
         ))),
-        Err(error) => Err(io::Error::other(error)),
     }
 }
 
@@ -459,8 +437,8 @@ mod tests {
     fn a_short_chunk_is_not_read_past() {
         let mut state = DecompressState::default();
         let mut out = [0u8; 8];
-        assert_eq!(state.unpack_into(NONE, 1, 1, &[1, 2], &mut out).unwrap(), 2);
+        assert_eq!(state.unpack_into(NONE, 1, &[1, 2], &mut out).unwrap(), 2);
         assert_eq!(&out[..2], &[1, 2]);
-        assert!(state.unpack_into(ZSTD, 1, 1, &[0; 4], &mut out).is_err());
+        assert!(state.unpack_into(ZSTD, 1, &[0; 4], &mut out).is_err());
     }
 }

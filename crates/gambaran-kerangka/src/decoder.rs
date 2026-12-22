@@ -2076,7 +2076,20 @@ mod tests {
     #[test]
     #[cfg(all(feature = "png", feature = "gif", feature = "webp", feature = "jxl"))]
     fn probes_dpi_exif_retention_and_animation_loop_count() {
-        use std::io::Write as _;
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xedb8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
 
         fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
             out.extend_from_slice(
@@ -2086,10 +2099,10 @@ mod tests {
             );
             out.extend_from_slice(kind);
             out.extend_from_slice(payload);
-            let mut crc = flate2::Crc::new();
-            crc.update(kind);
-            crc.update(payload);
-            out.extend_from_slice(&crc.sum().to_be_bytes());
+            let mut crc_input = Vec::with_capacity(4 + payload.len());
+            crc_input.extend_from_slice(kind);
+            crc_input.extend_from_slice(payload);
+            out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
         }
 
         // Build a 1x1 PNG with pHYs (meter) and eXIf (IFD0 orientation + DPI) chunks.
@@ -2111,10 +2124,7 @@ mod tests {
             let mut exif = vec![b'I', b'I', 0x2a, 0x00, 8, 0, 0, 0, 1, 0];
             exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
             chunk(&mut png_bytes, b"eXIf", &exif);
-            let mut zlib =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-            zlib.write_all(&[0, 10, 20, 30]).expect("png row");
-            let idat = zlib.finish().expect("zlib finish");
+            let idat = zune_inflate::DeflateEncoder::new(&[0u8, 10, 20, 30]).encode_zlib();
             chunk(&mut png_bytes, b"IDAT", &idat);
             chunk(&mut png_bytes, b"IEND", &[]);
         }
