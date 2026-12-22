@@ -476,9 +476,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "lzma-rust2"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
 dependencies = [
  "sha2",
 ]
@@ -618,9 +618,9 @@ dependencies = [
 
 [[package]]
 name = "pure_jpegls"
-version = "3.1.0"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cde970fca22f071be6b5f748d2f0c539922340f1f64ba61ccce2ad3b298cefef"
+checksum = "eae2856fe6ba13ec641ce403ce97bd686310992d7b50ddbd9039de509fa75aca"
 dependencies = [
  "thiserror",
 ]
@@ -1017,12 +1017,12 @@ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 [[package]]
 name = "zune-core"
 version = "0.5.5"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
 
 [[package]]
 name = "zune-inflate"
 version = "0.2.55"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
 dependencies = [
  "simd-adler32",
 ]
@@ -1030,7 +1030,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.17"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
 dependencies = [
  "zune-core",
 ]
@@ -1038,7 +1038,7 @@ dependencies = [
 [[package]]
 name = "zune-png"
 version = "0.5.3"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=39938c3bae996f8b341bee9f2f0880be0be361bf#39938c3bae996f8b341bee9f2f0880be0be361bf"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
 dependencies = [
  "bytemuck",
  "zune-core",

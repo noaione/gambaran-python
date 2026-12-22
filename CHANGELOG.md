@@ -64,9 +64,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - `exr` is replaced by `rusty_exr`; licence notices collect from
   `crates/gambaran-python`.
-- Bump `zune-core`, `zune-jpeg` and `zune-png` to `39938c3`.
+- Bump `zune-core`, `zune-jpeg` and `zune-png` to `9c159d7`.
 - Drop `hayro-ccitt` (replaced by our own CCITT fax decoder) and depend on
   `zune-inflate` directly from the pinned `zune-image` revision.
+- Bump `lzma-rust2` to `0.27.0` and `pure_jpegls` to `4.1.0`
+- Enable more `moxcms` and `libblur` features.
 
 ## [0.0.3] - 2026-12-17
 

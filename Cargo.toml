@@ -25,22 +25,30 @@ thiserror = "2.0.21"
 ## Operations
 gainforge = "0.5.3"
 moxcms = { version = "0.9.3", default-features = false, features = [
+    "any_to_any",
+    "options",
+    "extended_range",
+    "in_place",
+    "lut",
     "avx512",
     "avx512_shaper_fixed_point_paths",
+    "avx512_shaper_optimized_paths",
     "avx_luts",
     "avx_shaper_paths",
     "avx_shaper_fixed_point_paths",
+    "avx_shaper_optimized_paths",
     "sse_luts",
     "sse_shaper_paths",
     "sse_shaper_fixed_point_paths",
+    "sse_shaper_optimized_paths",
     "neon_luts",
     "neon_shaper_paths",
     "neon_shaper_fixed_point_paths",
-    "options",
-    "extended_range"
+    "neon_shaper_optimized_paths",
 ] }
 libblur = { version = "0.24.4", default-features = false, features = [
     "avx",
+    "avx512",
     "neon",
     "rdm",
     "sse"
@@ -63,11 +71,11 @@ weezl = "0.2.1"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 fdeflate = "0.3.7"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
-lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
 lerc-reader = { version = "0.5.2", default-features = false }
 lerc-core = "0.5.2"
 # JPEG-LS
-pure_jpegls = "3.1.0"
+pure_jpegls = "4.1.0"
 # JPEG-XR
 openreadout-jpegxr = "0.4.0"
 rusty_exr = "0.2.5"
@@ -93,20 +101,20 @@ hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = [
     "simd"
 ] }
 # JPEG + PNG
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "39938c3bae996f8b341bee9f2f0880be0be361bf", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
     "std"
 ] }
-zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "39938c3bae996f8b341bee9f2f0880be0be361bf", default-features = false, features = [
+zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
     "std",
     "zlib"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "39938c3bae996f8b341bee9f2f0880be0be361bf", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
     "std",
     "neon",
     "x86",
     "arith"
 ] }
-zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "39938c3bae996f8b341bee9f2f0880be0be361bf", default-features = false, features = [
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
     "std",
     "sse"
 ] }
