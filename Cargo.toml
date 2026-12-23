@@ -117,7 +117,8 @@ zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3
     "std",
     "neon",
     "x86",
-    "arith"
+    "arith",
+    "scaled"
 ] }
 zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
     "std",
