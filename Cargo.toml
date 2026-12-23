@@ -20,7 +20,7 @@ pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
 yuv = { version = "0.8.23", default-features = false, features = ["avx", "sse", "rdm"] }
 
 # Error handling
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 
 ## Operations
 gainforge = "0.5.3"
@@ -47,7 +47,7 @@ moxcms = { version = "0.9.3", default-features = false, features = [
     "neon_shaper_optimized_paths",
 ] }
 # TODO: Replace with proper version
-libblur = { git = "https://github.com/awxkee/libblur.git", rev = "47cd8883c2a269d3305bbba67a34271c8c0ec380", default-features = false, features = [
+libblur = { git = "https://github.com/awxkee/libblur.git", rev = "0161aad1bf3d3d92529cf1a41b65dfe4da37a3a4", default-features = false, features = [
     "avx",
     # "avx512",
     "neon",
@@ -72,8 +72,8 @@ weezl = { version = "0.2.1", default-features = false, features = ["std"] }
 fdeflate = { version = "0.3.7", default-features = false }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
-lerc-reader = { version = "0.5.2", default-features = false }
-lerc-core = { version = "0.5.2", default-features = false }
+lerc-reader = { version = "0.5.3", default-features = false }
+lerc-core = { version = "0.5.3", default-features = false }
 # JPEG-LS
 pure_jpegls = { version = "4.1.0", default-features = false, features = [
     "part2",
@@ -83,13 +83,13 @@ pure_jpegls = { version = "4.1.0", default-features = false, features = [
 openreadout-jpegxr = { version = "0.4.0", default-features = false }
 rusty_exr = { version = "0.2.5", default-features = false }
 # HEIC (HEVC) stills
-hpvcd = { version = "0.3.10", default-features = false, features = [
+hpvcd = { version = "0.3.11", default-features = false, features = [
     "avx",
     "sse",
     "neon",
 ] }
 # JXL
-jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "183b96192edcc6ae24903252da94398b5c9f9233", default-features = false, features = [
+jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "bb59aeef1314b6e79e4e371864a510e8c8ba734c", default-features = false, features = [
     "all-simd"
 ] }
 # AV1
@@ -106,20 +106,20 @@ hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = [
     "simd"
 ] }
 # JPEG + PNG
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
     "std"
 ] }
-zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
+zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
     "std",
     "zlib"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
     "std",
     "neon",
     "x86",
     "arith"
 ] }
-zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "9c159d77ff62d5ea8fe26eb7d03bb02b77946104", default-features = false, features = [
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
     "std",
     "sse"
 ] }

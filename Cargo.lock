@@ -304,9 +304,9 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hpvcd"
-version = "0.3.10"
+version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e77f971e42227316ccc8ebfd9d4456a44563698700af3cd9efc3e807eb0c6a"
+checksum = "495b1e206873f3a9fd7e34aecc7cb620f52349e1fe773fd74092cd7f60b21d96"
 
 [[package]]
 name = "hybrid-array"
@@ -339,7 +339,7 @@ dependencies = [
 [[package]]
 name = "jxl"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=183b96192edcc6ae24903252da94398b5c9f9233#183b96192edcc6ae24903252da94398b5c9f9233"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
 dependencies = [
  "array-init",
  "byteorder",
@@ -354,7 +354,7 @@ dependencies = [
 [[package]]
 name = "jxl_macros"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=183b96192edcc6ae24903252da94398b5c9f9233#183b96192edcc6ae24903252da94398b5c9f9233"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -364,35 +364,35 @@ dependencies = [
 [[package]]
 name = "jxl_simd"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=183b96192edcc6ae24903252da94398b5c9f9233#183b96192edcc6ae24903252da94398b5c9f9233"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
 
 [[package]]
 name = "jxl_transforms"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=183b96192edcc6ae24903252da94398b5c9f9233#183b96192edcc6ae24903252da94398b5c9f9233"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
 dependencies = [
  "jxl_simd",
 ]
 
 [[package]]
 name = "lerc-core"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a393a8871cff51fc7469d84a96c4b2ddba887d85d89609b1689364baac8cd881"
+checksum = "48e7160dcac7d4363f4571cbc4e8a38e6e31bea1c2516aa6751a064a3ea5a134"
 
 [[package]]
 name = "lerc-reader"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e876b00fd61cabb5a274d1eaaec252efced767fecd8a2ae1709259c22d733ec"
+checksum = "5cffac6df33f1741ee41eb48a88ac2ab62e0b7d46ef10acbff0a8af5145cd41c"
 dependencies = [
  "lerc-core",
 ]
 
 [[package]]
 name = "libblur"
-version = "0.24.4"
-source = "git+https://github.com/awxkee/libblur.git?rev=47cd8883c2a269d3305bbba67a34271c8c0ec380#47cd8883c2a269d3305bbba67a34271c8c0ec380"
+version = "0.24.5"
+source = "git+https://github.com/awxkee/libblur.git?rev=0161aad1bf3d3d92529cf1a41b65dfe4da37a3a4#0161aad1bf3d3d92529cf1a41b65dfe4da37a3a4"
 dependencies = [
  "novtb",
  "num-complex",
@@ -529,9 +529,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
+checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
 name = "pyo3"
@@ -763,18 +763,18 @@ checksum = "83aa96706535c77e42e6417cc225bcf01e8287c210336e93e51db079e95873ab"
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -913,12 +913,12 @@ dependencies = [
 [[package]]
 name = "zune-core"
 version = "0.5.5"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=1a8c3fa8acd460b48a95b028e9b4f0f519750e14#1a8c3fa8acd460b48a95b028e9b4f0f519750e14"
 
 [[package]]
 name = "zune-inflate"
 version = "0.2.55"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=1a8c3fa8acd460b48a95b028e9b4f0f519750e14#1a8c3fa8acd460b48a95b028e9b4f0f519750e14"
 dependencies = [
  "simd-adler32",
 ]
@@ -926,7 +926,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.17"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=1a8c3fa8acd460b48a95b028e9b4f0f519750e14#1a8c3fa8acd460b48a95b028e9b4f0f519750e14"
 dependencies = [
  "zune-core",
 ]
@@ -934,7 +934,7 @@ dependencies = [
 [[package]]
 name = "zune-png"
 version = "0.5.3"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9c159d77ff62d5ea8fe26eb7d03bb02b77946104#9c159d77ff62d5ea8fe26eb7d03bb02b77946104"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=1a8c3fa8acd460b48a95b028e9b4f0f519750e14#1a8c3fa8acd460b48a95b028e9b4f0f519750e14"
 dependencies = [
  "bytemuck",
  "zune-core",
