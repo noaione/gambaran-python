@@ -37,6 +37,11 @@ runs:
         echo "PKG_CONFIG_PATH=$PWD/.cache/dav1d/lib/pkgconfig" >> "$GITHUB_ENV"
 
     - name: install nasm
+      if: runner.os == 'macOS'
+      shell: bash
+      run: command -v nasm > /dev/null || brew install nasm
+
+    - name: install nasm
       if: runner.os == 'Windows'
       shell: bash
       run: |
