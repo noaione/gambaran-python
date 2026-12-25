@@ -65,7 +65,7 @@ pic-scale = { version = "0.7.18", default-features = false, features = [
 
 ## Decoders
 # TIFF's directory structure only; every chunk codec is decoded by this tree
-gamut-ifd = { version = "3.0.0", default-features = false, features = ["bigtiff"] }
+gamut-ifd = { version = "4.0.0", default-features = false, features = ["bigtiff"] }
 half = { version = "2.7.1", default-features = false, features = ["std"] }
 # Compressors the tiff and gif readers decode themselves
 weezl = { version = "0.2.1", default-features = false, features = ["std"] }

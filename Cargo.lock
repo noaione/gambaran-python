@@ -297,18 +297,18 @@ dependencies = [
 
 [[package]]
 name = "gamut-core"
-version = "3.0.0"
+version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0c77286f49dd3b255466f13fc8aba931e0116288270ec7ba777012dc8a3c8a6"
+checksum = "ab2429bb8cc3e34450dd0c60851ad406c1369f868a19bdfff5f18e9ccf2a77b4"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "gamut-ifd"
-version = "3.0.0"
+version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "008b9ce93fe1da27c11082d80443d7bb808ee716c08b5e93239587ae2b676c34"
+checksum = "76608f9a4afcc67caf3de749650a55c9ad512566e858aeb22b7518db3f5b9991"
 dependencies = [
  "gamut-core",
 ]
