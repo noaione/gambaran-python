@@ -94,7 +94,7 @@ jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "bb59aeef1314b6e79e4
 ] }
 # AV1
 dav1d-sys = { version = "0.9.1", default-features = false }
-rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rav1d = { git = "https://github.com/memorysafety/rav1d.git", rev = "570ea3be127c0ab01793c4da04ec409e56333ba6" }
 # AV2
 tealdust = { version = "0.1.8", default-features = false, features = [
     "adaptive_cdf",
