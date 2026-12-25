@@ -59,6 +59,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
   streams, in-place byte-order and predictor passes, direct-into-buffer
   strip decoding and scoped multithreaded band decoding (faster than
   `zune-tiff` across single- and multi-threaded reads).
+- **Resizing:** resampling in linear light frees its full-size float buffers as
+  soon as they are used instead of at the end, which lowers the peak memory.
 
 ### Build
 

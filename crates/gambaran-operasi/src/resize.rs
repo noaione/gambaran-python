@@ -778,8 +778,11 @@ fn linear(
         }
     }
     let data = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    // Both are as large as the source in float, so neither outlives its last use.
+    drop(values);
     let light = raster_of(raster.width, raster.height, channels, 32, data);
     let resized = packed(&light, to, alpha, options)?;
+    drop(light);
     let mut values = Vec::new();
     load_into(&resized.data, 32, SampleType::Float, &mut values);
     for pixel in values.chunks_exact_mut(channels) {
