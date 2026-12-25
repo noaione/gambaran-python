@@ -1,5 +1,6 @@
 #![cfg(all(
-    feature = "avif",
+    any(feature = "avif-dav1d", feature = "avif-rav1d"),
+    feature = "avif-av2",
     feature = "bmp",
     feature = "dds",
     feature = "exr",

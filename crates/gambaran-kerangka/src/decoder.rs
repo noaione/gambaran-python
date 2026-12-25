@@ -17,7 +17,11 @@ use crate::{
 /// Whether this build includes the reader for `format`.
 fn format_enabled(format: Format) -> bool {
     match format {
-        Format::Avif => cfg!(feature = "avif"),
+        Format::Avif => cfg!(any(
+            feature = "avif-dav1d",
+            feature = "avif-rav1d",
+            feature = "avif-av2"
+        )),
         Format::Bmp => cfg!(feature = "bmp"),
         Format::Dds => cfg!(feature = "dds"),
         Format::Exr => cfg!(feature = "exr"),
@@ -84,7 +88,7 @@ fn format_decoder(info: &ImageInfo, demand: Demand) -> Option<Result<DecodedImag
     }
     let _ = &demand;
     match route {
-        #[cfg(feature = "avif")]
+        #[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d", feature = "avif-av2"))]
         Some(Format::Avif) => Some(formats::avif::decode(info, demand)),
         #[cfg(feature = "heif")]
         Some(Format::Heif) => Some(formats::heif::decode(info, demand)),
@@ -394,7 +398,7 @@ pub fn probe_segment_source_with(
         Some(Format::Gif) => {
             crate::animation::gif::segment_info(info.clone(), fps, input.reader()?)?
         }
-        #[cfg(feature = "avif")]
+        #[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
         Some(Format::Avif) => {
             crate::animation::avif::segment_info(info.clone(), fps, input.reader()?)?
         }
@@ -598,7 +602,7 @@ fn describe(options: ProbeOptions, input: &mut Input) -> Result<Described> {
         Some(Format::Heif) => {
             formats::heif::image_info_meta(&source, apply_rotation, route, container.as_ref())
         }
-        #[cfg(feature = "avif")]
+        #[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d", feature = "avif-av2"))]
         Some(Format::Avif) => {
             let file = input.reader()?;
             container.as_ref().and_then(|meta| {
@@ -884,7 +888,7 @@ mod tests {
     /// An AV1 item in a HEIC-branded container is read by the AVIF reader rather
     /// than the HEVC one.
     #[test]
-    #[cfg(all(feature = "avif", feature = "heif"))]
+    #[cfg(all(any(feature = "avif-dav1d", feature = "avif-rav1d"), feature = "heif"))]
     fn a_heif_container_with_av1_items_uses_the_avif_reader() {
         let path = fixture("heic-av1.heic");
         let info = probe(&path, true, false).expect("the avif content is described");
@@ -897,7 +901,7 @@ mod tests {
 
     /// A HEVC item in an AVIF-branded container is handed to the HEIF reader.
     #[test]
-    #[cfg(all(feature = "avif", feature = "heif"))]
+    #[cfg(all(any(feature = "avif-dav1d", feature = "avif-rav1d"), feature = "heif"))]
     fn an_avif_branded_container_with_hevc_items_uses_the_heif_reader() {
         let mut bytes = std::fs::read(fixture("alpha-rgba8.heic")).expect("the fixture reads");
         assert_eq!(&bytes[8..12], b"heic");
@@ -911,7 +915,7 @@ mod tests {
 
     /// Cross-coded animation containers dispatch on their track codec too.
     #[test]
-    #[cfg(all(feature = "avif", feature = "heif"))]
+    #[cfg(all(any(feature = "avif-dav1d", feature = "avif-rav1d"), feature = "heif"))]
     fn cross_coded_animations_use_the_matching_reader() {
         let mut avif = std::fs::read(fixture("animation.avif")).expect("the fixture reads");
         assert_eq!(&avif[8..12], b"avis");
@@ -953,7 +957,10 @@ mod tests {
     /// A cross-coded container whose real reader is not compiled in reports
     /// that reader as unsupported rather than guessing at the other one.
     #[test]
-    #[cfg(all(feature = "heif", not(feature = "avif")))]
+    #[cfg(all(
+        feature = "heif",
+        not(any(feature = "avif-dav1d", feature = "avif-rav1d", feature = "avif-av2"))
+    ))]
     fn an_av1_item_in_a_heif_container_names_the_avif_reader() {
         let error = probe(&fixture("heic-av1.heic"), true, false)
             .expect_err("no avif reader is compiled in");
@@ -966,7 +973,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "avif", not(feature = "heif")))]
+    #[cfg(all(
+        any(feature = "avif-dav1d", feature = "avif-rav1d"),
+        not(feature = "heif")
+    ))]
     fn a_hevc_item_in_an_avif_container_names_the_heif_reader() {
         let mut bytes = std::fs::read(fixture("alpha-rgba8.heic")).expect("the fixture reads");
         bytes[8..12].copy_from_slice(b"avif");
@@ -1096,7 +1106,7 @@ mod tests {
         feature = "png",
         feature = "gif",
         feature = "webp",
-        feature = "avif",
+        any(feature = "avif-dav1d", feature = "avif-rav1d"),
         feature = "jxl"
     ))]
     fn an_animation_probe_opens_the_file_once_for_its_timeline() {
@@ -1241,7 +1251,11 @@ mod tests {
     /// what is pinned here is the part each of them *could* give up: the avif's
     /// own box walk, the heif's `irot`/`imir` walk, and the openexr's magic.
     #[test]
-    #[cfg(all(feature = "avif", feature = "heif", feature = "exr"))]
+    #[cfg(all(
+        any(feature = "avif-dav1d", feature = "avif-rav1d"),
+        feature = "heif",
+        feature = "exr"
+    ))]
     fn a_container_or_magic_read_from_the_front_ignores_where_the_reader_was() {
         use crate::decoder::Source;
         use std::io::{Seek, SeekFrom};
@@ -1299,7 +1313,11 @@ mod tests {
     /// here: `hpvcd` reads the path itself, which is why this slice was worth
     /// less for a heif than it was for an avif.
     #[test]
-    #[cfg(all(feature = "avif", feature = "heif", feature = "exr"))]
+    #[cfg(all(
+        any(feature = "avif-dav1d", feature = "avif-rav1d"),
+        feature = "heif",
+        feature = "exr"
+    ))]
     fn an_avif_heif_or_exr_probe_starts_from_the_routers_open() {
         for name in [
             "avif-yuv420p.avif",
@@ -1476,7 +1494,7 @@ mod tests {
         assert_eq!(heic.output_size(), (16, 12));
         // Four samples of 150 ms.
         assert_eq!(heic.presentations.len(), 4);
-        #[cfg(feature = "avif")]
+        #[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
         {
             let name = "animation.avif";
             let segment = probe_segment(&fixture(name), Rate::from_fps(24, 1), true, false)
@@ -1938,7 +1956,7 @@ mod tests {
     #[cfg(all(
         feature = "png",
         feature = "webp",
-        feature = "avif",
+        any(feature = "avif-dav1d", feature = "avif-rav1d"),
         feature = "heif",
         feature = "jxl",
         feature = "jp2",
@@ -2034,7 +2052,7 @@ mod tests {
         feature = "gif",
         feature = "webp",
         feature = "jxl",
-        feature = "avif"
+        any(feature = "avif-dav1d", feature = "avif-rav1d")
     ))]
     fn in_memory_bytes_probe_and_decode_matches_disk_across_animations() {
         for name in [

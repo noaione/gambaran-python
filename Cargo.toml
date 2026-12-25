@@ -94,6 +94,7 @@ jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "bb59aeef1314b6e79e4
 ] }
 # AV1
 dav1d-sys = { version = "0.9.1", default-features = false }
+rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 # AV2
 tealdust = { version = "0.1.8", default-features = false, features = [
     "adaptive_cdf",
@@ -106,21 +107,21 @@ hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = [
     "simd"
 ] }
 # JPEG + PNG
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "8dda5865bfd2a4b6ed483195506ab41bacf2e477", default-features = false, features = [
     "std"
 ] }
-zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
+zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "8dda5865bfd2a4b6ed483195506ab41bacf2e477", default-features = false, features = [
     "std",
     "zlib"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "8dda5865bfd2a4b6ed483195506ab41bacf2e477", default-features = false, features = [
     "std",
     "neon",
     "x86",
     "arith",
     "scaled"
 ] }
-zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "1a8c3fa8acd460b48a95b028e9b4f0f519750e14", default-features = false, features = [
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "8dda5865bfd2a4b6ed483195506ab41bacf2e477", default-features = false, features = [
     "std",
     "sse"
 ] }

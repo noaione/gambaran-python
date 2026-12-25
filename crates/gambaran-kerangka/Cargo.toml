@@ -10,7 +10,8 @@ description = "Image and animated sequence decoders for gambaran-dasar"
 
 [features]
 default = [
-    "avif",
+    "avif-av2",
+    "avif-dav1d",
     "bmp",
     "dds",
     "exr",
@@ -33,7 +34,10 @@ default = [
     "tiff",
     "webp",
 ]
-avif = ["dep:dav1d-sys", "dep:tealdust"]
+avif = ["avif-av2", "avif-dav1d"]
+avif-av2 = ["dep:tealdust"]
+avif-dav1d = ["dep:dav1d-sys"]
+avif-rav1d = ["dep:rav1d"]
 bmp = []
 dds = []
 exr = ["dep:rusty_exr"]
@@ -84,6 +88,7 @@ rusty_exr = { workspace = true, optional = true }
 hpvcd = { workspace = true, optional = true }
 jxl = { workspace = true, optional = true }
 dav1d-sys = { workspace = true, optional = true }
+rav1d = { workspace = true, optional = true }
 tealdust = { workspace = true, optional = true }
 hayro-jpeg2000 = { workspace = true, optional = true }
 zune-core = { workspace = true, optional = true }

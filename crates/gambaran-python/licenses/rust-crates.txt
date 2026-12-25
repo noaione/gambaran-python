@@ -66,10 +66,10 @@ winapi-x86_64-pc-windows-gnu 0.4.0: MIT/Apache-2.0
 wpd 0.2.0: BSD-2-Clause
 yuv 0.8.23: BSD-3-Clause OR Apache-2.0
 zerocopy 0.8.66: BSD-2-Clause OR Apache-2.0 OR MIT
-zune-core 0.5.5: MIT OR Apache-2.0 OR Zlib
-zune-inflate 0.2.55: MIT OR Apache-2.0 OR Zlib
-zune-jpeg 0.5.17: MIT OR Apache-2.0 OR Zlib
-zune-png 0.5.3: MIT OR Apache-2.0 OR Zlib
+zune-core 0.5.6: MIT OR Apache-2.0 OR Zlib
+zune-inflate 0.2.56: MIT OR Apache-2.0 OR Zlib
+zune-jpeg 0.5.19: MIT OR Apache-2.0 OR Zlib
+zune-png 0.5.4: MIT OR Apache-2.0 OR Zlib
 
 --------------------------------------------------------------------------------
 array-init 2.1.0
@@ -1960,7 +1960,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-lzma-rust2 0.27.0, zune-core 0.5.5, zune-inflate 0.2.55, zune-jpeg 0.5.17, zune-png 0.5.3
+lzma-rust2 0.27.0, zune-core 0.5.6, zune-inflate 0.2.56, zune-jpeg 0.5.19, zune-png 0.5.4
 --------------------------------------------------------------------------------
 
 Apache License
@@ -3877,7 +3877,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-zune-core 0.5.5, zune-inflate 0.2.55, zune-jpeg 0.5.17, zune-png 0.5.3
+zune-core 0.5.6, zune-inflate 0.2.56, zune-jpeg 0.5.19, zune-png 0.5.4
 --------------------------------------------------------------------------------
 
 MIT License
@@ -3903,7 +3903,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
-zune-core 0.5.5, zune-inflate 0.2.55, zune-jpeg 0.5.17, zune-png 0.5.3
+zune-core 0.5.6, zune-inflate 0.2.56, zune-jpeg 0.5.19, zune-png 0.5.4
 --------------------------------------------------------------------------------
 
 zlib License

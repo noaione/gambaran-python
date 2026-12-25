@@ -336,7 +336,11 @@ fn wide_gamut_is_converted() {
 }
 
 #[test]
-#[cfg(all(feature = "avif", feature = "heif", feature = "jxl"))]
+#[cfg(all(
+    any(feature = "avif-dav1d", feature = "avif-rav1d"),
+    feature = "heif",
+    feature = "jxl"
+))]
 fn files_that_say_they_are_pq() {
     for name in ["pq.avif", "pq.heic", "pq.jxl"] {
         let image = open_fixture(name);

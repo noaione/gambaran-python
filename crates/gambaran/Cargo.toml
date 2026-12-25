@@ -10,7 +10,8 @@ description = "Fast image loading, processing and colour management in Rust"
 
 [features]
 default = [
-    "avif",
+    "avif-av2",
+    "avif-dav1d",
     "bmp",
     "dds",
     "exr",
@@ -33,7 +34,10 @@ default = [
     "tiff",
     "webp",
 ]
-avif = ["gambaran-kerangka/avif"]
+avif = ["avif-av2", "avif-dav1d"]
+avif-av2 = ["gambaran-kerangka/avif-av2"]
+avif-dav1d = ["gambaran-kerangka/avif-dav1d"]
+avif-rav1d = ["gambaran-kerangka/avif-rav1d"]
 bmp = ["gambaran-kerangka/bmp"]
 dds = ["gambaran-kerangka/dds"]
 exr = ["gambaran-kerangka/exr"]

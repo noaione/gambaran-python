@@ -25,11 +25,11 @@
 //! path decodes those files: [`png`] answers what a png states about the colour
 //! of its samples and decodes the still image itself with zune-png.
 
-#[cfg(feature = "avif")]
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d", feature = "avif-av2"))]
 pub mod avif;
 #[cfg(feature = "bmp")]
 pub mod bmp;
-#[cfg(any(feature = "avif", feature = "heif"))]
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d", feature = "heif"))]
 pub(crate) mod coded;
 #[cfg(feature = "dds")]
 pub mod dds;

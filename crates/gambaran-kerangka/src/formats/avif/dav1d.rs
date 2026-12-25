@@ -8,20 +8,24 @@
 use std::{
     ffi::{c_int, c_void},
     mem,
-    ops::Deref,
     ptr::{self, NonNull},
     slice,
 };
 
 use dav1d_sys::{
     DAV1D_ERR_AGAIN, DAV1D_ERR_INVAL, DAV1D_ERR_NOMEM, DAV1D_ERR_NOPROTOOPT,
-    DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I444, Dav1dContext,
-    Dav1dData, Dav1dPicture, Dav1dPixelLayout, Dav1dSettings, dav1d_close, dav1d_data_unref,
-    dav1d_data_wrap, dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data,
+    DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
+    DAV1D_PIXEL_LAYOUT_I444, Dav1dContext, Dav1dData, Dav1dPicAllocator, Dav1dPicture,
+    Dav1dPixelLayout, Dav1dSettings, dav1d_close, dav1d_data_unref, dav1d_data_wrap,
+    dav1d_default_settings, dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data,
 };
 
-/// `DAV1D_PICTURE_ALIGNMENT`, which the allocator has to keep.
-const ALIGNMENT: usize = 64;
+use super::{Allocation, PlaneBuffer};
+use crate::formats::coded::PlanarLayout;
+
+pub(crate) const ERR_AGAIN: c_int = DAV1D_ERR_AGAIN;
+#[cfg(test)]
+pub(crate) const ERR_NOPROTOOPT: c_int = DAV1D_ERR_NOPROTOOPT;
 
 /// The message a dav1d error code stands for.
 pub(crate) fn message(code: c_int) -> String {
@@ -34,6 +38,17 @@ pub(crate) fn message(code: c_int) -> String {
     }
 }
 
+/// Maps the decoder's layout onto the shared planar layout.
+fn planar_layout(layout: Dav1dPixelLayout) -> PlanarLayout {
+    match layout {
+        DAV1D_PIXEL_LAYOUT_I400 => PlanarLayout::I400,
+        DAV1D_PIXEL_LAYOUT_I420 => PlanarLayout::I420,
+        DAV1D_PIXEL_LAYOUT_I422 => PlanarLayout::I422,
+        DAV1D_PIXEL_LAYOUT_I444 => PlanarLayout::I444,
+        _ => unreachable!("dav1d returned an unknown pixel layout"),
+    }
+}
+
 /// A dav1d decoder, closed when it goes away.
 pub(crate) struct Decoder {
     context: NonNull<Dav1dContext>,
@@ -42,9 +57,20 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn open(settings: &Dav1dSettings) -> Result<Self, c_int> {
+    pub(crate) fn open(threads: Option<usize>) -> Result<Self, c_int> {
+        let mut settings: Dav1dSettings = unsafe { mem::zeroed() };
+        unsafe { dav1d_default_settings(&mut settings) };
+        settings.max_frame_delay = 1;
+        if let Some(threads) = threads {
+            settings.n_threads = threads as c_int;
+        }
+        settings.allocator = Dav1dPicAllocator {
+            cookie: ptr::null_mut(),
+            alloc_picture_callback: Some(alloc_picture),
+            release_picture_callback: Some(release_picture),
+        };
         let mut context = ptr::null_mut();
-        let code = unsafe { dav1d_open(&mut context, settings) };
+        let code = unsafe { dav1d_open(&mut context, &settings) };
         if code < 0 {
             return Err(code);
         }
@@ -147,14 +173,6 @@ pub(crate) struct Picture {
     raw: Dav1dPicture,
 }
 
-impl Deref for Picture {
-    type Target = Dav1dPicture;
-
-    fn deref(&self) -> &Dav1dPicture {
-        &self.raw
-    }
-}
-
 impl Drop for Picture {
     fn drop(&mut self) {
         unsafe { dav1d_picture_unref(&mut self.raw) };
@@ -162,6 +180,22 @@ impl Drop for Picture {
 }
 
 impl Picture {
+    pub(crate) fn width(&self) -> usize {
+        self.raw.p.w.max(0) as usize
+    }
+
+    pub(crate) fn height(&self) -> usize {
+        self.raw.p.h.max(0) as usize
+    }
+
+    pub(crate) fn layout(&self) -> PlanarLayout {
+        planar_layout(self.raw.p.layout)
+    }
+
+    pub(crate) fn stride(&self, plane: usize) -> usize {
+        plane_stride(&self.raw, plane)
+    }
+
     /// Bits per component the picture was coded at.
     pub(crate) fn bits_per_component(&self) -> Option<usize> {
         if self.raw.seq_hdr.is_null() {
@@ -233,113 +267,13 @@ fn plane_stride(picture: &Dav1dPicture, plane: usize) -> usize {
     picture.stride[usize::from(plane != 0)].unsigned_abs()
 }
 
-/// One plane's buffer, laid out with the stride dav1d wrote it in.
-#[derive(Default)]
-pub(crate) struct PlaneBuffer {
-    data: Vec<u8>,
-    /// Where the first row starts in `data`, so the pointer is aligned.
-    offset: usize,
-    stride: usize,
-}
-
-impl PlaneBuffer {
-    fn allocate(size: usize, stride: usize) -> Option<Self> {
-        // The data pointer has to be aligned and the area padded by the
-        // alignment on top of what the stride covers.
-        let total = size.checked_add(2 * ALIGNMENT)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(total).ok()?;
-        data.resize(total, 0);
-        let base = data.as_ptr() as usize;
-        let offset = (ALIGNMENT - base % ALIGNMENT) % ALIGNMENT;
-        Some(Self {
-            data,
-            offset,
-            stride,
-        })
-    }
-
-    fn start(&self) -> *mut u8 {
-        unsafe { self.data.as_ptr().add(self.offset).cast_mut() }
-    }
-
-    /// Moves the rows to the front of the allocation, tightly packed.
-    pub(crate) fn tighten(mut self, row_bytes: usize, height: usize) -> Vec<u8> {
-        let stride = self.stride;
-        let offset = self.offset;
-        if stride != row_bytes || offset != 0 {
-            for y in 0..height {
-                let from = offset + y * stride;
-                let to = y * row_bytes;
-                if from != to {
-                    self.data.copy_within(from..from + row_bytes, to);
-                }
-            }
-        }
-        self.data.truncate(row_bytes * height);
-        self.data
-    }
-}
-
-/// Everything one decoded picture is allocated in.
-struct Allocation {
-    planes: [PlaneBuffer; 3],
-}
-
-impl Allocation {
-    fn new(width: usize, height: usize, layout: Dav1dPixelLayout, bytes: usize) -> Option<Self> {
-        let aligned_width = (width + 127) & !127;
-        let aligned_height = (height + 127) & !127;
-        let has_chroma = layout != DAV1D_PIXEL_LAYOUT_I400;
-        let subsampled_vertical = layout == DAV1D_PIXEL_LAYOUT_I420;
-        let subsampled_horizontal = layout != DAV1D_PIXEL_LAYOUT_I444;
-        let mut luma_stride = aligned_width * bytes;
-        let mut chroma_stride = if has_chroma {
-            if subsampled_horizontal {
-                luma_stride / 2
-            } else {
-                luma_stride
-            }
-        } else {
-            0
-        };
-        // Strides that are a multiple of 1024 map the rows of a superblock onto
-        // the same cache set; dav1d's own allocator pads those by the alignment.
-        if luma_stride & 1023 == 0 {
-            luma_stride += ALIGNMENT;
-        }
-        if has_chroma && chroma_stride & 1023 == 0 {
-            chroma_stride += ALIGNMENT;
-        }
-        let luma_size = luma_stride.checked_mul(aligned_height)?;
-        let chroma_height = if subsampled_vertical {
-            aligned_height / 2
-        } else {
-            aligned_height
-        };
-        let chroma_size = chroma_stride.checked_mul(chroma_height)?;
-        let mut planes = [
-            PlaneBuffer::allocate(luma_size, luma_stride)?,
-            PlaneBuffer::default(),
-            PlaneBuffer::default(),
-        ];
-        if has_chroma {
-            planes[1] = PlaneBuffer::allocate(chroma_size, chroma_stride)?;
-            planes[2] = PlaneBuffer::allocate(chroma_size, chroma_stride)?;
-        }
-        Some(Self { planes })
-    }
-}
-
-pub(crate) unsafe extern "C" fn alloc_picture(
-    picture: *mut Dav1dPicture,
-    _cookie: *mut c_void,
-) -> c_int {
+unsafe extern "C" fn alloc_picture(picture: *mut Dav1dPicture, _cookie: *mut c_void) -> c_int {
     let picture = unsafe { &mut *picture };
     let width = picture.p.w.max(0) as usize;
     let height = picture.p.h.max(0) as usize;
     let bytes = if picture.p.bpc > 8 { 2 } else { 1 };
-    let Some(allocation) = Allocation::new(width, height, picture.p.layout, bytes) else {
+    let Some(allocation) = Allocation::new(width, height, planar_layout(picture.p.layout), bytes)
+    else {
         return DAV1D_ERR_NOMEM;
     };
     picture.data[0] = allocation.planes[0].start().cast();
@@ -356,7 +290,7 @@ pub(crate) unsafe extern "C" fn alloc_picture(
     0
 }
 
-pub(crate) unsafe extern "C" fn release_picture(picture: *mut Dav1dPicture, _cookie: *mut c_void) {
+unsafe extern "C" fn release_picture(picture: *mut Dav1dPicture, _cookie: *mut c_void) {
     let allocation = unsafe { (*picture).allocator_data.cast::<Allocation>() };
     if !allocation.is_null() {
         drop(unsafe { Box::from_raw(allocation) });

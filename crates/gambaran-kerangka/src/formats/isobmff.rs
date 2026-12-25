@@ -22,7 +22,10 @@ pub(crate) const HEADER_LIMIT: usize = 1024 * 1024;
 
 /// `auxC` types that name the auxiliary item holding alpha: the one the avif
 /// specification requires, and the older hevc type that heif writers used.
-#[cfg_attr(not(feature = "avif"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "avif-dav1d", feature = "avif-rav1d")),
+    allow(dead_code)
+)]
 pub(crate) const ALPHA_AUX_TYPES: [&[u8]; 2] = [
     b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
     b"urn:mpeg:hevc:2015:auxid:1",
@@ -110,7 +113,10 @@ pub(crate) type References = Vec<([u8; 4], u32, Vec<u32>)>;
 
 /// Every range in here is an offset into the leading boxes buffer, which is a
 /// prefix of the file, so the same range reads from either.
-#[cfg_attr(not(feature = "avif"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "avif-dav1d", feature = "avif-rav1d", feature = "heif")),
+    allow(dead_code)
+)]
 pub(crate) struct Meta {
     /// The leading boxes this was read from.
     pub(crate) boxes: Vec<u8>,
@@ -145,7 +151,10 @@ pub(crate) struct Meta {
     pub(crate) aux_properties: Vec<Listed>,
 }
 
-#[cfg_attr(not(feature = "avif"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "avif-dav1d", feature = "avif-rav1d", feature = "heif")),
+    allow(dead_code)
+)]
 impl Meta {
     /// Reads the item boxes of a file whose leading boxes are `boxes` and whose
     /// length is `file_len`.
@@ -530,7 +539,10 @@ pub(crate) fn nclx_cicp(payload: &[u8]) -> Option<Cicp> {
 }
 
 /// Offset of `needle` in `haystack`.
-#[cfg_attr(not(feature = "avif"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "avif-dav1d", feature = "avif-rav1d")),
+    allow(dead_code)
+)]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())

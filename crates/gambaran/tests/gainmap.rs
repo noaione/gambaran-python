@@ -1,4 +1,9 @@
-#![cfg(all(feature = "jpeg", feature = "avif", feature = "heif", feature = "jxl"))]
+#![cfg(all(
+    feature = "jpeg",
+    any(feature = "avif-dav1d", feature = "avif-rav1d"),
+    feature = "heif",
+    feature = "jxl"
+))]
 use std::{
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},

@@ -1,4 +1,5 @@
-//! avif containers, read from their own boxes and decoded with dav1d.
+//! avif containers, read from their own boxes and decoded with dav1d or rav1d
+//! (AV1) and tealdust (AV2).
 //!
 //! The `image` avif decoder decodes the whole picture and the alpha item beside
 //! it when it is created, which is how it reports a size, so probing a file
@@ -8,49 +9,163 @@
 //! is monochrome, `colr` whether an ICC profile is attached and what colour it
 //! states, and `auxC` whether an auxiliary item holds alpha.
 //!
-//! `dav1d` hands the planes over as they are coded: YUV as YUV, a monochrome
-//! picture as one gray plane and the identity matrix as R, G and B planes. A
-//! subsampled picture whose size its subsampling does not divide is upsampled
-//! to 4:4:4. Image sequences are in [`crate::animation::avif`].
+//! The AV1 decoder hands the planes over as they are coded: YUV as YUV, a
+//! monochrome picture as one gray plane and the identity matrix as R, G and B
+//! planes. A subsampled picture whose size its subsampling does not divide is
+//! upsampled to 4:4:4. Image sequences are in [`crate::animation::avif`].
 
+#![cfg_attr(
+    not(any(feature = "avif-dav1d", feature = "avif-rav1d")),
+    allow(dead_code, unused_imports)
+)]
+
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+use std::ffi::c_int;
 use std::{
-    ffi::c_int,
     io::{Read, Seek, SeekFrom},
-    mem,
     ops::Range,
     path::Path,
-    ptr,
     sync::Arc,
     time::Instant,
 };
 
+#[cfg(feature = "avif-av2")]
 mod av2;
+#[cfg(feature = "avif-dav1d")]
 mod dav1d;
+#[cfg(feature = "avif-rav1d")]
+mod rav1d;
 
-use dav1d_sys::{
-    DAV1D_ERR_AGAIN, DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
-    DAV1D_PIXEL_LAYOUT_I444, Dav1dPicAllocator, Dav1dPixelLayout, Dav1dSettings,
-    dav1d_default_settings,
-};
+#[cfg(feature = "avif-dav1d")]
+use self::dav1d as av1;
+#[cfg(all(feature = "avif-rav1d", not(feature = "avif-dav1d")))]
+use self::rav1d as av1;
 
-pub(crate) use self::dav1d::Decoder;
-use self::dav1d::{Picture, message};
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+pub(crate) use self::av1::Decoder;
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+use self::av1::{ERR_AGAIN, Picture, message};
 
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+use crate::formats::coded::{Coded, PlanarLayout, alpha_plane, arrange, coded_plane, yuv_format};
 use crate::{
     color::{Cicp, UNSPECIFIED},
     decoder::{
         DecodeTimings, DecodedImage, Demand, ImageInfo, InputReader, Pixels, Source, image_error,
     },
     error::{ImgSeqError, Result},
-    formats::{
-        coded::{Coded, PlanarLayout, alpha_plane, arrange, coded_plane, yuv_format},
-        isobmff::{
-            Meta, Property, child_boxes, file_length, leading_boxes, nclx_cicp, orientation_of,
-        },
+    formats::isobmff::{
+        Meta, Property, child_boxes, file_length, leading_boxes, nclx_cicp, orientation_of,
     },
     layout::{ColorType, Orientation},
     pixel::{PixelFormat, Transform},
 };
+
+/// `DAV1D_PICTURE_ALIGNMENT`, which the allocator has to keep.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+const ALIGNMENT: usize = 64;
+
+/// One plane's buffer, laid out with the stride the AV1 decoder wrote it in.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+#[derive(Default)]
+pub(crate) struct PlaneBuffer {
+    data: Vec<u8>,
+    /// Where the first row starts in `data`, so the pointer is aligned.
+    offset: usize,
+    stride: usize,
+}
+
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+impl PlaneBuffer {
+    fn allocate(size: usize, stride: usize) -> Option<Self> {
+        // The data pointer has to be aligned and the area padded by the
+        // alignment on top of what the stride covers.
+        let total = size.checked_add(2 * ALIGNMENT)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(total).ok()?;
+        data.resize(total, 0);
+        let base = data.as_ptr() as usize;
+        let offset = (ALIGNMENT - base % ALIGNMENT) % ALIGNMENT;
+        Some(Self {
+            data,
+            offset,
+            stride,
+        })
+    }
+
+    fn start(&self) -> *mut u8 {
+        unsafe { self.data.as_ptr().add(self.offset).cast_mut() }
+    }
+
+    /// Moves the rows to the front of the allocation, tightly packed.
+    pub(crate) fn tighten(mut self, row_bytes: usize, height: usize) -> Vec<u8> {
+        let stride = self.stride;
+        let offset = self.offset;
+        if stride != row_bytes || offset != 0 {
+            for y in 0..height {
+                let from = offset + y * stride;
+                let to = y * row_bytes;
+                if from != to {
+                    self.data.copy_within(from..from + row_bytes, to);
+                }
+            }
+        }
+        self.data.truncate(row_bytes * height);
+        self.data
+    }
+}
+
+/// Everything one decoded AV1 picture is allocated in.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+struct Allocation {
+    planes: [PlaneBuffer; 3],
+}
+
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+impl Allocation {
+    fn new(width: usize, height: usize, layout: PlanarLayout, bytes: usize) -> Option<Self> {
+        let aligned_width = (width + 127) & !127;
+        let aligned_height = (height + 127) & !127;
+        let has_chroma = layout != PlanarLayout::I400;
+        let subsampled_vertical = layout == PlanarLayout::I420;
+        let subsampled_horizontal = layout != PlanarLayout::I444;
+        let mut luma_stride = aligned_width * bytes;
+        let mut chroma_stride = if has_chroma {
+            if subsampled_horizontal {
+                luma_stride / 2
+            } else {
+                luma_stride
+            }
+        } else {
+            0
+        };
+        // Strides that are a multiple of 1024 map the rows of a superblock onto
+        // the same cache set; dav1d's own allocator pads those by the alignment.
+        if luma_stride & 1023 == 0 {
+            luma_stride += ALIGNMENT;
+        }
+        if has_chroma && chroma_stride & 1023 == 0 {
+            chroma_stride += ALIGNMENT;
+        }
+        let luma_size = luma_stride.checked_mul(aligned_height)?;
+        let chroma_height = if subsampled_vertical {
+            aligned_height / 2
+        } else {
+            aligned_height
+        };
+        let chroma_size = chroma_stride.checked_mul(chroma_height)?;
+        let mut planes = [
+            PlaneBuffer::allocate(luma_size, luma_stride)?,
+            PlaneBuffer::default(),
+            PlaneBuffer::default(),
+        ];
+        if has_chroma {
+            planes[1] = PlaneBuffer::allocate(chroma_size, chroma_stride)?;
+            planes[2] = PlaneBuffer::allocate(chroma_size, chroma_stride)?;
+        }
+        Some(Self { planes })
+    }
+}
 
 /// Bytes of the primary item payload read to find its sequence header.
 const SEQUENCE_HEADER_LIMIT: usize = 4096;
@@ -95,88 +210,99 @@ pub(crate) fn image_info_meta(
     if let Some(properties) = meta.primary_properties()
         && properties.iter().any(|p| p.kind == b"av2C")
     {
+        #[cfg(feature = "avif-av2")]
         return av2::image_info(source, apply_rotation, file, orientation_of(&properties));
-    }
-    if !meta.native_eligible() {
+        #[cfg(not(feature = "avif-av2"))]
         return None;
     }
-    // A grid's own properties hold no coding record: what the picture is made of
-    // is the tiles' `av1C`, and how big it is comes from the item's payload. Its
-    // orientation and colour description stay the grid item's own, which is
-    // where a writer puts them.
-    let (header, width, height) = if meta.is_grid() {
-        let descriptor =
-            read_ranges(&mut *file, file_len as u64, &meta.primary_ranges(8).ok()?).ok()?;
-        let mut tiled = meta.tiled(&meta.tiles, &descriptor)?;
-        let grid = meta.primary_properties()?;
-        let own = AvifHeader::colour(&grid);
-        tiled.header.orientation = orientation_of(&grid);
-        tiled.header.cicp = own.2.or(tiled.header.cicp);
-        tiled.header.has_icc_profile |= own.0;
-        tiled.header.icc_profile = own.1.or(tiled.header.icc_profile);
-        (tiled.header, tiled.grid.width, tiled.grid.height)
-    } else {
-        let header = AvifHeader::read(&meta.primary_properties()?)?;
-        let (width, height) = (header.width, header.height);
-        (header, width, height)
-    };
-    if width == 0 || height == 0 {
-        return None;
+    #[cfg(not(any(feature = "avif-dav1d", feature = "avif-rav1d")))]
+    {
+        let _ = (source, apply_rotation, file, file_len);
+        None
     }
-    let has_alpha = meta.has_alpha();
-    // here are the stored ones and the container's own transform is the plugin's
-    // to apply; see [`container_orientation`].
-    let orientation = header.orientation;
-    let transform = if apply_rotation {
-        Transform::from_orientation(orientation)
-    } else {
-        Transform::IDENTITY
-    };
-
-    // The colour the frames are tagged with is the one the `colr` box states,
-    // and the sequence header of the coded image when the item has no box:
-    // `avifenc` writes one, and a lot of other writers state the codes in the
-    // bitstream alone. A grid's bitstream is that of its tiles.
-    let cicp = header.cicp.or_else(|| {
-        let ranges = match meta.tiles.first() {
-            Some(tile) => meta.item_ranges(*tile, SEQUENCE_HEADER_LIMIT),
-            None => meta.primary_ranges(SEQUENCE_HEADER_LIMIT),
+    #[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+    {
+        if !meta.native_eligible() {
+            return None;
         }
-        .ok()?;
-        let payload = read_ranges(&mut *file, file_len as u64, &ranges).ok()?;
-        sequence_header_cicp(&payload)
-    });
-    let format = output_format(&header, cicp)?;
-    let color_type = header.color_type(has_alpha);
-    // `clli`: the brightest pixel, then the brightest average, in cd/m².
-    let content_peak = meta.primary_properties().and_then(|properties| {
-        let light = properties.iter().find(|p| p.kind == b"clli")?;
-        let peak = u16::from_be_bytes(light.payload.get(..2)?.try_into().ok()?);
-        (peak > 0).then_some(f32::from(peak))
-    });
-    Some(ImageInfo {
-        extra: gambaran_dasar::decoder::Extra {
-            content_peak,
-            ..Default::default()
-        },
-        route: None,
-        subimage: None,
-        source: source.clone(),
-        width,
-        height,
-        color_type,
-        original_color_type: color_type.into(),
-        has_icc_profile: header.has_icc_profile,
-        icc_profile: header.icc_profile,
-        dpi: None,
-        has_exif: false,
-        exif: None,
-        cicp,
-        chroma_location: crate::color::chroma_location(header.chroma_position),
-        orientation,
-        transform,
-        format,
-    })
+        // A grid's own properties hold no coding record: what the picture is made of
+        // is the tiles' `av1C`, and how big it is comes from the item's payload. Its
+        // orientation and colour description stay the grid item's own, which is
+        // where a writer puts them.
+        let (header, width, height) = if meta.is_grid() {
+            let descriptor =
+                read_ranges(&mut *file, file_len as u64, &meta.primary_ranges(8).ok()?).ok()?;
+            let mut tiled = meta.tiled(&meta.tiles, &descriptor)?;
+            let grid = meta.primary_properties()?;
+            let own = AvifHeader::colour(&grid);
+            tiled.header.orientation = orientation_of(&grid);
+            tiled.header.cicp = own.2.or(tiled.header.cicp);
+            tiled.header.has_icc_profile |= own.0;
+            tiled.header.icc_profile = own.1.or(tiled.header.icc_profile);
+            (tiled.header, tiled.grid.width, tiled.grid.height)
+        } else {
+            let header = AvifHeader::read(&meta.primary_properties()?)?;
+            let (width, height) = (header.width, header.height);
+            (header, width, height)
+        };
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let has_alpha = meta.has_alpha();
+        // here are the stored ones and the container's own transform is the plugin's
+        // to apply; see [`container_orientation`].
+        let orientation = header.orientation;
+        let transform = if apply_rotation {
+            Transform::from_orientation(orientation)
+        } else {
+            Transform::IDENTITY
+        };
+
+        // The colour the frames are tagged with is the one the `colr` box states,
+        // and the sequence header of the coded image when the item has no box:
+        // `avifenc` writes one, and a lot of other writers state the codes in the
+        // bitstream alone. A grid's bitstream is that of its tiles.
+        let cicp = header.cicp.or_else(|| {
+            let ranges = match meta.tiles.first() {
+                Some(tile) => meta.item_ranges(*tile, SEQUENCE_HEADER_LIMIT),
+                None => meta.primary_ranges(SEQUENCE_HEADER_LIMIT),
+            }
+            .ok()?;
+            let payload = read_ranges(&mut *file, file_len as u64, &ranges).ok()?;
+            sequence_header_cicp(&payload)
+        });
+        let format = output_format(&header, cicp)?;
+        let color_type = header.color_type(has_alpha);
+        // `clli`: the brightest pixel, then the brightest average, in cd/m².
+        let content_peak = meta.primary_properties().and_then(|properties| {
+            let light = properties.iter().find(|p| p.kind == b"clli")?;
+            let peak = u16::from_be_bytes(light.payload.get(..2)?.try_into().ok()?);
+            (peak > 0).then_some(f32::from(peak))
+        });
+        Some(ImageInfo {
+            extra: gambaran_dasar::decoder::Extra {
+                content_peak,
+                ..Default::default()
+            },
+            route: None,
+            subimage: None,
+            source: source.clone(),
+            width,
+            height,
+            color_type,
+            original_color_type: color_type.into(),
+            has_icc_profile: header.has_icc_profile,
+            icc_profile: header.icc_profile,
+            dpi: None,
+            has_exif: false,
+            exif: None,
+            cicp,
+            chroma_location: crate::color::chroma_location(header.chroma_position),
+            orientation,
+            transform,
+            format,
+        })
+    }
 }
 
 /// Decodes one avif item into the planes of the format its probe recorded.
@@ -209,68 +335,75 @@ pub fn decode(info: &ImageInfo, demand: Demand) -> Result<DecodedImage> {
         .primary_properties()
         .is_some_and(|p| p.iter().any(|p| p.kind == b"av2C"))
     {
+        #[cfg(feature = "avif-av2")]
         return av2::decode(info, demand);
+        #[cfg(not(feature = "avif-av2"))]
+        return Err(image_error(
+            "decode",
+            label,
+            "the av2 reader is not compiled in",
+        ));
     }
-    if !avif_coded(&boxes, &meta) {
-        return Err(image_error("decode", label, "the container is not an avif"));
+    #[cfg(not(any(feature = "avif-dav1d", feature = "avif-rav1d")))]
+    {
+        let _ = (demand, open, metadata_started);
+        Err(image_error(
+            "decode",
+            label,
+            "the av1 reader is not compiled in",
+        ))
     }
-    let expects_alpha = crate::pixel::alpha_channel(info.color_type).is_some() && demand.alpha;
-    let metadata = metadata_started.elapsed();
+    #[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
+    {
+        if !avif_coded(&boxes, &meta) {
+            return Err(image_error("decode", label, "the container is not an avif"));
+        }
+        let expects_alpha = crate::pixel::alpha_channel(info.color_type).is_some() && demand.alpha;
+        let metadata = metadata_started.elapsed();
 
-    let read_started = Instant::now();
-    let colour = decode_picture(&meta, &mut file, meta.primary, &meta.tiles, info)?;
-    let planes = arrange(colour, info)?;
-    let alpha = if expects_alpha {
-        let item = meta.aux.filter(|_| meta.has_alpha()).ok_or_else(|| {
-            image_error("read the alpha item of", label, "the container holds none")
-        })?;
-        let picture = decode_picture(&meta, &mut file, item, &meta.alpha_tiles, info)?;
-        Some(alpha_plane(picture, info)?)
-    } else {
-        None
-    };
+        let read_started = Instant::now();
+        let colour = decode_picture(&meta, &mut file, meta.primary, &meta.tiles, info)?;
+        let planes = arrange(colour, info)?;
+        let alpha = if expects_alpha {
+            let item = meta.aux.filter(|_| meta.has_alpha()).ok_or_else(|| {
+                image_error("read the alpha item of", label, "the container holds none")
+            })?;
+            let picture = decode_picture(&meta, &mut file, item, &meta.alpha_tiles, info)?;
+            Some(alpha_plane(picture, info)?)
+        } else {
+            None
+        };
 
-    Ok(DecodedImage {
-        width: info.width,
-        height: info.height,
-        format: info.format,
-        transform: info.transform,
-        pixels: Pixels::Planar { planes, alpha },
-        cicp: None,
-        timings: DecodeTimings {
-            open,
-            metadata,
-            read: read_started.elapsed(),
-            ..DecodeTimings::default()
-        },
-    })
+        Ok(DecodedImage {
+            width: info.width,
+            height: info.height,
+            format: info.format,
+            transform: info.transform,
+            pixels: Pixels::Planar { planes, alpha },
+            cicp: None,
+            timings: DecodeTimings {
+                open,
+                metadata,
+                read: read_started.elapsed(),
+                ..DecodeTimings::default()
+            },
+        })
+    }
 }
 
-/// Maps the decoder's layout onto the shared planar layout.
-fn planar_layout(layout: Dav1dPixelLayout) -> PlanarLayout {
-    match layout {
-        DAV1D_PIXEL_LAYOUT_I400 => PlanarLayout::I400,
-        DAV1D_PIXEL_LAYOUT_I420 => PlanarLayout::I420,
-        DAV1D_PIXEL_LAYOUT_I422 => PlanarLayout::I422,
-        DAV1D_PIXEL_LAYOUT_I444 => PlanarLayout::I444,
-        _ => unreachable!("dav1d returned an unknown pixel layout"),
-    }
-}
-
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 impl Coded {
     /// Copies `picture` in with its top left corner at `left`, `top`, clipping
     /// what passes the right or bottom edge.
     fn blit(&mut self, picture: &Picture, left: usize, top: usize) -> Result<()> {
-        if planar_layout(picture.p.layout) != self.layout
-            || picture.bits_per_component() != Some(self.depth)
-        {
+        if picture.layout() != self.layout || picture.bits_per_component() != Some(self.depth) {
             return Err(ImgSeqError::new(
                 "a coded picture is not the layout or depth of its image",
             ));
         }
         let bytes = if self.depth > 8 { 2 } else { 1 };
-        let width = picture.p.w.max(0) as usize;
-        let height = picture.p.h.max(0) as usize;
+        let width = picture.width();
+        let height = picture.height();
         for (index, target) in self.planes.iter_mut().enumerate() {
             let (plane_width, plane_height) =
                 coded_plane(self.layout, index, self.width, self.height);
@@ -279,7 +412,7 @@ impl Coded {
             let (x, y) = coded_plane(self.layout, index, left, top);
             let rows = source_height.min(plane_height.saturating_sub(y));
             let row = source_width.min(plane_width.saturating_sub(x)) * bytes;
-            let stride = picture.stride[usize::from(index != 0)].unsigned_abs();
+            let stride = picture.stride(index);
             let data = picture.plane(index);
             for line in 0..rows {
                 let source = data
@@ -299,16 +432,12 @@ impl Coded {
 /// For a picture a decoder is still sequencing frames out of: the decoder
 /// reads it as a reference frame, so the buffers stay its own until they are
 /// copied.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 pub(crate) fn coded_from(picture: &Picture) -> Result<Coded> {
     let depth = picture
         .bits_per_component()
         .ok_or_else(|| ImgSeqError::new("the coded picture states no depth"))?;
-    let mut coded = Coded::new(
-        picture.p.w.max(0) as usize,
-        picture.p.h.max(0) as usize,
-        planar_layout(picture.p.layout),
-        depth,
-    )?;
+    let mut coded = Coded::new(picture.width(), picture.height(), picture.layout(), depth)?;
     coded.blit(picture, 0, 0)?;
     Ok(coded)
 }
@@ -320,13 +449,14 @@ pub(crate) fn coded_from(picture: &Picture) -> Result<Coded> {
 /// pictures it has decoded as reference frames and reads them for later
 /// frames, which are the buffers this is about to take. `decode_item` drops its
 /// decoder before it returns the picture, so a still decode lands here.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 fn coded_from_owned(mut picture: Picture) -> Result<Coded> {
     let depth = picture
         .bits_per_component()
         .ok_or_else(|| ImgSeqError::new("the coded picture states no depth"))?;
-    let layout = planar_layout(picture.p.layout);
-    let width = picture.p.w.max(0) as usize;
-    let height = picture.p.h.max(0) as usize;
+    let layout = picture.layout();
+    let width = picture.width();
+    let height = picture.height();
     let bytes = if depth > 8 { 2 } else { 1 };
     let buffers = picture
         .take_buffers()
@@ -356,6 +486,7 @@ fn coded_from_owned(mut picture: Picture) -> Result<Coded> {
 /// The tiles are placed in the order `dimg` lists them: left to right, then
 /// down. A tile whose right or bottom edge passes the joined picture is clipped
 /// to it.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 fn decode_picture(
     meta: &Meta,
     file: &mut InputReader,
@@ -372,7 +503,7 @@ fn decode_picture(
     if tiles.is_empty() {
         let coded = read(meta.item_ranges(item, usize::MAX)?)?;
         let picture = decode_item(&coded, info)?;
-        let (width, height) = (picture.p.w.max(0) as usize, picture.p.h.max(0) as usize);
+        let (width, height) = (picture.width(), picture.height());
         if (width, height) != size {
             return Err(image_error(
                 "decode",
@@ -398,7 +529,7 @@ fn decode_picture(
     for (index, tile) in tiles.iter().enumerate() {
         let coded = read(meta.item_ranges(*tile, usize::MAX)?)?;
         let picture = decode_item(&coded, info)?;
-        let (width, height) = (picture.p.w.max(0) as u32, picture.p.h.max(0) as u32);
+        let (width, height) = (picture.width() as u32, picture.height() as u32);
         if (width, height) != (tiled.header.width, tiled.header.height) {
             return Err(image_error(
                 "decode",
@@ -410,7 +541,7 @@ fn decode_picture(
             canvas = Some(Coded::new(
                 size.0,
                 size.1,
-                planar_layout(picture.p.layout),
+                picture.layout(),
                 tiled.header.depth.into(),
             )?);
         }
@@ -438,6 +569,7 @@ fn decode_picture(
 /// picture is ready on the first call — so an `Again` after the decoder has all
 /// of the item is the file saying it has no picture. `n_threads` is left at its
 /// default, so the tile threads that decode one page in parallel are unchanged.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<Picture> {
     let label = info.label_path();
     let mut decoder = new_decoder(label)?;
@@ -445,19 +577,10 @@ fn decode_item(coded: &[u8], info: &ImageInfo) -> Result<Picture> {
 }
 
 /// A decoder that hands each picture over as soon as its data is in.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 pub(crate) fn new_decoder(label: &Path) -> Result<Decoder> {
-    let mut settings: Dav1dSettings = unsafe { mem::zeroed() };
-    unsafe { dav1d_default_settings(&mut settings) };
-    settings.max_frame_delay = 1;
-    if let Some(threads) = gambaran_dasar::threads::requested() {
-        settings.n_threads = threads as c_int;
-    }
-    settings.allocator = Dav1dPicAllocator {
-        cookie: ptr::null_mut(),
-        alloc_picture_callback: Some(self::dav1d::alloc_picture),
-        release_picture_callback: Some(self::dav1d::release_picture),
-    };
-    Decoder::open(&settings).map_err(|code| decode_error(label, message(code)))
+    Decoder::open(gambaran_dasar::threads::requested())
+        .map_err(|code| decode_error(label, message(code)))
 }
 
 /// Whether the decoder has taken all of the input it was given.
@@ -465,6 +588,7 @@ pub(crate) fn new_decoder(label: &Path) -> Result<Decoder> {
 /// Both calls that submit answer `Again` when the decoder kept what it could not
 /// take yet, and `Ok` when it took all of it; the wrapper keeps the rest and
 /// hands it back through [`ItemDecoder::submit_pending`].
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Submission {
     /// The decoder has all of the item.
@@ -475,6 +599,7 @@ pub(crate) enum Submission {
 
 /// The decoder calls the loop over one item makes, so the loop that decides an
 /// item holds no picture can be tested without a coded item to decode.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 pub(crate) trait ItemDecoder {
     /// What one decoded picture is.
     type Picture;
@@ -489,6 +614,7 @@ pub(crate) trait ItemDecoder {
     fn submit_pending(&mut self) -> std::result::Result<Submission, c_int>;
 }
 
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 impl ItemDecoder for Decoder {
     type Picture = Picture;
 
@@ -505,12 +631,13 @@ impl ItemDecoder for Decoder {
     }
 }
 
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 impl Submission {
     /// What a submission that answered `result` left behind.
     fn of(result: std::result::Result<(), c_int>) -> std::result::Result<Self, c_int> {
         match result {
             Ok(()) => Ok(Self::Complete),
-            Err(DAV1D_ERR_AGAIN) => Ok(Self::Pending),
+            Err(ERR_AGAIN) => Ok(Self::Pending),
             Err(code) => Err(code),
         }
     }
@@ -531,6 +658,7 @@ impl Submission {
 /// apart, and with the synchronous decode [`decode_item`] asks for, an `Again`
 /// once the decoder has all of the item is the file saying it holds no picture
 /// rather than a state to wait out.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 pub(crate) fn take_picture<D: ItemDecoder>(
     decoder: &mut D,
     coded: &[u8],
@@ -543,10 +671,10 @@ pub(crate) fn take_picture<D: ItemDecoder>(
         match decoder.next_picture() {
             Ok(picture) => return Ok(picture),
             // The decoder has all of the item and has no picture to give.
-            Err(DAV1D_ERR_AGAIN) if submission == Submission::Complete => {
+            Err(ERR_AGAIN) if submission == Submission::Complete => {
                 return Err(image_error("decode", path, "the item holds no picture"));
             }
-            Err(DAV1D_ERR_AGAIN) => {
+            Err(ERR_AGAIN) => {
                 submission = decoder
                     .submit_pending()
                     .map_err(|code| decode_error(path, message(code)))?;
@@ -567,6 +695,7 @@ pub(crate) fn take_picture<D: ItemDecoder>(
 
 /// The format the planes of an image are handed out as, or `None` when no
 /// format describes them.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 fn output_format(header: &AvifHeader, cicp: Option<Cicp>) -> Option<PixelFormat> {
     let identity = cicp.is_some_and(|cicp| cicp.matrix == 0);
     if header.monochrome || identity {
@@ -1082,16 +1211,17 @@ fn read_range(
     Ok(buffer)
 }
 
-/// Builds the error a dav1d call reports for one image.
+/// Builds the error an AV1 decoder call reports for one image.
+#[cfg(any(feature = "avif-dav1d", feature = "avif-rav1d"))]
 fn decode_error(path: &Path, error: impl std::fmt::Display) -> ImgSeqError {
     image_error("decode", path, error)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "avif-dav1d", feature = "avif-rav1d")))]
 mod tests {
     use super::*;
     use crate::formats::isobmff::ALPHA_AUX_TYPES;
-    use dav1d_sys::DAV1D_ERR_NOPROTOOPT;
+    use av1::ERR_NOPROTOOPT;
 
     #[test]
     fn a_grid_states_its_size_exactly_and_its_tile_counts_minus_one() {
@@ -2089,7 +2219,7 @@ mod tests {
         // backpressure the loop has to drain and resubmit.
         let mut decoder = Scripted::new(
             Submission::Pending,
-            [Err(DAV1D_ERR_AGAIN), Ok(9)],
+            [Err(ERR_AGAIN), Ok(9)],
             [Ok(Submission::Complete)],
         );
         assert_eq!(decoder.run().expect("the picture is handed back"), 9);
@@ -2100,11 +2230,7 @@ mod tests {
         // The decoder has all of the item and answers that it has no picture.
         // The script has a second `Again` to spare: asking a third time is not
         // how the loop decides, so it must not ask.
-        let mut decoder = Scripted::new(
-            Submission::Complete,
-            [Err(DAV1D_ERR_AGAIN), Err(DAV1D_ERR_AGAIN)],
-            [],
-        );
+        let mut decoder = Scripted::new(Submission::Complete, [Err(ERR_AGAIN), Err(ERR_AGAIN)], []);
         let error = decoder
             .run()
             .expect_err("an item without a picture is an error");
@@ -2125,7 +2251,7 @@ mod tests {
         // neither direction can move and no further call would help.
         let mut decoder = Scripted::new(
             Submission::Pending,
-            [Err(DAV1D_ERR_AGAIN)],
+            [Err(ERR_AGAIN)],
             [Ok(Submission::Pending)],
         );
         let error = decoder
@@ -2139,7 +2265,7 @@ mod tests {
 
     #[test]
     fn a_decode_error_is_reported_as_it_is() {
-        let mut decoder = Scripted::new(Submission::Complete, [Err(DAV1D_ERR_NOPROTOOPT)], []);
+        let mut decoder = Scripted::new(Submission::Complete, [Err(ERR_NOPROTOOPT)], []);
         let error = decoder.run().expect_err("a decoder error is an error");
         assert!(
             error.to_string().contains("Unsupported bitstream"),
@@ -2212,8 +2338,8 @@ mod tests {
         let info = image_info_at(path, true).expect("the container describes it");
         let picture = decode_item(&fixture_payload(path), &info).expect("the item is decoded");
         assert_eq!(
-            (picture.p.w, picture.p.h),
-            (info.width as c_int, info.height as c_int)
+            (picture.width(), picture.height()),
+            (info.width as usize, info.height as usize)
         );
     }
 

@@ -43,7 +43,10 @@ pub(crate) fn coded_plane(
 }
 
 impl Coded {
-    #[cfg_attr(not(feature = "avif"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "avif-dav1d", feature = "avif-rav1d")),
+        allow(dead_code)
+    )]
     pub(crate) fn new(
         width: usize,
         height: usize,

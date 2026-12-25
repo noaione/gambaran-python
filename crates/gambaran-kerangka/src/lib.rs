@@ -1,3 +1,6 @@
+#[cfg(all(feature = "avif-dav1d", feature = "avif-rav1d"))]
+compile_error!("features `avif-dav1d` and `avif-rav1d` are mutually exclusive; enable only one");
+
 pub mod animation;
 pub mod decoder;
 pub mod formats;
