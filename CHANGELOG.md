@@ -59,8 +59,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   streams, in-place byte-order and predictor passes, direct-into-buffer
   strip decoding and scoped multithreaded band decoding (faster than
   `zune-tiff` across single- and multi-threaded reads).
-- **Resizing:** resampling in linear light frees its full-size float buffers as
-  soon as they are used instead of at the end, which lowers the peak memory.
+- **Resizing:** `linear=True` no longer makes three float copies of the image.
+  `area` and the other kernels of our own go through it a few lines at a time,
+  and pic-scale's get a single copy. On an M4, halving a 52 MP gray page with
+  `area` fell from 135 to 54 ms on one thread and from 106 to 11 ms on eight.
 
 ### Build
 

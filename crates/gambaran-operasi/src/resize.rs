@@ -217,13 +217,24 @@ pub(crate) fn fill_blocks<T: Send>(
     threads: usize,
     fill: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    let lines = out.len() / row;
-    let threads = threads.clamp(1, lines.max(1));
-    if threads == 1 {
+    let share = (out.len() / row).div_ceil(threads.max(1) * 4);
+    fill_shares(out, row, threads, share, fill);
+}
+
+/// [`fill_blocks`] with `share` lines to a block.
+fn fill_shares<T: Send>(
+    out: &mut [T],
+    row: usize,
+    threads: usize,
+    share: usize,
+    fill: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let share = share.max(1);
+    let threads = threads.min((out.len() / row).div_ceil(share));
+    if threads <= 1 {
         fill(0, out);
         return;
     }
-    let share = lines.div_ceil(threads * 4);
     let queue = Mutex::new(out.chunks_mut(share * row).enumerate());
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -295,6 +306,7 @@ fn across_gray(src: &[f32], line: &mut [f32], taps: &Taps) {
 
 /// Any other channel count, a sample at a time.
 fn across_channels(src: &[f32], line: &mut [f32], taps: &Taps, channels: usize) {
+    line.fill(0.0);
     for (pixel, (start, weights)) in line.chunks_exact_mut(channels).zip(taps) {
         for (from, weight) in src[start * channels..].chunks_exact(channels).zip(weights) {
             for (sum, sample) in pixel.iter_mut().zip(from) {
@@ -304,83 +316,43 @@ fn across_channels(src: &[f32], line: &mut [f32], taps: &Taps, channels: usize) 
     }
 }
 
-/// Every one of `rows` lines of `width` pixels, resampled across by `taps`. The
-/// result has [`PAD`] floats past its end.
-fn horizontal(
-    src: &[f32],
-    rows: usize,
-    width: usize,
-    channels: usize,
-    taps: &Taps,
-    threads: usize,
-) -> Vec<f32> {
-    let row = taps.len() * channels;
-    let mut out = vec![0.0f32; row * rows + PAD];
-    fill_lines(&mut out[..row * rows], row, threads, |y, line| {
-        let src = &src[y * width * channels..];
-        match channels {
-            1 => across_gray(src, line, taps),
-            2 => across_pixels::<2, 2>(src, line, taps),
-            3 => across_pixels::<3, 4>(src, line, taps),
-            4 => across_pixels::<4, 4>(src, line, taps),
-            _ => across_channels(src, line, taps, channels),
-        }
-    });
-    out
+/// One line resampled across by `taps`. `src` has [`PAD`] floats past its end.
+fn across(src: &[f32], line: &mut [f32], taps: &Taps, channels: usize) {
+    match channels {
+        1 => across_gray(src, line, taps),
+        2 => across_pixels::<2, 2>(src, line, taps),
+        3 => across_pixels::<3, 4>(src, line, taps),
+        4 => across_pixels::<4, 4>(src, line, taps),
+        _ => across_channels(src, line, taps, channels),
+    }
 }
 
-/// How many floats of each line one sweep of [`vertical`] works on: small enough
-/// that the input lines a run of output lines share stay in the first-level
-/// cache, which is what cuts the reads from the level below.
-const TILE: usize = 256;
-
-/// Lines `row` floats long, resampled down by `taps`: each output line is the
-/// weighted sum of whole input lines, which is a run of multiplications the
-/// length of the picture. The result has [`PAD`] floats past its end.
-fn vertical(src: &[f32], row: usize, taps: &Taps, threads: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; row * taps.len() + PAD];
-    fill_blocks(
-        &mut out[..row * taps.len()],
-        row,
-        threads,
-        |first, block| {
-            for from in (0..row).step_by(TILE) {
-                let span = from..(from + TILE).min(row);
-                for (y, line) in block.chunks_exact_mut(row).enumerate() {
-                    let (start, shares) = &taps[first + y];
-                    let line = &mut line[span.clone()];
-                    let mut sources = src[start * row..]
-                        .chunks_exact(row)
-                        .map(|s| &s[span.clone()]);
-                    // Four lines to a sweep, so the output is read and written a
-                    // quarter as often.
-                    for group in shares.chunks(4) {
-                        if let [a, b, c, d] = *group
-                            && let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
-                                sources.next(),
-                                sources.next(),
-                                sources.next(),
-                                sources.next(),
-                            )
-                        {
-                            let samples = s0.iter().zip(s1).zip(s2).zip(s3);
-                            for (sum, (((p, q), r), t)) in line.iter_mut().zip(samples) {
-                                *sum += p * a + q * b + r * c + t * d;
-                            }
-                        } else {
-                            for share in group {
-                                let Some(source) = sources.next() else { break };
-                                for (sum, sample) in line.iter_mut().zip(source) {
-                                    *sum += sample * share;
-                                }
-                            }
-                        }
-                    }
+/// Sets `line` to the sum of whole `sources`, each times its share.
+fn down<'a>(line: &mut [f32], mut sources: impl Iterator<Item = &'a [f32]>, shares: &[f32]) {
+    line.fill(0.0);
+    // Four lines to a sweep, so the output is read and written a quarter as often.
+    for group in shares.chunks(4) {
+        if let [a, b, c, d] = *group
+            && let (Some(s0), Some(s1), Some(s2), Some(s3)) = (
+                sources.next(),
+                sources.next(),
+                sources.next(),
+                sources.next(),
+            )
+        {
+            let samples = s0.iter().zip(s1).zip(s2).zip(s3);
+            for (sum, (((p, q), r), t)) in line.iter_mut().zip(samples) {
+                *sum += p * a + q * b + r * c + t * d;
+            }
+        } else {
+            for share in group {
+                let Some(source) = sources.next() else { break };
+                for (sum, sample) in line.iter_mut().zip(source) {
+                    *sum += sample * share;
                 }
             }
-        },
-    );
-    out
+        }
+    }
 }
 
 /// Scales every colour of `line` by its pixel's coverage, the last channel, in
@@ -399,6 +371,22 @@ fn premultiply_any(line: &mut [f32], channels: usize, scale: f32) {
     for pixel in line.chunks_exact_mut(channels) {
         let covered = pixel[channels - 1] * scale;
         pixel[..channels - 1].iter_mut().for_each(|v| *v *= covered);
+    }
+}
+
+fn cover(line: &mut [f32], channels: usize, scale: f32) {
+    match channels {
+        2 => premultiply::<2>(line, scale),
+        4 => premultiply::<4>(line, scale),
+        _ => premultiply_any(line, channels, scale),
+    }
+}
+
+fn uncover(line: &mut [f32], channels: usize, scale: f32) {
+    match channels {
+        2 => unpremultiply::<2>(line, scale),
+        4 => unpremultiply::<4>(line, scale),
+        _ => unpremultiply_any(line, channels, scale),
     }
 }
 
@@ -439,7 +427,73 @@ fn separable(
     }
 }
 
-/// [`separable`] in float, across and then down or the other way round.
+/// The lines of an image as floats, as stored or as light.
+struct Lines<'a> {
+    raster: &'a Raster,
+    alpha: bool,
+    light: Option<Light>,
+}
+
+impl Lines<'_> {
+    fn row(&self) -> usize {
+        self.raster.width as usize * self.raster.channels
+    }
+
+    /// What full coverage is in these floats.
+    fn opaque(&self) -> f32 {
+        match self.light {
+            Some(_) => 1.0,
+            None => top(self.raster.sample(), self.raster.bit_depth),
+        }
+    }
+
+    fn load(&self, y: usize, line: &mut [f32]) {
+        let (raster, stride) = (
+            self.raster,
+            self.row() * sample_bytes(self.raster.bit_depth),
+        );
+        let bytes = &raster.data[y * stride..][..stride];
+        match &self.light {
+            Some(light) => light.load(bytes, line, raster, self.alpha),
+            None => {
+                let mut values = Vec::with_capacity(line.len());
+                load_into(bytes, raster.bit_depth, raster.sample(), &mut values);
+                line.copy_from_slice(&values);
+            }
+        }
+    }
+
+    /// Replaces `bytes` with `line` as the source stores it.
+    fn store(&self, line: &mut [f32], bytes: &mut Vec<u8>) {
+        bytes.clear();
+        if let Some(light) = &self.light {
+            if !self.alpha && !light.limits.is_empty() {
+                bytes.extend(line.iter().map(|&v| light.shade(v)));
+                return;
+            }
+            light.encode(line, self.raster, self.alpha);
+        }
+        let values = line.iter().copied();
+        store_into(self.raster.bit_depth, self.raster.sample(), values, bytes);
+    }
+
+    /// The source with new pixels.
+    fn made(&self, to: (u32, u32), data: Vec<u8>) -> Raster {
+        let raster = self.raster;
+        let (depth, sample) = (raster.bit_depth, raster.sample());
+        raster_with(to.0, to.1, raster.channels, depth, sample, data)
+    }
+
+    /// Room for the pixels of `to`, and the bytes of one line of it.
+    fn room(&self, to: (u32, u32)) -> Result<(Vec<u8>, usize)> {
+        let row = to.0 as usize * self.raster.channels * sample_bytes(self.raster.bit_depth);
+        let mut data = reserve(row.saturating_mul(to.1 as usize))?;
+        data.resize(row * to.1 as usize, 0);
+        Ok((data, row))
+    }
+}
+
+/// [`separable`] in float.
 pub(crate) fn separable_float(
     raster: &Raster,
     to: (u32, u32),
@@ -448,100 +502,169 @@ pub(crate) fn separable_float(
     tall: &Taps,
     threads: usize,
 ) -> Result<Raster> {
-    let channels = raster.channels;
-    let (width, height) = (raster.width as usize, raster.height as usize);
-    let opaque = top(raster.sample(), raster.bit_depth);
-    let mut values = Vec::with_capacity(raster.data.len() / sample_bytes(raster.bit_depth) + PAD);
-    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
+    let light = None;
+    let lines = Lines {
+        raster,
+        alpha,
+        light,
+    };
+    separable_lines(&lines, to, wide, tall, threads)
+}
+
+/// Resamples a few lines at a time: each thread only holds those that its next
+/// output is made of. The whole picture in float is four times the size of an
+/// 8-bit one, and making that takes longer than the resampling.
+fn separable_lines(
+    lines: &Lines<'_>,
+    to: (u32, u32),
+    wide: &Taps,
+    tall: &Taps,
+    threads: usize,
+) -> Result<Raster> {
+    let channels = lines.raster.channels;
+    let (width, height) = (lines.raster.width as usize, lines.raster.height as usize);
     // Premultiplied, so colour under transparent pixels does not bleed out.
-    let scale = opaque.recip();
-    if alpha {
-        let line = width * channels;
-        fill_lines(
-            &mut values[..line * height],
-            line,
-            threads,
-            |_, line| match channels {
-                2 => premultiply::<2>(line, scale),
-                4 => premultiply::<4>(line, scale),
-                _ => premultiply_any(line, channels, scale),
-            },
-        );
-    }
-    values.push(0.0);
+    let scale = lines.opaque().recip();
     // Either order gives the same picture, up to rounding; do the one that
     // multiplies less. A line across is `width` pixels in and `to.0` out.
     let reach = |taps: &Taps| taps.iter().map(|(_, weights)| weights.len()).sum::<usize>();
-    let (across, down) = (reach(wide), reach(tall));
-    let across_first = height * across + to.0 as usize * down;
-    let down_first = width * down + to.1 as usize * across;
-    let row = to.0 as usize * channels;
-    let mut out = if down_first < across_first {
-        let mid = vertical(&values, width * channels, tall, threads);
-        drop(values);
-        horizontal(&mid, to.1 as usize, width, channels, wide, threads)
+    let (reach_across, reach_down) = (reach(wide), reach(tall));
+    let across_first = height * reach_across + to.0 as usize * reach_down;
+    let down_first = width * reach_down + to.1 as usize * reach_across;
+    let is_down_first = down_first < across_first;
+    let (row, out_row) = (lines.row(), to.0 as usize * channels);
+    let held_row = if is_down_first { row } else { out_row };
+    let held = tall.iter().map(|(_, weights)| weights.len()).max();
+    let held = held.unwrap_or(1);
+    // Two blocks both load the lines around the edge between them. Where that is
+    // much of a block, one for each thread is enough.
+    let overlap = (held * to.1 as usize).div_ceil(height);
+    let share = (to.1 as usize).div_ceil(threads.max(1) * 4);
+    let share = if share >= overlap * 2 {
+        share
     } else {
-        let mid = horizontal(&values, height, width, channels, wide, threads);
-        drop(values);
-        vertical(&mid, row, tall, threads)
+        (to.1 as usize).div_ceil(threads.max(1)).max(overlap)
     };
-    out.truncate(row * to.1 as usize);
-    if alpha {
-        fill_lines(&mut out, row, threads, |_, line| match channels {
-            2 => unpremultiply::<2>(line, scale),
-            4 => unpremultiply::<4>(line, scale),
-            _ => unpremultiply_any(line, channels, scale),
-        });
+    let (mut data, stride) = lines.room(to)?;
+    fill_shares(&mut data, stride, threads, share, |first, block| {
+        let mut ring = vec![vec![0.0f32; held_row + PAD]; held];
+        let mut line = vec![0.0f32; row + PAD];
+        let mut out = vec![0.0f32; out_row + PAD];
+        let mut bytes = Vec::with_capacity(stride);
+        let mut next = 0;
+        for (target, (start, shares)) in block.chunks_exact_mut(stride).zip(&tall[first..]) {
+            next = next.max(*start);
+            while next < start + shares.len() {
+                let kept = &mut ring[next % held];
+                let loaded = if is_down_first { &mut *kept } else { &mut line };
+                lines.load(next, &mut loaded[..row]);
+                if lines.alpha {
+                    cover(&mut loaded[..row], channels, scale);
+                }
+                if !is_down_first {
+                    across(&line, &mut kept[..out_row], wide, channels);
+                }
+                next += 1;
+            }
+            let sources = (*start..next).map(|y| &ring[y % held][..held_row]);
+            if is_down_first {
+                down(&mut line[..row], sources, shares);
+                across(&line, &mut out[..out_row], wide, channels);
+            } else {
+                down(&mut out[..out_row], sources, shares);
+            }
+            let out = &mut out[..out_row];
+            if lines.alpha {
+                uncover(out, channels, scale);
+            }
+            lines.store(out, &mut bytes);
+            target.copy_from_slice(&bytes);
+        }
+    });
+    Ok(lines.made(to, data))
+}
+
+fn scaler(function: ResamplingFunction, threads: usize) -> Scaler {
+    let mut scaler = Scaler::new(function);
+    scaler.set_threading_policy(if threads > 1 {
+        ThreadingPolicy::Fixed(threads)
+    } else {
+        ThreadingPolicy::Single
+    });
+    scaler
+}
+
+/// One to four channels of floats, by pic-scale.
+fn scaled(
+    input: &[f32],
+    from: (usize, usize),
+    to: (usize, usize),
+    channels: usize,
+    alpha: bool,
+    scaler: &Scaler,
+) -> Result<Vec<f32>> {
+    let (source, target) = (ImageSize::new(from.0, from.1), ImageSize::new(to.0, to.1));
+    match channels {
+        1 => run(
+            scaler.plan_planar_resampling_f32(source, target),
+            input,
+            from,
+            to,
+            32,
+        ),
+        2 => run(
+            scaler.plan_gray_alpha_resampling_f32(source, target, alpha),
+            input,
+            from,
+            to,
+            32,
+        ),
+        3 => run(
+            scaler.plan_rgb_resampling_f32(source, target),
+            input,
+            from,
+            to,
+            32,
+        ),
+        _ => run(
+            scaler.plan_rgba_resampling_f32(source, target, alpha),
+            input,
+            from,
+            to,
+            32,
+        ),
     }
-    let mut data = reserve(out.len() * sample_bytes(raster.bit_depth))?;
-    store_into(
-        raster.bit_depth,
-        raster.sample(),
-        out.into_iter(),
-        &mut data,
-    );
-    Ok(raster_with(
-        to.0,
-        to.1,
-        channels,
-        raster.bit_depth,
-        raster.sample(),
-        data,
-    ))
+}
+
+/// The weights along each axis for a kernel that is ours, or else pic-scale's own.
+fn weights(
+    kernel: Kernel,
+    raster: &Raster,
+    to: (u32, u32),
+) -> std::result::Result<(Taps, Taps), ResamplingFunction> {
+    let (width, height) = (raster.width as usize, raster.height as usize);
+    let to = (to.0 as usize, to.1 as usize);
+    match kernel {
+        Kernel::Scaler(function) => Err(function),
+        // pic-scale's `area` spans twice the scale, so ours is the average.
+        Kernel::Area => Ok((coverage(width, to.0), coverage(height, to.1))),
+        Kernel::Filter(filter) => Ok((taps(filter, width, to.0), taps(filter, height, to.1))),
+    }
 }
 
 /// One to four interleaved channels; `alpha` says the last one is coverage.
 fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Result<Raster> {
     let from = (raster.width as usize, raster.height as usize);
-    let function = match options.kernel {
-        Kernel::Scaler(function) => function,
-        // pic-scale's `area` spans twice the scale, so ours is the average.
-        Kernel::Area => {
-            let (wide, tall) = (
-                coverage(from.0, to.0 as usize),
-                coverage(from.1, to.1 as usize),
-            );
-            return separable(raster, to, alpha, &wide, &tall, options.threads);
-        }
-        Kernel::Filter(filter) => {
-            let (wide, tall) = (
-                taps(filter, from.0, to.0 as usize),
-                taps(filter, from.1, to.1 as usize),
-            );
-            return separable(raster, to, alpha, &wide, &tall, options.threads);
-        }
+    let function = match weights(options.kernel, raster, to) {
+        Ok((wide, tall)) => return separable(raster, to, alpha, &wide, &tall, options.threads),
+        Err(function) => function,
     };
     let size = (to.0 as usize, to.1 as usize);
     let (source, target) = (
         ImageSize::new(from.0, from.1),
         ImageSize::new(size.0, size.1),
     );
-    let mut scaler = Scaler::new(function);
-    scaler.set_threading_policy(if options.threads > 1 {
-        ThreadingPolicy::Fixed(options.threads)
-    } else {
-        ThreadingPolicy::Single
-    });
+    let scaler = scaler(function, options.threads);
     let depth = raster.bit_depth;
     let data = match (sample_bytes(depth), raster.sample()) {
         (1, _) => {
@@ -621,36 +744,7 @@ fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Res
         (_, _) => {
             let mut input = Vec::new();
             load_into(&raster.data, depth, raster.sample(), &mut input);
-            let out = match raster.channels {
-                1 => run(
-                    scaler.plan_planar_resampling_f32(source, target),
-                    &input,
-                    from,
-                    size,
-                    depth,
-                ),
-                2 => run(
-                    scaler.plan_gray_alpha_resampling_f32(source, target, alpha),
-                    &input,
-                    from,
-                    size,
-                    depth,
-                ),
-                3 => run(
-                    scaler.plan_rgb_resampling_f32(source, target),
-                    &input,
-                    from,
-                    size,
-                    depth,
-                ),
-                _ => run(
-                    scaler.plan_rgba_resampling_f32(source, target, alpha),
-                    &input,
-                    from,
-                    size,
-                    depth,
-                ),
-            }?;
+            let out = scaled(&input, from, size, raster.channels, alpha, &scaler)?;
             let mut data = Vec::new();
             store_into(depth, raster.sample(), out.into_iter(), &mut data);
             data
@@ -737,6 +831,118 @@ impl Curve {
     }
 }
 
+/// A curve with what can be looked up instead of calculated.
+struct Light {
+    curve: Curve,
+    /// The light of every value of an integer image.
+    values: Vec<f32>,
+    /// For each value of up to 8 bits, the light from which it is the next one.
+    /// Without any, values are calculated.
+    limits: Vec<f32>,
+    /// The value for each of these many steps of light, or one a bit below it.
+    guesses: Vec<u8>,
+}
+
+impl Light {
+    /// Few enough to stay in the first-level cache.
+    const STEPS: usize = 4096;
+
+    fn new(raster: &Raster, curve: Curve) -> Self {
+        let top = top(raster.sample(), raster.bit_depth);
+        let values = match raster.float {
+            true => Vec::new(),
+            false => (0..=top as u32)
+                .map(|v| curve.decode(v as f32 / top))
+                .collect(),
+        };
+        let (mut limits, mut guesses) = (Vec::new(), Vec::new());
+        if !raster.float && raster.bit_depth <= 8 {
+            limits = (0..top as u32)
+                .map(|v| curve.decode((v as f32 + 0.5) / top))
+                .collect();
+            limits.push(f32::INFINITY);
+            let mut value = 0;
+            guesses = (0..=Self::STEPS)
+                .map(|step| {
+                    let light = step as f32 / Self::STEPS as f32;
+                    while light >= limits[value] {
+                        value += 1;
+                    }
+                    value as u8
+                })
+                .collect();
+        }
+        Self {
+            curve,
+            values,
+            limits,
+            guesses,
+        }
+    }
+
+    fn load(&self, bytes: &[u8], line: &mut [f32], raster: &Raster, alpha: bool) {
+        if raster.bit_depth == 8 && !alpha {
+            // Only black and white, as in a scan. They are 0 and 255, so adding 1
+            // leaves nothing but the last bit, and that needs no table.
+            let others = bytes
+                .iter()
+                .fold(0, |bits, v| bits | (v.wrapping_add(1) & 0xFE));
+            if others == 0 && self.values[0] == 0.0 && self.values[255] == 1.0 {
+                for (light, value) in line.iter_mut().zip(bytes) {
+                    *light = f32::from(value & 1);
+                }
+            } else {
+                for (light, value) in line.iter_mut().zip(bytes) {
+                    *light = self.values[usize::from(*value)];
+                }
+            }
+            return;
+        }
+        let top = top(raster.sample(), raster.bit_depth);
+        let mut stored = Vec::with_capacity(line.len());
+        load_into(bytes, raster.bit_depth, raster.sample(), &mut stored);
+        line.copy_from_slice(&stored);
+        let colour = raster.channels - usize::from(alpha);
+        for pixel in line.chunks_exact_mut(raster.channels) {
+            for value in &mut pixel[..colour] {
+                *value = if raster.float {
+                    self.curve.decode(value.abs()).copysign(*value)
+                } else {
+                    self.values[(*value as usize).min(self.values.len() - 1)]
+                };
+            }
+            pixel[colour..].iter_mut().for_each(|v| *v /= top);
+        }
+    }
+
+    /// The value of up to 8 bits for some light.
+    fn shade(&self, light: f32) -> u8 {
+        // A NaN becomes 0, as in `store_into`: the cast makes it that.
+        let light = light.clamp(0.0, 1.0);
+        let mut value = self.guesses[(light * Self::STEPS as f32) as usize];
+        while light >= self.limits[usize::from(value)] {
+            value += 1;
+        }
+        value
+    }
+
+    /// Light to values in the units of the source, not yet rounded.
+    fn encode(&self, line: &mut [f32], raster: &Raster, alpha: bool) {
+        let top = top(raster.sample(), raster.bit_depth);
+        let colour = raster.channels - usize::from(alpha);
+        for pixel in line.chunks_exact_mut(raster.channels) {
+            for value in &mut pixel[..colour] {
+                *value = if raster.float {
+                    self.curve.encode(value.abs()).copysign(*value)
+                } else {
+                    self.curve.encode(value.clamp(0.0, 1.0))
+                };
+            }
+            pixel.iter_mut().for_each(|v| *v *= top);
+        }
+    }
+}
+
 /// Resamples light: through the transfer curve into float, and back.
 fn linear(
     raster: &Raster,
@@ -753,63 +959,40 @@ fn linear(
     {
         return packed(raster, to, alpha, options);
     }
-    let channels = raster.channels;
-    let colour = channels - usize::from(alpha);
-    let top = top(raster.sample(), raster.bit_depth);
-    // Integers have few enough values to look up.
-    let table: Vec<f32> = if raster.float {
-        Vec::new()
-    } else {
-        (0..=top as u32)
-            .map(|v| curve.decode(v as f32 / top))
-            .collect()
+    let lines = Lines {
+        raster,
+        alpha,
+        light: Some(Light::new(raster, curve)),
     };
-    let mut values = Vec::new();
-    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
-    for pixel in values.chunks_exact_mut(channels) {
-        for (index, value) in pixel.iter_mut().enumerate() {
-            *value = if index < colour && raster.float {
-                curve.decode(value.abs()).copysign(*value)
-            } else if index < colour {
-                table[(*value as usize).min(table.len() - 1)]
-            } else {
-                *value / top
-            };
-        }
-    }
-    let data = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    // Both are as large as the source in float, so neither outlives its last use.
-    drop(values);
-    let light = raster_of(raster.width, raster.height, channels, 32, data);
-    let resized = packed(&light, to, alpha, options)?;
+    let threads = options.threads;
+    let function = match weights(options.kernel, raster, to) {
+        Ok((wide, tall)) => return separable_lines(&lines, to, &wide, &tall, threads),
+        Err(function) => function,
+    };
+    // pic-scale only takes a whole picture.
+    let mut light = vec![0.0f32; lines.row() * raster.height as usize];
+    fill_lines(&mut light, lines.row(), threads, |y, line| {
+        lines.load(y, line);
+    });
+    let from = (raster.width as usize, raster.height as usize);
+    let size = (to.0 as usize, to.1 as usize);
+    let scaler = scaler(function, threads);
+    let resized = scaled(&light, from, size, raster.channels, alpha, &scaler)?;
     drop(light);
-    let mut values = Vec::new();
-    load_into(&resized.data, 32, SampleType::Float, &mut values);
-    for pixel in values.chunks_exact_mut(channels) {
-        for (index, value) in pixel.iter_mut().enumerate() {
-            if index < colour && raster.float {
-                *value = curve.encode(value.abs()).copysign(*value);
-            } else if index < colour {
-                *value = curve.encode(value.clamp(0.0, 1.0));
-            }
-            *value *= top;
+    let (mut data, stride) = lines.room(to)?;
+    let row = size.0 * raster.channels;
+    fill_blocks(&mut data, stride, threads, |first, block| {
+        let mut line = Vec::with_capacity(row);
+        let mut bytes = Vec::with_capacity(stride);
+        let sources = resized[first * row..].chunks_exact(row);
+        for (target, source) in block.chunks_exact_mut(stride).zip(sources) {
+            line.clear();
+            line.extend_from_slice(source);
+            lines.store(&mut line, &mut bytes);
+            target.copy_from_slice(&bytes);
         }
-    }
-    let mut data = reserve(values.len() * sample_bytes(raster.bit_depth))?;
-    store_into(
-        raster.bit_depth,
-        raster.sample(),
-        values.into_iter(),
-        &mut data,
-    );
-    Ok(raster_with(
-        to.0,
-        to.1,
-        channels,
-        raster.bit_depth,
-        raster.sample(),
-        data,
-    ))
+    });
+    Ok(lines.made(to, data))
 }
 
 /// Five channels, which no plan takes: one channel at a time.
@@ -974,6 +1157,29 @@ mod tests {
                 let v = step as f32 / 20.0;
                 let back = curve.encode(curve.decode(v));
                 assert!((back - v).abs() < 1e-3, "{v} {back}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_looked_up_shade_is_the_calculated_one() {
+        for curve in [Curve::Srgb, Curve::Pq, Curve::Hlg] {
+            for depth in [1, 4, 8] {
+                let pixel = raster_of(1, 1, 1, depth, vec![0]);
+                let light = Light::new(&pixel, curve);
+                let top = top(SampleType::Integer, depth);
+                for shade in 0..=top as u8 {
+                    assert_eq!(light.shade(light.values[usize::from(shade)]), shade);
+                }
+                for step in 0..=100_000 {
+                    let value = step as f32 / 100_000.0;
+                    let exact = curve.encode(value) * top;
+                    // Right between two shades either is as close, and PQ is only this exact.
+                    let away = (f32::from(light.shade(value)) - exact).abs();
+                    assert!(away < 0.505, "{depth} bits, {value}: {away}");
+                }
+                let out_of_range = [-1.0, f32::NAN, 2.0].map(|value| light.shade(value));
+                assert_eq!(out_of_range, [0, 0, top as u8]);
             }
         }
     }
