@@ -47,7 +47,7 @@ moxcms = { version = "0.9.3", default-features = false, features = [
     "neon_shaper_optimized_paths",
 ] }
 # TODO: Replace with proper version
-libblur = { git = "https://github.com/awxkee/libblur.git", rev = "0161aad1bf3d3d92529cf1a41b65dfe4da37a3a4", default-features = false, features = [
+libblur = { git = "https://github.com/awxkee/libblur.git", rev = "e20137c1d6ed4515e86100e0903effee87dbe150", default-features = false, features = [
     "avx",
     # "avx512",
     "neon",
