@@ -697,6 +697,12 @@ impl Transform {
         self.transpose
     }
 
+    /// `(transpose, flip_x, flip_y)`.
+    #[must_use]
+    pub const fn flags(self) -> (bool, bool, bool) {
+        (self.transpose, self.flip_x, self.flip_y)
+    }
+
     /// Size this transform hands an image of `width` x `height` out as.
     #[must_use]
     pub const fn output_size(self, width: usize, height: usize) -> (usize, usize) {

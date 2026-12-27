@@ -274,14 +274,53 @@ impl Raster {
         if transform == Transform::IDENTITY {
             return Ok(self);
         }
-        let pixel = self.data.len() / (self.width as usize * self.height as usize).max(1);
         let stored = self.width as usize;
-        let (width, height) = transform.output_size(stored, self.height as usize);
+        let stored_height = self.height as usize;
+        let pixel = self.data.len() / (stored * stored_height).max(1);
+        let (width, height) = transform.output_size(stored, stored_height);
         let mut data = buffer(self.data.len())?;
-        for (index, target) in data.chunks_exact_mut(pixel).enumerate() {
-            let (x, y) = transform.source_of(index % width, index / width, width, height);
-            let at = (y * stored + x) * pixel;
-            target.copy_from_slice(&self.data[at..at + pixel]);
+        let row_bytes = stored * pixel;
+        match transform.flags() {
+            (false, false, true) => {
+                for (dst_row, src_row) in data
+                    .chunks_exact_mut(row_bytes)
+                    .zip(self.data.chunks_exact(row_bytes).rev())
+                {
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+            (false, true, flip_y) => {
+                let src_rows: Vec<&[u8]> = self.data.chunks_exact(row_bytes).collect();
+                for (y, dst_row) in data.chunks_exact_mut(row_bytes).enumerate() {
+                    let sy = if flip_y { stored_height - 1 - y } else { y };
+                    for (dst_px, src_px) in dst_row
+                        .chunks_exact_mut(pixel)
+                        .zip(src_rows[sy].chunks_exact(pixel).rev())
+                    {
+                        dst_px.copy_from_slice(src_px);
+                    }
+                }
+            }
+            (true, _, _) => {
+                const BLOCK: usize = 8;
+                let dst_row_bytes = width * pixel;
+                for y0 in (0..height).step_by(BLOCK) {
+                    let y1 = (y0 + BLOCK).min(height);
+                    for x0 in (0..width).step_by(BLOCK) {
+                        let x1 = (x0 + BLOCK).min(width);
+                        for y in y0..y1 {
+                            let dst_row = &mut data[y * dst_row_bytes..][..dst_row_bytes];
+                            for x in x0..x1 {
+                                let (sx, sy) = transform.source_of(x, y, width, height);
+                                let at = sy * row_bytes + sx * pixel;
+                                dst_row[x * pixel..][..pixel]
+                                    .copy_from_slice(&self.data[at..at + pixel]);
+                            }
+                        }
+                    }
+                }
+            }
+            (false, false, false) => unreachable!("identity returned above"),
         }
         Ok(Self {
             width: width as u32,
@@ -456,15 +495,37 @@ fn interleave(
         return Err(ImgSeqError::new("a decoded plane has the wrong size"));
     }
     let mut data = buffer(pixels * channels * bytes)?;
-    let mut offset = 0;
-    for (plane, step) in sources {
-        for (target, source) in data
-            .chunks_exact_mut(channels * bytes)
-            .zip(plane.chunks_exact(step))
+    let pixel_bytes = channels * bytes;
+    let width = width as usize;
+    let height = height as usize;
+    if let [(rgb, rgb_step), (a_plane, a_step)] = sources.as_slice()
+        && *rgb_step == 3 * bytes
+        && *a_step == bytes
+    {
+        for (target, (colour_px, alpha_px)) in data
+            .chunks_exact_mut(4 * bytes)
+            .zip(rgb.chunks_exact(3 * bytes).zip(a_plane.chunks_exact(bytes)))
         {
-            target[offset..offset + step].copy_from_slice(source);
+            target[..3 * bytes].copy_from_slice(colour_px);
+            target[3 * bytes..].copy_from_slice(alpha_px);
         }
-        offset += step;
+        return Ok((channels, data));
+    }
+    // Interleave row-by-row so each cache line of the destination is touched once.
+    let dst_row_bytes = width * pixel_bytes;
+    for y in 0..height {
+        let dst_row = &mut data[y * dst_row_bytes..][..dst_row_bytes];
+        let mut offset = 0;
+        for &(plane, step) in &sources {
+            let src_row = &plane[y * width * step..][..width * step];
+            for (target, source) in dst_row
+                .chunks_exact_mut(pixel_bytes)
+                .zip(src_row.chunks_exact(step))
+            {
+                target[offset..offset + step].copy_from_slice(source);
+            }
+            offset += step;
+        }
     }
     Ok((channels, data))
 }
