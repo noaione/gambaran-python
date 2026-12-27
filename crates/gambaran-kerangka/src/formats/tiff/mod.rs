@@ -3564,6 +3564,7 @@ fn palette_indices(
         options: number(ifd, T4_OPTIONS, 0) as u32,
     };
     let mut scratch = Vec::new();
+    let mut row_values = Vec::new();
     let mut state = codecs::DecompressState::default();
     for index in 0..chunks.len() {
         if chunks.is_sparse(index) {
@@ -3599,7 +3600,7 @@ fn palette_indices(
                 "the predictor is not one this reader undoes",
             ));
         }
-        let mut row_values = Vec::with_capacity(chunk_width as usize);
+        row_values.reserve(chunk_width as usize);
         for row in 0..used_rows as usize {
             row_values.clear();
             unpack_row(
