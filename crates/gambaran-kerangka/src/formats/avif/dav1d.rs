@@ -17,7 +17,8 @@ use dav1d_sys::{
     DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
     DAV1D_PIXEL_LAYOUT_I444, Dav1dContext, Dav1dData, Dav1dPicAllocator, Dav1dPicture,
     Dav1dPixelLayout, Dav1dSettings, dav1d_close, dav1d_data_unref, dav1d_data_wrap,
-    dav1d_default_settings, dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data,
+    dav1d_default_settings, dav1d_flush, dav1d_get_picture, dav1d_open, dav1d_picture_unref,
+    dav1d_send_data,
 };
 
 use super::{Allocation, PlaneBuffer};
@@ -134,6 +135,14 @@ impl Decoder {
             return Err(DAV1D_ERR_AGAIN);
         }
         Ok(())
+    }
+
+    /// Resets the decoder so another independent item can reuse its threads.
+    pub(crate) fn flush(&mut self) {
+        if let Some(mut data) = self.pending.take() {
+            unsafe { dav1d_data_unref(&mut data) };
+        }
+        unsafe { dav1d_flush(self.context.as_ptr()) };
     }
 
     /// The next decoded picture, if one is ready.

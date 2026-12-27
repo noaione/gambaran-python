@@ -526,9 +526,13 @@ fn decode_picture(
     }
     let (tile_width, tile_height) = (tiled.header.width as usize, tiled.header.height as usize);
     let mut canvas = None;
+    let mut decoder = new_decoder(label)?;
     for (index, tile) in tiles.iter().enumerate() {
         let coded = read(meta.item_ranges(*tile, usize::MAX)?)?;
-        let picture = decode_item(&coded, info)?;
+        if index > 0 {
+            decoder.flush();
+        }
+        let picture = take_picture(&mut decoder, &coded, label)?;
         let (width, height) = (picture.width() as u32, picture.height() as u32);
         if (width, height) != (tiled.header.width, tiled.header.height) {
             return Err(image_error(

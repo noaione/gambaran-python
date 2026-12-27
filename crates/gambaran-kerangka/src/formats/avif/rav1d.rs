@@ -25,7 +25,7 @@ use rav1d::{
     },
     src::{
         lib::{
-            dav1d_close, dav1d_data_unref, dav1d_data_wrap, dav1d_default_settings,
+            dav1d_close, dav1d_data_unref, dav1d_data_wrap, dav1d_default_settings, dav1d_flush,
             dav1d_get_picture, dav1d_open, dav1d_picture_unref, dav1d_send_data,
         },
         send_sync_non_null::SendSyncNonNull,
@@ -176,6 +176,14 @@ impl Decoder {
             return Err(ERR_AGAIN);
         }
         Ok(())
+    }
+
+    /// Resets the decoder so another independent item can reuse its threads.
+    pub(crate) fn flush(&mut self) {
+        if let Some(mut data) = self.pending.take() {
+            unsafe { dav1d_data_unref(NonNull::new(&mut data)) };
+        }
+        unsafe { dav1d_flush(self.context) };
     }
 
     /// The next decoded picture, if one is ready.
