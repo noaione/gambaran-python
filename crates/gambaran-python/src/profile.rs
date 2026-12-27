@@ -351,9 +351,9 @@ impl Transform {
 
     /// `image` read as the source profile and moved into the target one,
     /// whatever profile the image carries.
-    fn apply(&self, image: &Bound<'_, crate::Image>) -> PyResult<crate::Image> {
-        self.inner
-            .apply(image.get().core())
+    fn apply(&self, py: Python<'_>, image: &Bound<'_, crate::Image>) -> PyResult<crate::Image> {
+        let core = image.get().core();
+        py.detach(|| self.inner.apply(core))
             .map(crate::Image::from_core)
             .map_err(crate::error)
     }

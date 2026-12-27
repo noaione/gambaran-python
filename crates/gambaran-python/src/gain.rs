@@ -76,11 +76,12 @@ impl Image {
 
     /// The picture with its gain map applied.
     #[pyo3(signature = (headroom = None))]
-    fn apply_gain_map(&self, headroom: Option<f32>) -> PyResult<Self> {
+    fn apply_gain_map(&self, py: Python<'_>, headroom: Option<f32>) -> PyResult<Self> {
         if headroom.is_some_and(|h| !(h.is_finite() && h >= 1.0)) {
             return Err(PyValueError::new_err("headroom is 1.0 (SDR) or more"));
         }
-        match self.core().apply_gain_map(headroom) {
+        let core = self.core();
+        match py.detach(|| core.apply_gain_map(headroom)) {
             Ok(inner) => Ok(Self::from_core(inner)),
             Err(error) if error.to_string().contains("no gain map") => {
                 Err(PyValueError::new_err("the image has no gain map"))

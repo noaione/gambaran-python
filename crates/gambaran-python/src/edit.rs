@@ -71,6 +71,7 @@ fn profile_arg(profile: Option<&Bound<'_, PyAny>>) -> PyResult<Option<gambaran::
 #[pyfunction]
 #[pyo3(signature = (array, mode = None, *, bit_depth = None, palette = None, profile = None, threads = -1))]
 fn from_array(
+    py: Python<'_>,
     array: &Bound<'_, PyAny>,
     mode: Option<&str>,
     bit_depth: Option<u8>,
@@ -82,7 +83,7 @@ fn from_array(
     let (samples, shape) = samples_of(array)?;
     let palette = palette.map(samples_of).transpose()?;
     let profile = profile_arg(profile)?;
-    from_samples(samples, shape, mode, bit_depth, palette, profile, threads)
+    py.detach(|| from_samples(samples, shape, mode, bit_depth, palette, profile, threads))
         .map(Image::from_core)
         .map_err(edit_error)
 }
@@ -90,6 +91,7 @@ fn from_array(
 #[pyfunction(name = "new")]
 #[pyo3(signature = (mode, size, color = None, *, bit_depth = 8, profile = None, threads = -1))]
 fn new_image_py(
+    py: Python<'_>,
     mode: &str,
     size: (u32, u32),
     color: Option<&Bound<'_, PyAny>>,
@@ -100,27 +102,30 @@ fn new_image_py(
     let threads = thread_count(threads)?;
     let color = color.map(colour_of).transpose()?;
     let profile = profile_arg(profile)?;
-    new_image(mode, size, color, bit_depth, profile, threads)
+    py.detach(|| new_image(mode, size, color, bit_depth, profile, threads))
         .map(Image::from_core)
         .map_err(edit_error)
 }
 
 #[pyfunction(name = "merge")]
-fn merge_py(images: Vec<PyRef<'_, Image>>, mode: &str) -> PyResult<Image> {
+fn merge_py(py: Python<'_>, images: Vec<PyRef<'_, Image>>, mode: &str) -> PyResult<Image> {
     let refs: Vec<&gambaran::Image> = images.iter().map(|image| image.core()).collect();
-    merge(&refs, mode).map(Image::from_core).map_err(edit_error)
+    py.detach(|| merge(&refs, mode))
+        .map(Image::from_core)
+        .map_err(edit_error)
 }
 
 #[pyfunction(name = "join")]
 #[pyo3(signature = (images, direction = "horizontal", *, background = None))]
 fn join_py(
+    py: Python<'_>,
     images: Vec<PyRef<'_, Image>>,
     direction: &str,
     background: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Image> {
     let refs: Vec<&gambaran::Image> = images.iter().map(|image| image.core()).collect();
     let background = background.map(colour_of).transpose()?;
-    join(&refs, direction, background)
+    py.detach(|| join(&refs, direction, background))
         .map(Image::from_core)
         .map_err(edit_error)
 }
@@ -197,46 +202,48 @@ impl Image {
     }
 
     #[pyo3(signature = (r#box))]
-    fn crop(&self, r#box: (i64, i64, i64, i64)) -> PyResult<Self> {
-        self.core()
-            .crop(r#box)
+    fn crop(&self, py: Python<'_>, r#box: (i64, i64, i64, i64)) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.crop(r#box))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
-    fn rot(&self, angle: i64) -> PyResult<Self> {
-        self.core()
-            .rot(angle)
+    fn rot(&self, py: Python<'_>, angle: i64) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.rot(angle))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
-    fn flip(&self, direction: &str) -> PyResult<Self> {
-        self.core()
-            .flip(direction)
+    fn flip(&self, py: Python<'_>, direction: &str) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.flip(direction))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
-    fn lut(&self, table: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn lut(&self, py: Python<'_>, table: &Bound<'_, PyAny>) -> PyResult<Self> {
         let table = if table.is_instance_of::<PyList>() || table.is_instance_of::<PyTuple>() {
             LutInput::List(table.extract()?)
         } else {
             let (samples, shape) = samples_of(table)?;
             LutInput::Array(samples, shape)
         };
-        self.core()
-            .lut(table)
+        let core = self.core();
+        py.detach(|| core.lut(table))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
-    fn histogram(&self) -> PyResult<Vec<u64>> {
-        self.core().histogram().map_err(edit_error)
+    fn histogram(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+        let core = self.core();
+        py.detach(|| core.histogram()).map_err(edit_error)
     }
 
     fn extrema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let (sample, found) = self.core().extrema().map_err(edit_error)?;
+        let core = self.core();
+        let (sample, found) = py.detach(|| core.extrema()).map_err(edit_error)?;
         let pairs = found
             .into_iter()
             .map(|(low, high)| match sample {
@@ -256,9 +263,9 @@ impl Image {
     }
 
     #[pyo3(signature = (size = 3))]
-    fn median(&self, size: usize) -> PyResult<Self> {
-        self.core()
-            .median(size)
+    fn median(&self, py: Python<'_>, size: usize) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.median(size))
             .map(Self::from_core)
             .map_err(edit_error)
     }
@@ -266,37 +273,38 @@ impl Image {
     #[pyo3(signature = (kernel, scale = None, offset = 0.0, edge = "clamp"))]
     fn filter(
         &self,
+        py: Python<'_>,
         kernel: Vec<Vec<f32>>,
         scale: Option<f32>,
         offset: f32,
         edge: &str,
     ) -> PyResult<Self> {
-        self.core()
-            .filter(kernel, scale, offset, edge)
+        let core = self.core();
+        py.detach(|| core.filter(kernel, scale, offset, edge))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
     #[pyo3(signature = (radius, method = "gaussian"))]
-    fn blur(&self, radius: f32, method: &str) -> PyResult<Self> {
-        self.core()
-            .blur(radius, method)
+    fn blur(&self, py: Python<'_>, radius: f32, method: &str) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.blur(radius, method))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
     #[pyo3(signature = (size = 3))]
-    fn min_filter(&self, size: usize) -> PyResult<Self> {
-        self.core()
-            .min_filter(size)
+    fn min_filter(&self, py: Python<'_>, size: usize) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.min_filter(size))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
     #[pyo3(signature = (size = 3))]
-    fn max_filter(&self, size: usize) -> PyResult<Self> {
-        self.core()
-            .max_filter(size)
+    fn max_filter(&self, py: Python<'_>, size: usize) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.max_filter(size))
             .map(Self::from_core)
             .map_err(edit_error)
     }
@@ -304,6 +312,7 @@ impl Image {
     #[pyo3(signature = (palette = None, *, colors = None, dither = Some("floyd-steinberg")))]
     fn quantize(
         &self,
+        py: Python<'_>,
         palette: Option<&Bound<'_, PyAny>>,
         colors: Option<usize>,
         dither: Option<&str>,
@@ -312,43 +321,51 @@ impl Image {
             return Err(invalid("give a palette or a number of colors, not both"));
         }
         let palette = palette.map(palette_colours).transpose()?;
-        self.core()
-            .quantize(palette, colors, dither)
+        let core = self.core();
+        py.detach(|| core.quantize(palette, colors, dither))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
-    fn channel(&self, channel: &Bound<'_, PyAny>) -> PyResult<Self> {
+    fn channel(&self, py: Python<'_>, channel: &Bound<'_, PyAny>) -> PyResult<Self> {
         let selector = match channel.extract::<String>() {
             Ok(name) => ChannelSelector::Name(name),
             Err(_) => ChannelSelector::Index(channel.extract()?),
         };
-        self.core()
-            .channel(selector)
+        let core = self.core();
+        py.detach(|| core.channel(selector))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
     #[pyo3(signature = (background = None))]
-    fn flatten(&self, background: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+    fn flatten(&self, py: Python<'_>, background: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let background = background.map(colour_of).transpose()?;
-        self.core()
-            .flatten(background)
+        let core = self.core();
+        py.detach(|| core.flatten(background))
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
-    fn drop_alpha(&self) -> PyResult<Self> {
-        self.core()
-            .drop_alpha()
+    fn drop_alpha(&self, py: Python<'_>) -> PyResult<Self> {
+        let core = self.core();
+        py.detach(|| core.drop_alpha())
             .map(Self::from_core)
             .map_err(edit_error)
     }
 
     #[pyo3(signature = (other, position = (0, 0), *, mask = None))]
-    fn paste(&self, other: &Image, position: (i64, i64), mask: Option<&Image>) -> PyResult<Self> {
-        self.core()
-            .paste(other.core(), position, mask.map(Image::core))
+    fn paste(
+        &self,
+        py: Python<'_>,
+        other: &Image,
+        position: (i64, i64),
+        mask: Option<&Image>,
+    ) -> PyResult<Self> {
+        let core = self.core();
+        let other = other.core();
+        let mask = mask.map(Image::core);
+        py.detach(|| core.paste(other, position, mask))
             .map(Self::from_core)
             .map_err(edit_error)
     }
@@ -357,6 +374,7 @@ impl Image {
     #[allow(clippy::too_many_arguments)]
     fn embed(
         &self,
+        py: Python<'_>,
         x: i64,
         y: i64,
         width: u32,
@@ -365,8 +383,8 @@ impl Image {
         background: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let background = background.map(colour_of).transpose()?;
-        self.core()
-            .embed(x, y, width, height, extend, background)
+        let core = self.core();
+        py.detach(|| core.embed(x, y, width, height, extend, background))
             .map(Self::from_core)
             .map_err(edit_error)
     }

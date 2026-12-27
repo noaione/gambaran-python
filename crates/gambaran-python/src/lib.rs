@@ -490,8 +490,9 @@ impl Image {
         self.core().has_alpha()
     }
 
-    fn load(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
-        slf.core().load().map_err(error)?;
+    fn load<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<PyRef<'py, Self>> {
+        let core = slf.core();
+        py.detach(|| core.load()).map_err(error)?;
         Ok(slf)
     }
 
@@ -772,11 +773,6 @@ fn open(
 ) -> PyResult<Image> {
     let threads = thread_count(threads)?;
     let source = source_of(source)?;
-    // The readers wrap every failure with the path; keep a missing or unreadable
-    // file the OSError Python callers expect.
-    if let Source::Path(path) = &source {
-        std::fs::File::open(path)?;
-    }
     let options = OpenOptions {
         apply_orientation,
         threads,

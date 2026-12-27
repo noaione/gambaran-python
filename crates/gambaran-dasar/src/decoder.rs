@@ -156,7 +156,7 @@ impl Source {
     pub fn open_reader(&self) -> Result<InputReader> {
         match self {
             Self::Path(path) => {
-                let file = File::open(path).map_err(|error| image_error("open", path, error))?;
+                let file = File::open(path)?;
                 Ok(InputReader::File(BufReader::new(file)))
             }
             Self::Bytes { data, .. } => Ok(InputReader::Bytes(Cursor::new(Arc::clone(data)))),
