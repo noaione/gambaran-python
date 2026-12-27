@@ -1077,7 +1077,7 @@ fn sequence_header_payload(payload: &[u8]) -> Option<&[u8]> {
             at += consumed;
             size
         } else {
-            payload.len() - at
+            payload.len().checked_sub(at)?
         };
         let body = payload.get(at..at.checked_add(size)?)?;
         if kind == SEQUENCE_HEADER {
@@ -1090,10 +1090,12 @@ fn sequence_header_payload(payload: &[u8]) -> Option<&[u8]> {
 
 /// A little endian base 128 number, and how many bytes it took.
 fn leb128(data: &[u8]) -> Option<(usize, usize)> {
-    let mut value = 0usize;
-    for (index, byte) in data.iter().enumerate() {
-        value = (value << 7) | usize::from(byte & 0x7f);
+    // AV1 limits leb128() to eight bytes and values fitting in u32.
+    let mut value = 0u64;
+    for (index, byte) in data.iter().take(8).enumerate() {
+        value |= u64::from(byte & 0x7f) << (index * 7);
         if byte & 0x80 == 0 {
+            let value = usize::try_from(u32::try_from(value).ok()?).ok()?;
             return Some((value, index + 1));
         }
     }
@@ -2491,5 +2493,14 @@ mod tests {
             error.to_string().contains("the item holds no picture"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn leb128_and_obu_extension_bounds() {
+        assert_eq!(leb128(&[0x80, 0x01]), Some((128, 2)));
+        assert_eq!(leb128(&[0xe5, 0x8e, 0x26]), Some((624_485, 3)));
+        assert_eq!(leb128(&[0x80; 9]), None);
+        // Trailing OBU header with extension=1 and has_size=0 must not underflow.
+        assert_eq!(sequence_header_payload(&[0x04]), None);
     }
 }
