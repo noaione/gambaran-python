@@ -301,6 +301,16 @@ unsafe fn gray_to_rgb8(src: &[u8], dst: *mut u8) {
             at += 16;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: feature checked above; caller guarantees buffer sizes.
+            at = unsafe { x86::gray_to_rgb8_avx2(src, dst) };
+        } else if is_x86_feature_detected!("ssse3") {
+            // SAFETY: feature checked above; caller guarantees buffer sizes.
+            at = unsafe { x86::gray_to_rgb8_ssse3(src, dst) };
+        }
+    }
     for &value in &src[at..] {
         // SAFETY: caller guarantees `dst` has room for `src.len() * 3` bytes.
         unsafe {
@@ -328,6 +338,16 @@ unsafe fn gray_to_rgba8(src: &[u8], alpha: u8, dst: *mut u8) {
                 vst4q_u8(dst.add(at * 4), uint8x16x4_t(v, v, v, a));
             }
             at += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: feature checked above; caller guarantees buffer sizes.
+            at = unsafe { x86::gray_to_rgba8_avx2(src, alpha, dst) };
+        } else if is_x86_feature_detected!("ssse3") {
+            // SAFETY: feature checked above; caller guarantees buffer sizes.
+            at = unsafe { x86::gray_to_rgba8_ssse3(src, alpha, dst) };
         }
     }
     for &value in &src[at..] {
@@ -360,6 +380,16 @@ unsafe fn rgb_to_rgba8(src: &[u8], pixels: usize, alpha: u8, dst: *mut u8) {
             at += 16;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: feature checked above; caller guarantees buffer sizes.
+            at = unsafe { x86::rgb_to_rgba8_avx2(src, pixels, alpha, dst) };
+        } else if is_x86_feature_detected!("ssse3") {
+            // SAFETY: feature checked above; caller guarantees buffer sizes.
+            at = unsafe { x86::rgb_to_rgba8_ssse3(src, pixels, alpha, dst) };
+        }
+    }
     while at < pixels {
         // SAFETY: caller guarantees `src` holds `pixels * 3` and `dst` holds `pixels * 4`.
         unsafe {
@@ -371,6 +401,181 @@ unsafe fn rgb_to_rgba8(src: &[u8], pixels: usize, alpha: u8, dst: *mut u8) {
             *out.add(3) = alpha;
         }
         at += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gray_to_rgb8_avx2(src: &[u8], dst: *mut u8) -> usize {
+        let m0 = _mm256_setr_epi8(
+            0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9,
+            9, 10, 10,
+        );
+        let m1 = _mm256_setr_epi8(
+            10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 15, 15, 0, 0, 0, 1, 1, 1, 2, 2,
+            2, 3, 3, 3, 4, 4, 4, 5,
+        );
+        let m2 = _mm256_setr_epi8(
+            5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 12, 13, 13,
+            13, 14, 14, 14, 15, 15, 15,
+        );
+        let mut at = 0usize;
+        while at + 32 <= src.len() {
+            // SAFETY: caller guarantees `dst` holds `src.len() * 3` bytes.
+            unsafe {
+                let v = _mm256_loadu_si256(src.as_ptr().add(at).cast());
+                let lo = _mm256_permute2x128_si256(v, v, 0x00);
+                let hi = _mm256_permute2x128_si256(v, v, 0x11);
+                let out = dst.add(at * 3);
+                _mm256_storeu_si256(out.cast(), _mm256_shuffle_epi8(lo, m0));
+                _mm256_storeu_si256(out.add(32).cast(), _mm256_shuffle_epi8(v, m1));
+                _mm256_storeu_si256(out.add(64).cast(), _mm256_shuffle_epi8(hi, m2));
+            }
+            at += 32;
+        }
+        at
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn gray_to_rgba8_avx2(src: &[u8], alpha: u8, dst: *mut u8) -> usize {
+        let m0 = _mm256_setr_epi8(
+            0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1, 4, 4, 4, -1, 5, 5, 5, -1, 6, 6, 6,
+            -1, 7, 7, 7, -1,
+        );
+        let m1 = _mm256_setr_epi8(
+            8, 8, 8, -1, 9, 9, 9, -1, 10, 10, 10, -1, 11, 11, 11, -1, 12, 12, 12, -1, 13, 13, 13,
+            -1, 14, 14, 14, -1, 15, 15, 15, -1,
+        );
+        let a_mask = _mm256_set1_epi32((u32::from(alpha) << 24) as i32);
+        let mut at = 0usize;
+        while at + 16 <= src.len() {
+            // SAFETY: caller guarantees `dst` holds `src.len() * 4` bytes.
+            unsafe {
+                let lo = _mm_loadu_si128(src.as_ptr().add(at).cast());
+                let v = _mm256_broadcastsi128_si256(lo);
+                let out = dst.add(at * 4);
+                _mm256_storeu_si256(
+                    out.cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(v, m0), a_mask),
+                );
+                _mm256_storeu_si256(
+                    out.add(32).cast(),
+                    _mm256_or_si256(_mm256_shuffle_epi8(v, m1), a_mask),
+                );
+            }
+            at += 16;
+        }
+        at
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn rgb_to_rgba8_avx2(
+        src: &[u8],
+        pixels: usize,
+        alpha: u8,
+        dst: *mut u8,
+    ) -> usize {
+        let perm = _mm256_setr_epi32(0, 1, 2, 3, 3, 4, 5, 6);
+        let m = _mm256_setr_epi8(
+            0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1, 0, 1, 2, -1, 3, 4, 5, -1, 6, 7,
+            8, -1, 9, 10, 11, -1,
+        );
+        let a_mask = _mm256_set1_epi32((u32::from(alpha) << 24) as i32);
+        let mut at = 0usize;
+        // Stop 3 pixels early so the 32-byte load never reads past `pixels * 3`.
+        while at + 11 <= pixels {
+            // SAFETY: `at + 11 <= pixels` leaves 33 bytes in `src`, and `dst` holds `pixels * 4`.
+            unsafe {
+                let v = _mm256_loadu_si256(src.as_ptr().add(at * 3).cast());
+                let p = _mm256_permutevar8x32_epi32(v, perm);
+                let out = _mm256_or_si256(_mm256_shuffle_epi8(p, m), a_mask);
+                _mm256_storeu_si256(dst.add(at * 4).cast(), out);
+            }
+            at += 8;
+        }
+        at
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn gray_to_rgb8_ssse3(src: &[u8], dst: *mut u8) -> usize {
+        let m0 = _mm_setr_epi8(0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5);
+        let m1 = _mm_setr_epi8(5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10);
+        let m2 = _mm_setr_epi8(
+            10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 15, 15,
+        );
+        let mut at = 0usize;
+        while at + 16 <= src.len() {
+            // SAFETY: caller guarantees `dst` holds `src.len() * 3` bytes.
+            unsafe {
+                let v = _mm_loadu_si128(src.as_ptr().add(at).cast());
+                let out = dst.add(at * 3);
+                _mm_storeu_si128(out.cast(), _mm_shuffle_epi8(v, m0));
+                _mm_storeu_si128(out.add(16).cast(), _mm_shuffle_epi8(v, m1));
+                _mm_storeu_si128(out.add(32).cast(), _mm_shuffle_epi8(v, m2));
+            }
+            at += 16;
+        }
+        at
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn gray_to_rgba8_ssse3(src: &[u8], alpha: u8, dst: *mut u8) -> usize {
+        let m0 = _mm_setr_epi8(0, 0, 0, -1, 1, 1, 1, -1, 2, 2, 2, -1, 3, 3, 3, -1);
+        let m1 = _mm_setr_epi8(4, 4, 4, -1, 5, 5, 5, -1, 6, 6, 6, -1, 7, 7, 7, -1);
+        let m2 = _mm_setr_epi8(8, 8, 8, -1, 9, 9, 9, -1, 10, 10, 10, -1, 11, 11, 11, -1);
+        let m3 = _mm_setr_epi8(
+            12, 12, 12, -1, 13, 13, 13, -1, 14, 14, 14, -1, 15, 15, 15, -1,
+        );
+        let a_mask = _mm_set1_epi32((u32::from(alpha) << 24) as i32);
+        let mut at = 0usize;
+        while at + 16 <= src.len() {
+            // SAFETY: caller guarantees `dst` holds `src.len() * 4` bytes.
+            unsafe {
+                let v = _mm_loadu_si128(src.as_ptr().add(at).cast());
+                let out = dst.add(at * 4);
+                _mm_storeu_si128(out.cast(), _mm_or_si128(_mm_shuffle_epi8(v, m0), a_mask));
+                _mm_storeu_si128(
+                    out.add(16).cast(),
+                    _mm_or_si128(_mm_shuffle_epi8(v, m1), a_mask),
+                );
+                _mm_storeu_si128(
+                    out.add(32).cast(),
+                    _mm_or_si128(_mm_shuffle_epi8(v, m2), a_mask),
+                );
+                _mm_storeu_si128(
+                    out.add(48).cast(),
+                    _mm_or_si128(_mm_shuffle_epi8(v, m3), a_mask),
+                );
+            }
+            at += 16;
+        }
+        at
+    }
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn rgb_to_rgba8_ssse3(
+        src: &[u8],
+        pixels: usize,
+        alpha: u8,
+        dst: *mut u8,
+    ) -> usize {
+        let m = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+        let a_mask = _mm_set1_epi32((u32::from(alpha) << 24) as i32);
+        let mut at = 0usize;
+        // Stop 2 pixels early so the 16-byte load never reads past `pixels * 3`.
+        while at + 6 <= pixels {
+            // SAFETY: `at + 6 <= pixels` gives 18 bytes remaining in `src`, and `dst` holds `pixels * 4`.
+            unsafe {
+                let v = _mm_loadu_si128(src.as_ptr().add(at * 3).cast());
+                let out = _mm_or_si128(_mm_shuffle_epi8(v, m), a_mask);
+                _mm_storeu_si128(dst.add(at * 4).cast(), out);
+            }
+            at += 4;
+        }
+        at
     }
 }
 
@@ -1334,5 +1539,76 @@ mod tests {
         let out = shuffle(&uint32, &[0, 0, 0]).unwrap();
         assert_eq!(out.sample(), SampleType::Integer);
         assert_eq!(out.bit_depth, 32);
+    }
+
+    #[test]
+    fn fast_shuffle_matches_scalar_across_lengths() {
+        for pixels in 0..=65usize {
+            let gray: Vec<u8> = (0..pixels).map(|i| (i * 37 + 11) as u8).collect();
+            let rgb: Vec<u8> = (0..pixels * 3).map(|i| (i * 29 + 3) as u8).collect();
+
+            let mut got = vec![0u8; pixels * 3];
+            unsafe { gray_to_rgb8(&gray, got.as_mut_ptr()) };
+            let want: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
+            assert_eq!(got, want, "gray_to_rgb8 len={pixels}");
+
+            let mut got = vec![0u8; pixels * 4];
+            unsafe { gray_to_rgba8(&gray, 0xAB, got.as_mut_ptr()) };
+            let want: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v, 0xAB]).collect();
+            assert_eq!(got, want, "gray_to_rgba8 len={pixels}");
+
+            let mut got = vec![0u8; pixels * 4];
+            unsafe { rgb_to_rgba8(&rgb, pixels, 0xCD, got.as_mut_ptr()) };
+            let want: Vec<u8> = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 0xCD])
+                .collect();
+            assert_eq!(got, want, "rgb_to_rgba8 len={pixels}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_shuffle_kernels_match_scalar() {
+        for pixels in 0..=65usize {
+            let gray: Vec<u8> = (0..pixels).map(|i| (i * 37 + 11) as u8).collect();
+            let rgb: Vec<u8> = (0..pixels * 3).map(|i| (i * 29 + 3) as u8).collect();
+            let want_rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
+            let want_gra: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v, 0xAB]).collect();
+            let want_rgba: Vec<u8> = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 0xCD])
+                .collect();
+            if is_x86_feature_detected!("ssse3") {
+                let mut got = want_rgb.clone();
+                let done = unsafe { x86::gray_to_rgb8_ssse3(&gray, got.as_mut_ptr()) };
+                assert_eq!(&got[..done * 3], &want_rgb[..done * 3]);
+
+                let mut got = want_gra.clone();
+                let done = unsafe { x86::gray_to_rgba8_ssse3(&gray, 0xAB, got.as_mut_ptr()) };
+                assert_eq!(&got[..done * 4], &want_gra[..done * 4]);
+
+                let mut got = want_rgba.clone();
+                let done = unsafe { x86::rgb_to_rgba8_ssse3(&rgb, pixels, 0xCD, got.as_mut_ptr()) };
+                assert_eq!(&got[..done * 4], &want_rgba[..done * 4]);
+            }
+            if is_x86_feature_detected!("avx2") {
+                let mut got = want_rgb.clone();
+                let done = unsafe { x86::gray_to_rgb8_avx2(&gray, got.as_mut_ptr()) };
+                assert_eq!(&got[..done * 3], &want_rgb[..done * 3]);
+
+                let mut got = want_gra.clone();
+                let done = unsafe { x86::gray_to_rgba8_avx2(&gray, 0xAB, got.as_mut_ptr()) };
+                assert_eq!(&got[..done * 4], &want_gra[..done * 4]);
+
+                let mut got = want_rgba.clone();
+                let done = unsafe { x86::rgb_to_rgba8_avx2(&rgb, pixels, 0xCD, got.as_mut_ptr()) };
+                assert_eq!(&got[..done * 4], &want_rgba[..done * 4]);
+            }
+        }
     }
 }
