@@ -970,24 +970,36 @@ fn decode_sycc_rgb(
         .map_or(0, |component| component.precision);
     let ceiling = (1_u32 << depth) - 1;
     let normalizer = ceiling as f32;
+    let inv_normalizer = 1.0 / normalizer;
     let wide = is_wide(color_type);
     let samples = width.saturating_mul(height);
+    let (Some(y_plane), Some(cb_plane), Some(cr_plane)) = (
+        components[0].samples().get(..samples),
+        components[1].samples().get(..samples),
+        components[2].samples().get(..samples),
+    ) else {
+        return Err(image_error(
+            "decode",
+            path,
+            "the decoder returned fewer samples than the header states",
+        ));
+    };
     let mut buffer =
         Vec::with_capacity(
             samples
                 .saturating_mul(3)
                 .saturating_mul(if wide { 2 } else { 1 }),
         );
-    for pixel in 0..samples {
+    for ((&lv, &cbv), &crv) in y_plane.iter().zip(cb_plane).zip(cr_plane) {
         // Every component is decoded at the picture's own size, with a subsampled
         // sample repeated over the block it covers, so the conversion reads the
         // picture's pixel in each plane and upsamples nothing itself.
-        let luma = normalized(&components[0], pixel, normalizer, path)?;
-        let cb = normalized(&components[1], pixel, normalizer, path)?;
-        let cr = normalized(&components[2], pixel, normalizer, path)?;
-        let r = luma + 1.402 * (cr - 0.5);
-        let g = luma - 0.344_136 * (cb - 0.5) - 0.714_136 * (cr - 0.5);
-        let b = luma + 1.772 * (cb - 0.5);
+        let luma = lv.clamp(0.0, normalizer) * inv_normalizer;
+        let cb = cbv.clamp(0.0, normalizer) * inv_normalizer - 0.5;
+        let cr = crv.clamp(0.0, normalizer) * inv_normalizer - 0.5;
+        let r = luma + 1.402 * cr;
+        let g = luma - 0.344_136 * cb - 0.714_136 * cr;
+        let b = luma + 1.772 * cb;
         for value in [r, g, b] {
             let value = (value.clamp(0.0, 1.0) * normalizer).round() as u32;
             let word = if wide {
@@ -999,23 +1011,6 @@ fn decode_sycc_rgb(
         }
     }
     Ok(Pixels::Interleaved { color_type, buffer })
-}
-
-/// One component's sample at `index`, normalized to `[0, 1]`.
-fn normalized(
-    component: &ComponentData,
-    index: usize,
-    normalizer: f32,
-    path: &Path,
-) -> Result<f32> {
-    let Some(&sample) = component.samples().get(index) else {
-        return Err(image_error(
-            "decode",
-            path,
-            "the decoder returned fewer samples than the header states",
-        ));
-    };
-    Ok(sample.clamp(0.0, normalizer) / normalizer)
 }
 
 fn decode_yuv(
