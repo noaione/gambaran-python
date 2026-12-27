@@ -115,14 +115,17 @@ fn entries(data: &[u8]) -> Result<Vec<Entry<'_>>> {
         let kind = [data[at], data[at + 1], data[at + 2], data[at + 3]];
         let length =
             u32::from_be_bytes([data[at + 4], data[at + 5], data[at + 6], data[at + 7]]) as usize;
-        if length < ELEMENT || at + length > end {
+        let Some(element_end) = at.checked_add(length) else {
+            break;
+        };
+        if length < ELEMENT || element_end > end {
             break;
         }
         found.push(Entry {
             kind,
-            payload: &data[at + ELEMENT..at + length],
+            payload: &data[at + ELEMENT..element_end],
         });
-        at += length;
+        at = element_end;
     }
     Ok(found)
 }

@@ -122,6 +122,9 @@ fn property(xmp: &str, name: &str) -> Option<[f32; 3]> {
     let values: Vec<&str> = if let Some(attribute) = after.trim_start().strip_prefix('=') {
         let quoted = attribute.trim_start();
         let quote = quoted.chars().next()?;
+        if !matches!(quote, '"' | '\'') {
+            return None;
+        }
         vec![quoted[1..].split(quote).next()?]
     } else {
         let element = after.split(&format!("</{key}>")).next()?;

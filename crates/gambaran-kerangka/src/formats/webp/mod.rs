@@ -851,7 +851,10 @@ impl Still {
                 // this before it reads it.
                 let (plane_width, plane_height) =
                     self.format.plane_dimensions(plane % 3, width, height);
-                planes.push(vec![0; plane_width * plane_height]);
+                let size = plane_width
+                    .checked_mul(plane_height)
+                    .ok_or_else(|| ImgSeqError::new("image plane is too large"))?;
+                planes.push(vec![0; size]);
             }
             return Ok(Buffers::Planes(planes));
         }

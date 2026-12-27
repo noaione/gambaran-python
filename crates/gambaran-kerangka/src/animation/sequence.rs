@@ -263,7 +263,7 @@ fn fill_structure(file: &mut InputReader, data: &mut [u8], path: &Path) -> Resul
             0 => (8u64, end - at),
             size => (8u64, u64::from(size)),
         };
-        if size < header_size || at + size > end {
+        if size < header_size || at.checked_add(size).is_none_or(|box_end| box_end > end) {
             break;
         }
         let header_size = usize::try_from(header_size).unwrap_or(0);

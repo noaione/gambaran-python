@@ -250,10 +250,30 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
             "the jpeg-ls changed after probing",
         ));
     }
-    let pixels = decoded.width as usize * decoded.height as usize;
-    let mut buffer = Vec::with_capacity(
-        pixels * decoded.components as usize * (if decoded.bits_per_sample <= 8 { 1 } else { 2 }),
-    );
+    if decoded.bits_per_sample == 0 {
+        return Err(image_error(
+            "decode",
+            label,
+            "the jpeg-ls reports zero bits per sample",
+        ));
+    }
+    let pixels = (decoded.width as usize)
+        .checked_mul(decoded.height as usize)
+        .ok_or_else(|| image_error("decode", label, "the jpeg-ls is too large"))?;
+    let needed = pixels
+        .checked_mul(decoded.components as usize)
+        .ok_or_else(|| image_error("decode", label, "the jpeg-ls is too large"))?;
+    if decoded.samples.len() < needed {
+        return Err(image_error(
+            "decode",
+            label,
+            "the jpeg-ls decoded fewer samples than it stated",
+        ));
+    }
+    let byte_len = needed
+        .checked_mul(if decoded.bits_per_sample <= 8 { 1 } else { 2 })
+        .ok_or_else(|| image_error("decode", label, "the jpeg-ls is too large"))?;
+    let mut buffer = Vec::with_capacity(byte_len);
     if decoded.bits_per_sample <= 8 {
         let max = (1u16 << decoded.bits_per_sample) - 1;
         for index in 0..pixels {

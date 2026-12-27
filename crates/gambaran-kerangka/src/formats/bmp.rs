@@ -348,7 +348,7 @@ pub fn header(data: &[u8], start: usize, file_header: bool) -> Result<Header> {
     if width <= 0 || stored_height == 0 {
         return Err(ImgSeqError::new("the header states no pixels"));
     }
-    if width > MAX_SIDE || stored_height.abs() > MAX_SIDE {
+    if width > MAX_SIDE || stored_height.unsigned_abs() > MAX_SIDE as u32 {
         return Err(ImgSeqError::new(
             "the header states a size no decoder accepts",
         ));
@@ -493,10 +493,12 @@ pub fn header(data: &[u8], start: usize, file_header: bool) -> Result<Header> {
 
     // A palette follows the header, and any masks stored after it.
     let palette_start = match image_type {
-        ImageType::Bitfields16 | ImageType::Bitfields32 if header_size < V4_HEADER => {
-            offset + INFO_HEADER as usize + 12
-        }
-        _ => offset + header_size as usize,
+        ImageType::Bitfields16 | ImageType::Bitfields32 if header_size < V4_HEADER => offset
+            .checked_add(INFO_HEADER as usize + 12)
+            .ok_or_else(truncated)?,
+        _ => offset
+            .checked_add(header_size as usize)
+            .ok_or_else(truncated)?,
     };
     let mut palette = Vec::new();
     if matches!(
@@ -615,6 +617,9 @@ pub(crate) fn header_ico(data: &[u8], start: usize) -> Result<Header> {
         )));
     }
     header.height /= 2;
+    if header.height == 0 {
+        return Err(ImgSeqError::new("the header states no pixels"));
+    }
     // A thirty-two bit payload carries its own alpha; the narrower ones get
     // theirs, if any, from the AND mask, which the icon reader applies itself.
     header.has_alpha = matches!(header.image_type, ImageType::Rgb32 | ImageType::Bitfields32);
@@ -884,14 +889,16 @@ pub fn pixels(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
             let needed = row_bytes
                 .checked_mul(height)
                 .ok_or_else(|| ImgSeqError::new("the bitmap is too large"))?;
-            let body = data
-                .get(header.data_offset..header.data_offset + needed)
-                .ok_or_else(|| {
-                    ImgSeqError::new(format!(
-                        "the file holds {} bytes of pixels where the header states {needed}",
-                        data.len().saturating_sub(header.data_offset)
-                    ))
-                })?;
+            let end = header
+                .data_offset
+                .checked_add(needed)
+                .ok_or_else(|| ImgSeqError::new("the bitmap is too large"))?;
+            let body = data.get(header.data_offset..end).ok_or_else(|| {
+                ImgSeqError::new(format!(
+                    "the file holds {} bytes of pixels where the header states {needed}",
+                    data.len().saturating_sub(header.data_offset)
+                ))
+            })?;
             for row in 0..height {
                 let source = &body[row * row_bytes..(row + 1) * row_bytes];
                 let target_row = if header.top_down {
@@ -954,14 +961,16 @@ pub(crate) fn palette_pixels(header: &Header, data: &[u8]) -> Result<(Palette, V
             let needed = row_bytes
                 .checked_mul(height)
                 .ok_or_else(|| ImgSeqError::new("the bitmap is too large"))?;
-            let body = data
-                .get(header.data_offset..header.data_offset + needed)
-                .ok_or_else(|| {
-                    ImgSeqError::new(format!(
-                        "the file holds {} bytes of pixels where the header states {needed}",
-                        data.len().saturating_sub(header.data_offset)
-                    ))
-                })?;
+            let end = header
+                .data_offset
+                .checked_add(needed)
+                .ok_or_else(|| ImgSeqError::new("the bitmap is too large"))?;
+            let body = data.get(header.data_offset..end).ok_or_else(|| {
+                ImgSeqError::new(format!(
+                    "the file holds {} bytes of pixels where the header states {needed}",
+                    data.len().saturating_sub(header.data_offset)
+                ))
+            })?;
             for row in 0..height {
                 let source = &body[row * row_bytes..(row + 1) * row_bytes];
                 let target_row = if header.top_down {
@@ -1108,14 +1117,14 @@ fn rle_walk(
     // cursor counts rows from the bottom in that case.
     let mut stored_row = 0usize;
     let mut place = |x: usize, row: usize, index: usize| {
+        if x >= width || row >= height {
+            return;
+        }
         let target_row = if header.top_down {
             row
         } else {
             height - 1 - row
         };
-        if x >= width || target_row >= height {
-            return;
-        }
         place_pixel(x, target_row, index);
     };
 

@@ -531,7 +531,10 @@ impl FaxDecoder {
                 _ => return Err(RowError::EndOfData),
             };
             reader.position += length;
-            let change = (self.above[above] + offset).saturating_sub(3).min(width);
+            let change = self.above[above]
+                .saturating_add(offset)
+                .saturating_sub(3)
+                .min(width);
             if change < position {
                 return Err(RowError::Corrupt);
             }

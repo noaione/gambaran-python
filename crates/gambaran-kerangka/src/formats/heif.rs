@@ -126,12 +126,14 @@ fn aperture(clap: Option<CleanAperture>, width: u32, height: u32) -> Option<(u32
         return Some((0, 0, width, height));
     };
     let origin = |coded: u32, shown: u32, numerator: i32, denominator: u32| {
-        let denominator = i64::from(denominator);
-        let twice = i64::from(numerator) * 2 + (i64::from(coded) - i64::from(shown)) * denominator;
-        if denominator == 0 || twice % (2 * denominator) != 0 {
+        let denominator = i128::from(denominator);
+        let divisor = 2 * denominator;
+        let twice =
+            i128::from(numerator) * 2 + (i128::from(coded) - i128::from(shown)) * denominator;
+        if denominator == 0 || twice % divisor != 0 {
             return None;
         }
-        let at = u32::try_from(twice / (2 * denominator)).ok()?;
+        let at = u32::try_from(twice / divisor).ok()?;
         (at.checked_add(shown)? <= coded).then_some(at)
     };
     let (shown_width, shown_height) = (clap.width_pixels()?, clap.height_pixels()?);

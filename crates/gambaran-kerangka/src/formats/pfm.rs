@@ -219,8 +219,11 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         .checked_mul(header.height as usize)
         .ok_or_else(|| ImgSeqError::new("the pfm is larger than this platform can hold"))?;
     let offset = cursor.position() as usize;
+    let end = offset
+        .checked_add(total)
+        .ok_or_else(|| ImgSeqError::new("the pfm is larger than this platform can hold"))?;
     let raster = data
-        .get(offset..offset + total)
+        .get(offset..end)
         .ok_or_else(|| image_error("decode", label, "the pfm raster is cut short"))?;
 
     let mut buffer = Vec::with_capacity(total);

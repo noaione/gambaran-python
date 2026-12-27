@@ -551,7 +551,7 @@ fn parse(data: &[u8], path: &Path) -> Result<Option<Animation>> {
     // states fewer bytes than it holds is read only as far as it claims. A file
     // that claims more is truncated rather than read past its own end.
     let riff_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    let end = (riff_size + 8).min(data.len());
+    let end = riff_size.saturating_add(8).min(data.len());
     if end < 12 {
         return Err(bad("states a size too small to hold a header"));
     }
@@ -594,6 +594,9 @@ fn parse(data: &[u8], path: &Path) -> Result<Option<Animation>> {
             }
             b"ANMF" => {
                 let frame = Frame::of(data, payload, &bad)?;
+                if frame.width > MAX_SIDE || frame.height > MAX_SIDE {
+                    return Err(bad("states a frame larger than this reader accepts"));
+                }
                 frames.push(frame);
             }
             _ => {}

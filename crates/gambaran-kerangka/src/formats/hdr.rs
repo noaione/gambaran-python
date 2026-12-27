@@ -394,9 +394,16 @@ fn raster(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
     let (out_width, out_height) = (out_width as usize, out_height as usize);
     let mut cursor = header.data_offset;
 
-    let mut out = vec![0u8; out_width * out_height * 12];
+    let out_len = out_width
+        .checked_mul(out_height)
+        .and_then(|n| n.checked_mul(12))
+        .ok_or_else(|| ImgSeqError::new("the picture is too large"))?;
+    let line_len = stored_width
+        .checked_mul(4)
+        .ok_or_else(|| ImgSeqError::new("the picture is too large"))?;
+    let mut out = vec![0u8; out_len];
     let mut line = vec![[0u8; 4]; stored_width];
-    let mut planes = vec![0u8; stored_width * 4];
+    let mut planes = vec![0u8; line_len];
     for stored_row in 0..stored_height {
         scanline(data, &mut cursor, stored_width, &mut line, &mut planes)?;
         let row = if layout.flip_rows {
