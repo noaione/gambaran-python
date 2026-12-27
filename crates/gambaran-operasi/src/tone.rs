@@ -389,7 +389,13 @@ pub fn map(
         ));
     }
     if raster.height == 0 || raster.width == 0 {
-        return Ok(raster_of(raster.width, raster.height, channels, 32, Vec::new()));
+        return Ok(raster_of(
+            raster.width,
+            raster.height,
+            channels,
+            32,
+            Vec::new(),
+        ));
     }
     let share = (raster.height as usize).div_ceil(threads.clamp(1, raster.height as usize));
     std::thread::scope(|scope| {
