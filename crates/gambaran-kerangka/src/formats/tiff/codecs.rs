@@ -138,20 +138,18 @@ impl DecompressState {
 
 /// Inflates a zlib-wrapped or raw deflate chunk directly into `dest`.
 ///
-/// The zlib header is skipped so the decoder runs on raw deflate without
-/// Adler-32 checksum overhead, matching `zune-tiff`.
+/// Zlib-wrapped chunks are passed whole to `zune-inflate`'s zlib decoder
+/// without Adler-32 verification (matching `zune-tiff`'s default and our PNG
+/// decoder); raw deflate chunks fall back to the raw decoder.
 fn inflate_into(data: &[u8], dest: &mut [u8]) -> io::Result<usize> {
-    let raw = match data {
-        [a, b, rest @ ..]
-            if a & 0x0f == 8 && (u16::from(*a) << 8 | u16::from(*b)).is_multiple_of(31) =>
-        {
-            rest
+    let mut decoder = match data {
+        [a, b, ..] if a & 0x0f == 8 && (u16::from(*a) << 8 | u16::from(*b)).is_multiple_of(31) => {
+            zune_inflate::StreamingDecoder::new_zlib(false)
         }
-        _ => data,
+        _ => zune_inflate::StreamingDecoder::new(),
     };
-    let mut decoder = zune_inflate::StreamingDecoder::new();
     decoder.set_limit(dest.len());
-    let status = decoder.decode_chunk(raw, true, dest);
+    let status = decoder.decode_chunk(data, true, dest);
     let written = decoder.current_dest_offset().min(dest.len());
     match status {
         zune_inflate::DecodeStatus::Finished => Ok(written),
