@@ -599,16 +599,21 @@ fn raster(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
         let full_bytes = width / 8;
         let rem = width % 8;
         for (src_row, dst_row) in packed.chunks_exact(line).zip(out.chunks_exact_mut(width)) {
-            for (&byte, dst) in src_row[..full_bytes].iter().zip(dst_row.chunks_exact_mut(8)) {
+            for (&byte, dst) in src_row[..full_bytes]
+                .iter()
+                .zip(dst_row.as_chunks_mut::<8>().0)
+            {
                 let inv = !byte;
-                dst[0] = (inv >> 7) & 1;
-                dst[1] = (inv >> 6) & 1;
-                dst[2] = (inv >> 5) & 1;
-                dst[3] = (inv >> 4) & 1;
-                dst[4] = (inv >> 3) & 1;
-                dst[5] = (inv >> 2) & 1;
-                dst[6] = (inv >> 1) & 1;
-                dst[7] = inv & 1;
+                *dst = [
+                    (inv >> 7) & 1,
+                    (inv >> 6) & 1,
+                    (inv >> 5) & 1,
+                    (inv >> 4) & 1,
+                    (inv >> 3) & 1,
+                    (inv >> 2) & 1,
+                    (inv >> 1) & 1,
+                    inv & 1,
+                ];
             }
             if rem > 0 {
                 let inv = !src_row[full_bytes];
