@@ -265,16 +265,22 @@ fn horizontal<S: Stage>(
         taps.iter().map(|(_, weights)| weights.len()).sum::<usize>() >= PLANAR_FROM * taps.len();
     let mut out = vec![S::Out::default(); row * rows + PAD];
     fill_blocks(&mut out[..row * rows], row, threads, |first, block| {
-        // The line taken apart, for each thread to reuse.
-        let mut three = [(); 3].map(|()| vec![S::In::ZERO; width]);
-        let mut four = [(); 4].map(|()| vec![S::In::ZERO; width]);
+        // The line taken apart, allocated only when this thread uses a planar path.
+        let mut three =
+            (channels == 3 && planar).then(|| [(); 3].map(|()| vec![S::In::ZERO; width]));
+        let mut four = (channels != 1 && channels != 3 && planar)
+            .then(|| [(); 4].map(|()| vec![S::In::ZERO; width]));
         for (y, line) in block.chunks_exact_mut(row).enumerate() {
             let from = line_of(src, first + y, stride);
             match (channels, planar) {
                 (1, _) => across_gray::<S>(&from, line, taps),
-                (3, true) => across_planes::<S, 3>(&from[..stride], line, taps, &mut three),
+                (3, true) => {
+                    across_planes::<S, 3>(&from[..stride], line, taps, three.as_mut().unwrap())
+                }
                 (3, false) => across_pixels::<S, 3, 4>(&from, line, taps),
-                (_, true) => across_planes::<S, 4>(&from[..stride], line, taps, &mut four),
+                (_, true) => {
+                    across_planes::<S, 4>(&from[..stride], line, taps, four.as_mut().unwrap())
+                }
                 (_, false) => across_pixels::<S, 4, 4>(&from, line, taps),
             }
         }

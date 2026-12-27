@@ -453,18 +453,18 @@ impl Lines<'_> {
         }
     }
 
-    fn load(&self, y: usize, line: &mut [f32]) {
+    fn load(&self, y: usize, line: &mut [f32], scratch: &mut Vec<f32>) {
         let (raster, stride) = (
             self.raster,
             self.row() * sample_bytes(self.raster.bit_depth),
         );
         let bytes = &raster.data[y * stride..][..stride];
         match &self.light {
-            Some(light) => light.load(bytes, line, raster, self.alpha),
+            Some(light) => light.load(bytes, line, raster, self.alpha, scratch),
             None => {
-                let mut values = Vec::with_capacity(line.len());
-                load_into(bytes, raster.bit_depth, raster.sample(), &mut values);
-                line.copy_from_slice(&values);
+                scratch.clear();
+                load_into(bytes, raster.bit_depth, raster.sample(), scratch);
+                line.copy_from_slice(scratch);
             }
         }
     }
@@ -560,13 +560,14 @@ fn separable_lines(
         let mut line = vec![0.0f32; row + PAD];
         let mut out = vec![0.0f32; out_row + PAD];
         let mut bytes = Vec::with_capacity(stride);
+        let mut scratch = Vec::with_capacity(row);
         let mut next = 0;
         for (target, (start, shares)) in block.chunks_exact_mut(stride).zip(&tall[first..]) {
             next = next.max(*start);
             while next < start + shares.len() {
                 let kept = &mut ring[next % held];
                 let loaded = if is_down_first { &mut *kept } else { &mut line };
-                lines.load(next, &mut loaded[..row]);
+                lines.load(next, &mut loaded[..row], &mut scratch);
                 if lines.alpha {
                     cover(&mut loaded[..row], channels, scale);
                 }
@@ -889,7 +890,14 @@ impl Light {
         }
     }
 
-    fn load(&self, bytes: &[u8], line: &mut [f32], raster: &Raster, alpha: bool) {
+    fn load(
+        &self,
+        bytes: &[u8],
+        line: &mut [f32],
+        raster: &Raster,
+        alpha: bool,
+        scratch: &mut Vec<f32>,
+    ) {
         if raster.bit_depth == 8 && !alpha {
             // Only black and white, as in a scan. They are 0 and 255, so adding 1
             // leaves nothing but the last bit, and that needs no table.
@@ -908,9 +916,9 @@ impl Light {
             return;
         }
         let top = top(raster.sample(), raster.bit_depth);
-        let mut stored = Vec::with_capacity(line.len());
-        load_into(bytes, raster.bit_depth, raster.sample(), &mut stored);
-        line.copy_from_slice(&stored);
+        scratch.clear();
+        load_into(bytes, raster.bit_depth, raster.sample(), scratch);
+        line.copy_from_slice(scratch);
         let colour = raster.channels - usize::from(alpha);
         for pixel in line.chunks_exact_mut(raster.channels) {
             for value in &mut pixel[..colour] {
@@ -980,8 +988,12 @@ fn linear(
     };
     // pic-scale only takes a whole picture.
     let mut light = vec![0.0f32; lines.row() * raster.height as usize];
-    fill_lines(&mut light, lines.row(), threads, |y, line| {
-        lines.load(y, line);
+    let row_len = lines.row();
+    fill_blocks(&mut light, row_len, threads, |first, block| {
+        let mut scratch = Vec::with_capacity(row_len);
+        for (y, line) in block.chunks_exact_mut(row_len).enumerate() {
+            lines.load(first + y, line, &mut scratch);
+        }
     });
     let from = (raster.width as usize, raster.height as usize);
     let size = (to.0 as usize, to.1 as usize);

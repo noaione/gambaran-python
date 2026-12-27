@@ -292,7 +292,11 @@ pub fn map(
     let width = raster.width as usize;
     let size = usize::from(raster.bit_depth.div_ceil(8));
     let row_bytes = width * channels * size;
-    let row = |from: &[u8], to: &mut [f32]| -> Result<()> {
+    let row = |from: &[u8],
+               to: &mut [f32],
+               asked: &mut Vec<f32>,
+               pixels: &mut Vec<(f32, [f32; 3])>|
+     -> Result<()> {
         let light = |n: usize| match &decode {
             Decode::Light => f32::from_ne_bytes(std::array::from_fn(|b| from[4 * n + b])).max(0.0),
             Decode::Table(table) => {
@@ -306,8 +310,8 @@ pub fn map(
         };
         // What the curve is asked about: the channels, or a neutral as light as
         // the pixel.
-        let mut asked = Vec::with_capacity(width * 3);
-        let mut pixels = Vec::with_capacity(width);
+        asked.clear();
+        pixels.clear();
         for x in 0..width {
             let mut rgb = [0, 1, 2].map(|c| light(x * channels + c));
             if hlg {
@@ -333,8 +337,8 @@ pub fn map(
             asked.extend_from_slice(&ask.map(|v| v / unit));
             pixels.push((gray, colour));
         }
-        mapper.tonemap_linearized_lane(&mut asked).map_err(failed)?;
-        for (x, (gray, colour)) in pixels.into_iter().enumerate() {
+        mapper.tonemap_linearized_lane(asked).map_err(failed)?;
+        for (x, &(gray, colour)) in pixels.iter().enumerate() {
             let answer = [asked[x * 3], asked[x * 3 + 1], asked[x * 3 + 2]];
             let rgb = match settings.space {
                 "jzazbz" => {
@@ -388,15 +392,6 @@ pub fn map(
             Vec::new(),
         ));
     }
-    if raster.height == 0 || raster.width == 0 {
-        return Ok(raster_of(
-            raster.width,
-            raster.height,
-            channels,
-            32,
-            Vec::new(),
-        ));
-    }
     let share = (raster.height as usize).div_ceil(threads.clamp(1, raster.height as usize));
     std::thread::scope(|scope| {
         let workers: Vec<_> = raster
@@ -406,9 +401,11 @@ pub fn map(
             .map(|(from, to)| {
                 let row = &row;
                 scope.spawn(move || {
+                    let mut asked = Vec::with_capacity(width * 3);
+                    let mut pixels = Vec::with_capacity(width);
                     from.chunks_exact(row_bytes)
                         .zip(to.chunks_exact_mut(width * channels))
-                        .try_for_each(|(from, to)| row(from, to))
+                        .try_for_each(|(from, to)| row(from, to, &mut asked, &mut pixels))
                 })
             })
             .collect();

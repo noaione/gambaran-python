@@ -68,39 +68,39 @@ pub fn median(raster: &Raster, size: usize, threads: usize) -> Result<Raster> {
     load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
     let mut out = vec![0.0f32; row * height];
     let margin = size / 2;
-    let filter = |y: usize, line: &mut [f32]| {
-        let rows: Vec<&[f32]> = (0..size)
-            .map(|offset| {
-                let from = (y + offset).saturating_sub(margin).min(height - 1);
-                &values[from * row..][..row]
-            })
-            .collect();
-        let column = |x: usize, offset: usize| (x + offset).saturating_sub(margin).min(width - 1);
-        let mut window = vec![0.0f32; size * size];
-        for (index, target) in line.iter_mut().enumerate() {
-            let (x, channel) = (index / channels, index % channels);
-            for (down, source) in rows.iter().enumerate() {
-                for across in 0..size {
-                    window[down * size + across] = source[column(x, across) * channels + channel];
-                }
-            }
-            *target = if let Ok(nine) = <[f32; 9]>::try_from(window.as_slice()) {
-                middle_of_nine(nine)
-            } else {
-                *window
-                    .select_nth_unstable_by(size * size / 2, f32::total_cmp)
-                    .1
-            };
-        }
-    };
+    let values = values.as_slice();
     let threads = threads.min(height).max(1);
     let share = height.div_ceil(threads);
     std::thread::scope(|scope| {
         for (block, lines) in out.chunks_mut(share * row).enumerate() {
-            let filter = &filter;
             scope.spawn(move || {
+                let mut rows = Vec::with_capacity(size);
+                let mut window = vec![0.0f32; size * size];
+                let column =
+                    |x: usize, offset: usize| (x + offset).saturating_sub(margin).min(width - 1);
                 for (index, line) in lines.chunks_exact_mut(row).enumerate() {
-                    filter(block * share + index, line);
+                    let y = block * share + index;
+                    rows.clear();
+                    for offset in 0..size {
+                        let from = (y + offset).saturating_sub(margin).min(height - 1);
+                        rows.push(&values[from * row..][..row]);
+                    }
+                    for (pixel_index, target) in line.iter_mut().enumerate() {
+                        let (x, channel) = (pixel_index / channels, pixel_index % channels);
+                        for (down, source) in rows.iter().enumerate() {
+                            for across in 0..size {
+                                window[down * size + across] =
+                                    source[column(x, across) * channels + channel];
+                            }
+                        }
+                        *target = if let Ok(nine) = <[f32; 9]>::try_from(&*window) {
+                            middle_of_nine(nine)
+                        } else {
+                            *window
+                                .select_nth_unstable_by(size * size / 2, f32::total_cmp)
+                                .1
+                        };
+                    }
                 }
             });
         }

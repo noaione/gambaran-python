@@ -238,7 +238,8 @@ pub fn paste(onto: &mut Raster, from: &Raster, x: i64, y: i64, mask: Option<&Ras
     let wide = (right - left) as usize;
     let depth = onto.bit_depth;
     let sample = onto.sample();
-    let (mut under, mut over, mut cover) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut under, mut over, mut cover, mut out) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for line in top..bottom {
         let at = (line as usize * onto.width as usize + left as usize) * pixel;
         let start = (line - y) as usize * from.width as usize + (left - x) as usize;
@@ -266,7 +267,7 @@ pub fn paste(onto: &mut Raster, from: &Raster, x: i64, y: i64, mask: Option<&Ras
             let share = (cover[index / channels] / full).clamp(0.0, 1.0);
             *value += (new - *value) * share;
         }
-        let mut out = Vec::with_capacity(target.len());
+        out.clear();
         store_into(depth, sample, under.iter().copied(), &mut out);
         target.copy_from_slice(&out);
     }
