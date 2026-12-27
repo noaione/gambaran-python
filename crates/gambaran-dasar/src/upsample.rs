@@ -174,16 +174,8 @@ pub fn upsample_plane(
     if bits <= 8 {
         return resample::<u8>(plane, from, to, bits, site);
     }
-    let words: Vec<u16> = plane
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|bytes| u16::from_ne_bytes(*bytes))
-        .collect();
-    resample::<u16>(&words, from, to, bits, site)
-        .iter()
-        .flat_map(|word| word.to_ne_bytes())
-        .collect()
+    let words = crate::convert::as_u16_cow(plane);
+    crate::convert::u16_to_bytes(&resample::<u16>(&words, from, to, bits, site))
 }
 
 #[cfg(test)]

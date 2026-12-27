@@ -380,16 +380,14 @@ impl Leg {
         Ok(match &self.executor {
             Executor::Byte(executor) => apply(executor.as_ref(), input, counts, width, threads)?,
             Executor::Word(executor) => {
-                let words: Vec<u16> = input
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_ne_bytes(*b))
-                    .collect();
-                apply(executor.as_ref(), &words, counts, width, threads)?
-                    .iter()
-                    .flat_map(|v| v.to_ne_bytes())
-                    .collect()
+                let words = gambaran_dasar::convert::as_u16_cow(input);
+                gambaran_dasar::convert::u16_to_bytes(&apply(
+                    executor.as_ref(),
+                    &words,
+                    counts,
+                    width,
+                    threads,
+                )?)
             }
             Executor::Float(_) => {
                 let mut floats = Vec::new();

@@ -44,13 +44,36 @@ pub fn matrix_of(cicp: Option<Cicp>) -> Result<(YuvRange, YuvStandardMatrix)> {
     Ok((range, matrix))
 }
 
-fn words(plane: &[u8]) -> Vec<u16> {
-    plane
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|bytes| u16::from_ne_bytes(*bytes))
-        .collect()
+/// Borrows `bytes` as native-endian `u16` samples when aligned, copying only otherwise.
+#[must_use]
+pub fn as_u16_cow(bytes: &[u8]) -> Cow<'_, [u16]> {
+    // SAFETY: `u16` has no invalid bit patterns.
+    let (prefix, aligned, suffix) = unsafe { bytes.align_to::<u16>() };
+    if prefix.is_empty() && suffix.is_empty() {
+        Cow::Borrowed(aligned)
+    } else {
+        Cow::Owned(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_ne_bytes(*b))
+                .collect(),
+        )
+    }
+}
+
+/// Copies native-endian `u16` samples into a tightly packed byte buffer.
+#[must_use]
+pub fn u16_to_bytes(words: &[u16]) -> Vec<u8> {
+    let byte_len = words.len() * 2;
+    let mut out = Vec::with_capacity(byte_len);
+    // SAFETY: `words` is valid for `byte_len` bytes and `out` has capacity `byte_len`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), out.as_mut_ptr(), byte_len);
+        out.set_len(byte_len);
+    }
+    out
 }
 
 /// Converts three tightly packed YUV planes into interleaved RGB of the same
@@ -140,15 +163,15 @@ pub fn yuv_to_rgb(
         return Ok(rgb);
     }
 
-    let full = |plane: &[u8]| {
-        let plane = words(plane);
+    let full = |plane| {
+        let plane = as_u16_cow(plane);
         if subsampled {
-            resample(&plane, from, (w, h), bits, site)
+            Cow::Owned(resample(&plane, from, (w, h), bits, site))
         } else {
             plane
         }
     };
-    let (y, u, v) = (words(y), full(u), full(v));
+    let (y, u, v) = (as_u16_cow(y), full(u), full(v));
     let image = YuvPlanarImage {
         y_plane: &y,
         y_stride: width,
@@ -170,7 +193,7 @@ pub fn yuv_to_rgb(
     };
     let mut rgb = vec![0u16; samples];
     convert(&image, &mut rgb, row, range, matrix).map_err(ImgSeqError::from_display)?;
-    Ok(rgb.iter().flat_map(|sample| sample.to_ne_bytes()).collect())
+    Ok(u16_to_bytes(&rgb))
 }
 
 #[cfg(test)]
@@ -203,7 +226,11 @@ mod tests {
         let planes = [p0.as_slice(), p1.as_slice(), p2.as_slice()];
         let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv444P10, 2, 2, None, (0.0, 0.5)).unwrap();
         // fixed point math is allowed to be one code off
-        assert!(words(&rgb).iter().all(|sample| sample.abs_diff(600) <= 1));
+        assert!(
+            as_u16_cow(&rgb)
+                .iter()
+                .all(|sample| sample.abs_diff(600) <= 1)
+        );
     }
 
     #[test]

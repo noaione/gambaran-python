@@ -711,13 +711,7 @@ fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Res
             }?
         }
         (2, SampleType::Integer) => {
-            let input: Vec<u16> = raster
-                .data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_ne_bytes(*b))
-                .collect();
+            let input = gambaran_dasar::convert::as_u16_cow(&raster.data);
             let bits = usize::from(depth);
             let out = match raster.channels {
                 1 => run(
@@ -749,7 +743,7 @@ fn packed(raster: &Raster, to: (u32, u32), alpha: bool, options: Options) -> Res
                     depth,
                 ),
             }?;
-            out.iter().flat_map(|v| v.to_ne_bytes()).collect()
+            gambaran_dasar::convert::u16_to_bytes(&out)
         }
         (_, _) => {
             let mut input = Vec::new();
