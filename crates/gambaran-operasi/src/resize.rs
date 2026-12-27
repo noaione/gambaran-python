@@ -13,8 +13,8 @@ use pic_scale::{
 
 use crate::{
     convert::{
-        Layout, Space, Target, convert, load_into, raster_of, raster_with, reserve, sample_bytes,
-        store_into, top,
+        Layout, Space, Target, convert, load_into, raster_with, reserve, sample_bytes, store_into,
+        top,
     },
     fixed,
     kernels::Filter,
@@ -801,7 +801,7 @@ impl Curve {
             Self::Srgb => ((v + 0.055) / 1.055).powf(2.4),
             Self::Pq => {
                 let (m1, m2, c1, c2, c3) = PQ;
-                let p = v.powf(1.0 / m2);
+                let p = v.clamp(0.0, 1.0).powf(1.0 / m2);
                 ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
             }
             Self::Hlg if v <= 0.5 => v * v / 3.0,
@@ -1010,7 +1010,14 @@ fn each_channel(raster: &Raster, to: (u32, u32), options: Options) -> Result<Ras
             .flat_map(|p| &p[channel * bytes..(channel + 1) * bytes])
             .copied()
             .collect();
-        let plane = raster_of(raster.width, raster.height, 1, raster.bit_depth, plane);
+        let plane = raster_with(
+            raster.width,
+            raster.height,
+            1,
+            raster.bit_depth,
+            raster.sample(),
+            plane,
+        );
         let resized = packed(&plane, to, false, options)?;
         for (target, sample) in data
             .chunks_exact_mut(pixel)
@@ -1019,11 +1026,12 @@ fn each_channel(raster: &Raster, to: (u32, u32), options: Options) -> Result<Ras
             target[channel * bytes..(channel + 1) * bytes].copy_from_slice(sample);
         }
     }
-    Ok(raster_of(
+    Ok(raster_with(
         to.0,
         to.1,
         raster.channels,
         raster.bit_depth,
+        raster.sample(),
         data,
     ))
 }
@@ -1149,6 +1157,7 @@ pub fn centre(raster: &Raster, size: (u32, u32)) -> Raster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::raster_of;
 
     #[test]
     fn every_curve_undoes_itself() {
@@ -1198,5 +1207,24 @@ mod tests {
         for (light, plain) in light.data.iter().zip(&plain.data) {
             assert!(*light > plain + 20, "{light} {plain}");
         }
+    }
+
+    #[test]
+    fn each_channel_preserves_sample_type_and_pq_decode_clamps() {
+        assert!(Curve::Pq.decode(1.5).is_finite());
+        assert!(Curve::Pq.decode(-0.5).is_finite());
+        let bytes: Vec<u8> = [1u32, 2, 3, 4, 5]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let raster = raster_with(1, 1, 5, 32, SampleType::Integer, bytes);
+        let options = Options {
+            kernel: Kernel::Scaler(ResamplingFunction::Nearest),
+            linear: false,
+            light: false,
+            threads: 1,
+        };
+        let out = each_channel(&raster, (1, 1), options).unwrap();
+        assert_eq!(out.sample(), SampleType::Integer);
     }
 }

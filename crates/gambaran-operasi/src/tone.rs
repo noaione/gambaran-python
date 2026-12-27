@@ -102,7 +102,7 @@ const PQ_M1: f32 = 0.159_301_76;
 const PQ_M2: f32 = 78.84375;
 
 fn pq_eotf(coded: f32, power: f32) -> f32 {
-    let p = coded.max(0.0).powf(1.0 / power);
+    let p = coded.clamp(0.0, 1.0).powf(1.0 / power);
     ((p - 0.835_937_5).max(0.0) / (18.851_563 - 18.6875 * p)).powf(1.0 / PQ_M1)
 }
 
@@ -158,7 +158,7 @@ mod jz {
     }
 
     pub fn to_xyz([j, a, b]: [f32; 3]) -> [f32; 3] {
-        let j = j + D0;
+        let j = (j + D0).max(0.0);
         let i = j / (1.0 + D - D * j);
         let lms = times(&FROM_IAB, [i, a, b]).map(|v| pq_eotf(v, P) * 10000.0);
         let [x, y, z] = times(&FROM_LMS, lms);
@@ -172,7 +172,7 @@ mod jz {
         let scale = |v: [f32; 3]| times(&LMS, v)[1];
         let [x, y, z] = white;
         let k = scale([B * x - (B - 1.0) * z, G * y - (G - 1.0) * x, z]);
-        let j = j + D0;
+        let j = (j + D0).max(0.0);
         pq_eotf(j / (1.0 + D - D * j), P) * 10000.0 / k
     }
 }
@@ -352,7 +352,13 @@ pub fn map(
             let moved = times(&gamut, rgb).map(|v| v.max(0.0));
             let over = moved.into_iter().fold(1.0, f32::max);
             for c in 0..3 {
-                to[x * channels + c] = moved[c] / over;
+                to[x * channels + c] = if over.is_finite() {
+                    moved[c] / over
+                } else if moved[c].is_finite() {
+                    0.0
+                } else {
+                    1.0
+                };
             }
             if channels == 4 {
                 let n = x * 4 + 3;
@@ -425,5 +431,14 @@ mod tests {
         }
         let gray = jz::gray_luminance(jz::of(D65.map(|v| v * 203.0))[0], D65);
         assert!((gray - 203.0).abs() < 0.5, "{gray}");
+    }
+
+    #[test]
+    fn out_of_range_pq_and_jzazbz_stay_finite() {
+        assert!(pq_eotf(1.2, PQ_M2).is_finite());
+        assert!(pq_eotf(-0.5, PQ_M2).is_finite());
+        let xyz = jz::to_xyz([-1.0, 2.0, -2.0]);
+        assert!(xyz.into_iter().all(f32::is_finite), "{xyz:?}");
+        assert!(jz::gray_luminance(-1.0, D65).is_finite());
     }
 }

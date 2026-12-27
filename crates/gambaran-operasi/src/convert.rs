@@ -325,11 +325,12 @@ pub(crate) fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
         2 => inputs!(2),
         _ => inputs!(4),
     }
-    Ok(raster_of(
+    Ok(raster_with(
         raster.width,
         raster.height,
         pick.len(),
         depth,
+        raster.sample(),
         data,
     ))
 }
@@ -1079,5 +1080,32 @@ mod tests {
         assert_eq!(inks[0].data[..4], [255, 127, 0, 0]);
         let (_, back) = convert(made, &[&inks[0]], None, to(Space::Rgb)).unwrap();
         assert_eq!(back[0].data, rgb.data);
+    }
+
+    #[test]
+    fn shuffle_preserves_sample_type() {
+        let signed = raster_with(
+            1,
+            1,
+            1,
+            16,
+            SampleType::Signed,
+            (-5i16).to_ne_bytes().to_vec(),
+        );
+        let out = shuffle(&signed, &[0, 0, 0]).unwrap();
+        assert_eq!(out.sample(), SampleType::Signed);
+        assert_eq!(out.bit_depth, 16);
+
+        let uint32 = raster_with(
+            1,
+            1,
+            1,
+            32,
+            SampleType::Integer,
+            7u32.to_ne_bytes().to_vec(),
+        );
+        let out = shuffle(&uint32, &[0, 0, 0]).unwrap();
+        assert_eq!(out.sample(), SampleType::Integer);
+        assert_eq!(out.bit_depth, 32);
     }
 }

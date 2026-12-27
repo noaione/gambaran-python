@@ -18,7 +18,7 @@ use moxcms::{
     TransferCharacteristics, TransformExecutor, TransformOptions, Xyzd,
 };
 
-use crate::convert::{Space, load_into, raster_of, reserve, sample_bytes, store_into, white};
+use crate::convert::{Space, load_into, raster_with, reserve, sample_bytes, store_into, white};
 
 /// H.273 codes.
 const BT709: u8 = 1;
@@ -768,8 +768,9 @@ impl Pipeline {
                 second,
             } => {
                 let top = if depth == 32 { 1.0 } else { white(depth) };
+                let sample = raster.sample();
                 let mut values = Vec::new();
-                load_into(&colour, depth, SampleType::Integer, &mut values);
+                load_into(&colour, depth, sample, &mut values);
                 values.iter_mut().for_each(|v| *v /= top);
                 if let Some(shift) = before {
                     shift.run(&mut values);
@@ -782,12 +783,7 @@ impl Pipeline {
                     out = second.floats(&out, width, threads)?;
                 }
                 let mut data = reserve(out.len() * bytes)?;
-                store_into(
-                    depth,
-                    SampleType::Integer,
-                    out.into_iter().map(|v| v * top),
-                    &mut data,
-                );
+                store_into(depth, sample, out.into_iter().map(|v| v * top), &mut data);
                 data
             }
         };
@@ -805,11 +801,12 @@ impl Pipeline {
         } else {
             converted
         };
-        Ok(raster_of(
+        Ok(raster_with(
             raster.width,
             raster.height,
             to + usize::from(alpha),
             depth,
+            raster.sample(),
             data,
         ))
     }
@@ -842,5 +839,39 @@ mod tests {
         assert_ne!(p3.red_colorant, ColorProfile::new_srgb().red_colorant);
         assert!(described(BT709, LINEAR).is_some());
         assert!(described(UNSPECIFIED, SRGB).is_none());
+    }
+
+    #[test]
+    fn float_pipeline_keeps_float_samples() {
+        let srgb = ColorProfile::new_srgb();
+        let linear_srgb = linear(srgb.clone());
+        let pipeline = Pipeline::new(
+            linear_srgb,
+            srgb,
+            Options {
+                black_point_compensation: true,
+                ..Options::default()
+            },
+        )
+        .expect("pipeline");
+        let data: Vec<u8> = [0.5f32, 0.25, 0.75]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        let raster = raster_with(1, 1, 3, 32, SampleType::Float, data);
+        let out = pipeline
+            .apply(&raster, Space::Rgb, false, 1)
+            .expect("apply");
+        assert_eq!(out.sample(), SampleType::Float);
+        let got: Vec<f32> = out
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect();
+        assert!((got[0] - 0.735).abs() < 0.02, "{got:?}");
+        assert!((got[1] - 0.537).abs() < 0.02, "{got:?}");
+        assert!((got[2] - 0.881).abs() < 0.02, "{got:?}");
     }
 }

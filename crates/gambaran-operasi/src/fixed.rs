@@ -19,7 +19,7 @@
 
 use std::borrow::Cow;
 
-use gambaran_dasar::{error::Result, raster::Raster};
+use gambaran_dasar::{error::Result, pixel::SampleType, raster::Raster};
 
 use crate::{
     convert::raster_of,
@@ -354,7 +354,10 @@ fn vertical<S: Stage>(src: &[S::In], row: usize, taps: &Fixed, threads: usize) -
 /// Whether [`resample`] takes a picture: eight bits, one, three or four
 /// channels, none of them coverage.
 pub(crate) fn takes(raster: &Raster, alpha: bool) -> bool {
-    !raster.float && raster.bit_depth == 8 && !alpha && matches!(raster.channels, 1 | 3 | 4)
+    raster.sample() == SampleType::Integer
+        && raster.bit_depth == 8
+        && !alpha
+        && matches!(raster.channels, 1 | 3 | 4)
 }
 
 /// Resamples a picture [`takes`] takes, with the weights given along each axis.
@@ -702,5 +705,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn takes_rejects_signed_bytes() {
+        let unsigned = crate::convert::raster_with(1, 1, 1, 8, SampleType::Integer, vec![0]);
+        let signed = crate::convert::raster_with(1, 1, 1, 8, SampleType::Signed, vec![0]);
+        assert!(takes(&unsigned, false));
+        assert!(!takes(&signed, false));
     }
 }
