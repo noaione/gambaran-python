@@ -77,9 +77,6 @@ const BI_BITFIELDS: u32 = 3;
 const BI_JPEG: u32 = 4;
 const BI_PNG: u32 = 5;
 
-/// The five-five-five layout a sixteen bit `BI_RGB` bitmap uses.
-const MASK_555: (u32, u32, u32) = (0x7C00, 0x03E0, 0x001F);
-
 /// Escapes that introduce something other than a run, in a run-length bitmap.
 const RLE_EOL: u8 = 0;
 const RLE_EOF: u8 = 1;
@@ -635,7 +632,7 @@ fn truncated() -> ImgSeqError {
 /// A header is at most a hundred and twenty-four bytes plus its masks, so this is
 /// far past any real one; a file whose header is larger is refused by the parse
 /// rather than read further.
-const HEAD_WINDOW: usize = 64 * 1024;
+const HEAD_WINDOW: usize = 4 * 1024;
 
 /// Bytes of one padded row of pixels, and of the whole pixel area.
 ///
@@ -1041,18 +1038,27 @@ fn unpack_row(header: &Header, source: &[u8], target: &mut [u8], width: usize, c
             }
         }
         ImageType::Rgb16 => {
-            let (r, g, b) = MASK_555;
-            let (red, green, blue) = (
-                Bitfield::from_mask(r, 16).unwrap_or(Bitfield::empty()),
-                Bitfield::from_mask(g, 16).unwrap_or(Bitfield::empty()),
-                Bitfield::from_mask(b, 16).unwrap_or(Bitfield::empty()),
-            );
+            const RED_555: Bitfield = Bitfield {
+                shift: 10,
+                len: 5,
+                widen: &WIDEN[5],
+            };
+            const GREEN_555: Bitfield = Bitfield {
+                shift: 5,
+                len: 5,
+                widen: &WIDEN[5],
+            };
+            const BLUE_555: Bitfield = Bitfield {
+                shift: 0,
+                len: 5,
+                widen: &WIDEN[5],
+            };
             for x in 0..width {
                 let at = x * 2;
                 let value = u32::from(u16::from_le_bytes([source[at], source[at + 1]]));
-                target[x * channels] = red.read(value);
-                target[x * channels + 1] = green.read(value);
-                target[x * channels + 2] = blue.read(value);
+                target[x * channels] = RED_555.read(value);
+                target[x * channels + 1] = GREEN_555.read(value);
+                target[x * channels + 2] = BLUE_555.read(value);
             }
         }
         ImageType::Bitfields16 => {
