@@ -227,8 +227,13 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
         .ok_or_else(|| image_error("decode", label, "the pfm raster is cut short"))?;
 
     let mut buffer = Vec::with_capacity(total);
+    let native_order = header.little == cfg!(target_endian = "little");
     for row in 0..header.height as usize {
         let source = &raster[(header.height as usize - 1 - row) * row_bytes..][..row_bytes];
+        if native_order {
+            buffer.extend_from_slice(source);
+            continue;
+        }
         for sample in source.as_chunks::<4>().0 {
             let bits = if header.little {
                 u32::from_le_bytes(*sample)
