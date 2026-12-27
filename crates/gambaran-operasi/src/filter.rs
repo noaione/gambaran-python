@@ -57,6 +57,9 @@ fn middle_of_nine(mut v: [f32; 9]) -> f32 {
 pub fn median(raster: &Raster, size: usize, threads: usize) -> Result<Raster> {
     let (width, height) = (raster.width as usize, raster.height as usize);
     let channels = raster.channels;
+    if width == 0 || height == 0 || channels == 0 {
+        return Err(ImgSeqError::new("an image has no pixels"));
+    }
     let row = width * channels;
     let mut values = Vec::new();
     values
@@ -151,6 +154,9 @@ where
     T: Copy + Default + PartialOrd + Send + Sync,
 {
     let row = width * channels;
+    if width == 0 || height == 0 || channels == 0 || src.is_empty() {
+        return Vec::new();
+    }
     let margin = size / 2;
     let mut across = vec![T::default(); src.len()];
     fill_blocks(&mut across, row, threads, |first, block| {
@@ -510,7 +516,7 @@ struct Matcher<'a> {
 
 impl Matcher<'_> {
     fn index(&mut self, colour: [i32; 4]) -> u8 {
-        let mask = !0u8 << self.coarse;
+        let mask = !0u8 << self.coarse.min(7);
         let key = colour.map(|v| v as u8 & mask);
         let palette = self.palette;
         *self

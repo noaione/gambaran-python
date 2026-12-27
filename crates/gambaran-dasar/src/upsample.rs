@@ -89,7 +89,7 @@ pub(crate) fn resample<T>(
 where
     T: Copy + Default + Into<i32> + TryFrom<i32>,
 {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || from_width == 0 || from_height == 0 {
         return Vec::new();
     }
     let (double_x, double_y) = (from_width < width, from_height < height);
@@ -99,7 +99,7 @@ where
     let keep = (16 - bits.min(16)).min(4);
     let first_shift = SHIFT - keep;
     let last_shift = SHIFT + keep;
-    let white = (1 << bits) - 1;
+    let white = (1u32 << bits.min(31)).saturating_sub(1) as i32;
     let sample = |value: i32| {
         let value = ((value + (1 << (last_shift - 1))) >> last_shift).clamp(0, white);
         T::try_from(value).unwrap_or_default()

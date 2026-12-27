@@ -62,6 +62,9 @@ fn apply(
     params: &Params,
     weight: f32,
 ) {
+    if width == 0 || height == 0 || map_width == 0 || map_height == 0 {
+        return;
+    }
     // Where each pixel centre falls in the map: two samples and how far between.
     let place = |at: usize, from: usize, to: usize| {
         let point = ((at as f32 + 0.5) * to as f32 / from as f32 - 0.5).clamp(0.0, to as f32 - 1.0);

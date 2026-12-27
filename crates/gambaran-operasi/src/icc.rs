@@ -248,7 +248,10 @@ fn apply<T: Copy + Default + Send + Sync>(
 ) -> Result<Vec<T>> {
     let pixels = source.len() / from;
     let mut out = vec![T::default(); pixels * to];
-    let rows = pixels / width.max(1);
+    if pixels == 0 || width == 0 {
+        return Ok(out);
+    }
+    let rows = pixels / width;
     let each = rows.div_ceil(threads.max(1)).max(1) * width;
     std::thread::scope(|scope| {
         let workers: Vec<_> = source

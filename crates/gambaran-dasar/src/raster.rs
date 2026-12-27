@@ -67,8 +67,11 @@ impl Picture {
             decoded.transform,
         );
         let raster = |width: u32, height: u32, channels: usize, depth: u8, data: Vec<u8>| {
-            let samples = width as usize * height as usize * channels;
-            if data.len() != samples * usize::from(depth).div_ceil(8) {
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(channels))
+                .and_then(|n| n.checked_mul(usize::from(depth).div_ceil(8)));
+            if expected != Some(data.len()) {
                 return Err(ImgSeqError::new("the decoded picture has the wrong size"));
             }
             Ok(Raster {
@@ -243,7 +246,11 @@ impl Raster {
             (Some(channels), Pixels::Interleaved { buffer, .. }) => (channels, buffer),
             (_, pixels) => interleave(pixels, format, width, height, cicp, location)?,
         };
-        if data.len() != width as usize * height as usize * channels * bytes {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(channels))
+            .and_then(|n| n.checked_mul(bytes));
+        if expected != Some(data.len()) {
             return Err(ImgSeqError::new("the decoded picture has the wrong size"));
         }
         let raster = Self {

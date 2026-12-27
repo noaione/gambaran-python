@@ -177,6 +177,9 @@ pub(crate) fn coverage(from: usize, to: usize) -> Taps {
 /// shrinking stretches the kernel over the samples that land on one output, and
 /// a tap past the edge is dropped with the rest renormalised, not repeated.
 pub(crate) fn taps(filter: Filter, from: usize, to: usize) -> Taps {
+    if from == 0 {
+        return Vec::new();
+    }
     let ratio = to as f64 / from as f64;
     let stretch = ratio.recip().max(1.0);
     let support = (filter.support() * stretch).max(0.5);
@@ -217,6 +220,9 @@ pub(crate) fn fill_blocks<T: Send>(
     threads: usize,
     fill: impl Fn(usize, &mut [T]) + Sync,
 ) {
+    if row == 0 {
+        return;
+    }
     let share = (out.len() / row).div_ceil(threads.max(1) * 4);
     fill_shares(out, row, threads, share, fill);
 }
@@ -538,6 +544,9 @@ fn separable_lines(
     let held = held.unwrap_or(1);
     // Two blocks both load the lines around the edge between them. Where that is
     // much of a block, one for each thread is enough.
+    if height == 0 {
+        return Err(ImgSeqError::new("an image has no pixels"));
+    }
     let overlap = (held * to.1 as usize).div_ceil(height);
     let share = (to.1 as usize).div_ceil(threads.max(1) * 4);
     let share = if share >= overlap * 2 {
@@ -1103,7 +1112,11 @@ pub fn resize(
         return Ok((layout, vec![raster]));
     }
     // An odd size cannot stay subsampled.
-    let sub = if to.0.is_multiple_of(1 << layout.sub.0) && to.1.is_multiple_of(1 << layout.sub.1) {
+    let valid_sub = (0..=4).contains(&layout.sub.0) && (0..=4).contains(&layout.sub.1);
+    let sub = if valid_sub
+        && to.0.is_multiple_of(1 << layout.sub.0)
+        && to.1.is_multiple_of(1 << layout.sub.1)
+    {
         layout.sub
     } else {
         (0, 0)

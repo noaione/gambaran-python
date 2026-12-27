@@ -42,6 +42,9 @@ pub fn filled(
 ) -> Result<Raster> {
     let mut bytes = Vec::new();
     store_into(depth, sample, pixel.iter().copied(), &mut bytes);
+    if bytes.is_empty() {
+        return Err(ImgSeqError::new("a pixel has no channels"));
+    }
     let mut raster = zeroed(width, height, pixel.len(), depth, sample)?;
     for out in raster.data.chunks_exact_mut(bytes.len()) {
         out.copy_from_slice(&bytes);
@@ -93,7 +96,18 @@ pub fn lut(
             }
             None => Vec::new(),
         };
-        let top = table.as_ref().map_or(0, |table| table.len() - 1);
+        let top = match table.as_ref() {
+            Some(table) if table.is_empty() => {
+                return Err(ImgSeqError::new("a lookup table is empty"));
+            }
+            Some(table) => table.len() - 1,
+            None if depth != raster.bit_depth => {
+                return Err(ImgSeqError::new(
+                    "keeping a channel needs the same bit depth",
+                ));
+            }
+            None => 0,
+        };
         for (target, source) in out
             .data
             .chunks_exact_mut(channels * to)
@@ -125,6 +139,9 @@ pub fn histogram(raster: &Raster) -> Result<Vec<u64>> {
         return Err(ImgSeqError::new(
             "signed and 32-bit integer samples have no histogram",
         ));
+    }
+    if raster.channels == 0 {
+        return Err(ImgSeqError::new("an image has no channels"));
     }
     let bins = 1usize << raster.bit_depth;
     let mut counts = vec![0u64; bins * raster.channels];
@@ -163,6 +180,9 @@ pub fn extrema(raster: &Raster) -> Vec<(f32, f32)> {
 
 /// One channel as a picture of its own.
 pub fn extract(raster: &Raster, channel: usize) -> Result<Raster> {
+    if raster.channels == 0 || channel >= raster.channels {
+        return Err(ImgSeqError::new("channel index out of range"));
+    }
     let bytes = sample_bytes(raster.bit_depth);
     let mut data = reserve(raster.data.len() / raster.channels)?;
     for pixel in raster.data.chunks_exact(pixel_bytes(raster)) {
@@ -255,6 +275,9 @@ pub fn paste(onto: &mut Raster, from: &Raster, x: i64, y: i64, mask: Option<&Ras
 /// Lays an image with alpha over one colour, and drops the alpha.
 pub fn flatten(raster: &Raster, background: &[f32]) -> Result<Raster> {
     let channels = raster.channels;
+    if channels == 0 {
+        return Err(ImgSeqError::new("an image has no channels"));
+    }
     let colour = channels - 1;
     let full = opaque(raster.bit_depth);
     let mut values = Vec::new();
@@ -294,6 +317,9 @@ pub enum Extend {
 
 /// Where a position `at`, outside `0..length`, reads from.
 fn inside(at: i64, length: i64, extend: Extend) -> Option<usize> {
+    if length <= 0 {
+        return None;
+    }
     if (0..length).contains(&at) {
         return Some(at as usize);
     }

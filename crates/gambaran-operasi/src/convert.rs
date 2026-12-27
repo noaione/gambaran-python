@@ -323,7 +323,12 @@ pub(crate) fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
     match sample_bytes(depth) {
         1 => inputs!(1),
         2 => inputs!(2),
-        _ => inputs!(4),
+        4 => inputs!(4),
+        _ => {
+            return Err(ImgSeqError::new(format!(
+                "unsupported {depth}-bit sample width"
+            )));
+        }
     }
     Ok(raster_with(
         raster.width,
@@ -403,8 +408,14 @@ fn look_up<const N: usize>(indices: &[u8], table: &[u8], out: &mut [u8]) {
 }
 
 fn expand_palette(indices: &Raster, palette: &Raster, alpha: bool) -> Result<Raster> {
+    if indices.bit_depth != 8 {
+        return Err(ImgSeqError::new("palette indices must be 8-bit"));
+    }
     // The table is `height` entries of `width` channels.
     let entry = palette.width as usize;
+    if entry == 0 {
+        return Err(ImgSeqError::new("the palette has no channels"));
+    }
     let depth = palette.bit_depth;
     let bytes = sample_bytes(depth);
     let channels = 3 + usize::from(alpha);
@@ -431,7 +442,12 @@ fn expand_palette(indices: &Raster, palette: &Raster, alpha: bool) -> Result<Ras
         3 => look_up::<3>(&indices.data, &table, &mut data),
         4 => look_up::<4>(&indices.data, &table, &mut data),
         6 => look_up::<6>(&indices.data, &table, &mut data),
-        _ => look_up::<8>(&indices.data, &table, &mut data),
+        8 => look_up::<8>(&indices.data, &table, &mut data),
+        _ => {
+            return Err(ImgSeqError::new(format!(
+                "unsupported {depth}-bit palette expansion"
+            )));
+        }
     }
     Ok(raster_of(
         indices.width,
@@ -551,7 +567,10 @@ fn to_direct<'a>(
 // shortcut: a box filter, which puts the result between the samples it averaged;
 // use a real downscaler when resizing exists.
 fn shrink(plane: &[f32], width: usize, (across, down): (i32, i32)) -> Vec<f32> {
-    let (step_x, step_y) = (1usize << across, 1usize << down);
+    if width == 0 {
+        return Vec::new();
+    }
+    let (step_x, step_y) = (1usize << across.clamp(0, 4), 1usize << down.clamp(0, 4));
     let height = plane.len() / width;
     let mut out = Vec::with_capacity(plane.len() / (step_x * step_y));
     for y in (0..height).step_by(step_y) {
@@ -570,7 +589,7 @@ fn shrink(plane: &[f32], width: usize, (across, down): (i32, i32)) -> Vec<f32> {
 
 /// Code value of zero signal and the size of its range, for one plane.
 fn scale(depth: u8, full: bool, chroma: bool) -> (f32, f32) {
-    let step = (1u32 << (depth - 8)) as f32;
+    let step = (1u32 << depth.saturating_sub(8).min(24)) as f32;
     match (full, chroma) {
         (true, false) => (0.0, white(depth)),
         (true, true) => (128.0 * step, white(depth)),
@@ -866,7 +885,9 @@ pub fn convert(
     };
     let wanted = target.sub.unwrap_or(if had { layout.sub } else { (0, 0) });
     // An odd size cannot be subsampled without inventing a column or a row.
-    let sub = if first.width.is_multiple_of(1 << wanted.0)
+    let valid_sub = (0..=4).contains(&wanted.0) && (0..=4).contains(&wanted.1);
+    let sub = if valid_sub
+        && first.width.is_multiple_of(1 << wanted.0)
         && first.height.is_multiple_of(1 << wanted.1)
     {
         wanted

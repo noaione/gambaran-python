@@ -379,6 +379,18 @@ pub fn map(
     };
 
     let mut out = vec![0.0f32; raster.data.len() / size];
+    if raster.height == 0 || raster.width == 0 {
+        return Ok(raster_of(
+            raster.width,
+            raster.height,
+            channels,
+            32,
+            Vec::new(),
+        ));
+    }
+    if raster.height == 0 || raster.width == 0 {
+        return Ok(raster_of(raster.width, raster.height, channels, 32, Vec::new()));
+    }
     let share = (raster.height as usize).div_ceil(threads.clamp(1, raster.height as usize));
     std::thread::scope(|scope| {
         let workers: Vec<_> = raster

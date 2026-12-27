@@ -62,11 +62,15 @@ impl Plane {
             size(raster.width as usize),
             size(raster.channels),
         );
+        let row_stride = width
+            .checked_mul(channels)
+            .and_then(|n| n.checked_mul(sample))
+            .ok_or_else(|| PyValueError::new_err("image strides overflow"))?;
         Py::new(
             py,
             Self {
                 shape: [height, width, channels],
-                strides: [width * channels * sample, channels * sample, sample],
+                strides: [row_stride, channels * sample, sample],
                 raster,
             },
         )
