@@ -286,6 +286,94 @@ fn pick_channels<const B: usize, const IN: usize, const OUT: usize>(
     }
 }
 
+/// Writes 8-bit gray duplicated to RGB into `dst` (must hold `src.len() * 3` bytes).
+unsafe fn gray_to_rgb8(src: &[u8], dst: *mut u8) {
+    let mut at = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{uint8x16x3_t, vld1q_u8, vst3q_u8};
+        while at + 16 <= src.len() {
+            // SAFETY: caller guarantees `dst` has room for `src.len() * 3` bytes.
+            unsafe {
+                let v = vld1q_u8(src.as_ptr().add(at));
+                vst3q_u8(dst.add(at * 3), uint8x16x3_t(v, v, v));
+            }
+            at += 16;
+        }
+    }
+    for &value in &src[at..] {
+        // SAFETY: caller guarantees `dst` has room for `src.len() * 3` bytes.
+        unsafe {
+            let out = dst.add(at * 3);
+            *out = value;
+            *out.add(1) = value;
+            *out.add(2) = value;
+        }
+        at += 1;
+    }
+}
+
+/// Writes 8-bit gray duplicated to RGBA with constant `alpha` into `dst`.
+unsafe fn gray_to_rgba8(src: &[u8], alpha: u8, dst: *mut u8) {
+    let mut at = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{uint8x16x4_t, vdupq_n_u8, vld1q_u8, vst4q_u8};
+        // SAFETY: NEON is guaranteed on aarch64.
+        let a = unsafe { vdupq_n_u8(alpha) };
+        while at + 16 <= src.len() {
+            // SAFETY: caller guarantees `dst` has room for `src.len() * 4` bytes.
+            unsafe {
+                let v = vld1q_u8(src.as_ptr().add(at));
+                vst4q_u8(dst.add(at * 4), uint8x16x4_t(v, v, v, a));
+            }
+            at += 16;
+        }
+    }
+    for &value in &src[at..] {
+        // SAFETY: caller guarantees `dst` has room for `src.len() * 4` bytes.
+        unsafe {
+            let out = dst.add(at * 4);
+            *out = value;
+            *out.add(1) = value;
+            *out.add(2) = value;
+            *out.add(3) = alpha;
+        }
+        at += 1;
+    }
+}
+
+/// Writes 8-bit RGB widened to RGBA with constant `alpha` into `dst`.
+unsafe fn rgb_to_rgba8(src: &[u8], pixels: usize, alpha: u8, dst: *mut u8) {
+    let mut at = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{uint8x16x4_t, vdupq_n_u8, vld3q_u8, vst4q_u8};
+        // SAFETY: NEON is guaranteed on aarch64.
+        let a = unsafe { vdupq_n_u8(alpha) };
+        while at + 16 <= pixels {
+            // SAFETY: caller guarantees `src` holds `pixels * 3` and `dst` holds `pixels * 4`.
+            unsafe {
+                let rgb = vld3q_u8(src.as_ptr().add(at * 3));
+                vst4q_u8(dst.add(at * 4), uint8x16x4_t(rgb.0, rgb.1, rgb.2, a));
+            }
+            at += 16;
+        }
+    }
+    while at < pixels {
+        // SAFETY: caller guarantees `src` holds `pixels * 3` and `dst` holds `pixels * 4`.
+        unsafe {
+            let from = src.as_ptr().add(at * 3);
+            let out = dst.add(at * 4);
+            *out = *from;
+            *out.add(1) = *from.add(1);
+            *out.add(2) = *from.add(2);
+            *out.add(3) = alpha;
+        }
+        at += 1;
+    }
+}
+
 /// [`pick_channels`] for a raster: no arithmetic, so the depth stays.
 pub(crate) fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
     let depth = raster.bit_depth;
@@ -297,49 +385,83 @@ pub(crate) fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
         .and_then(|n| n.checked_mul(sample_bytes(depth)))
         .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
     let mut data = reserve(byte_len)?;
-    data.resize(data.capacity(), 0);
     let mut opaque = Vec::new();
     let full = top(raster.sample(), depth);
     store_into(depth, raster.sample(), std::iter::once(full), &mut opaque);
-    // The sizes are spelled out so that each copy loop has them as constants.
-    macro_rules! copy {
-        ($b:literal, $in:literal, $out:literal) => {
-            pick_channels::<$b, $in, $out>(
-                &raster.data,
-                std::array::from_fn(|n| pick[n]),
-                std::array::from_fn(|n| opaque[n]),
-                &mut data,
-            )
-        };
-    }
-    macro_rules! outputs {
-        ($b:literal, $in:literal) => {
-            match pick.len() {
-                1 => copy!($b, $in, 1),
-                2 => copy!($b, $in, 2),
-                3 => copy!($b, $in, 3),
-                _ => copy!($b, $in, 4),
+    let fast = if sample_bytes(depth) == 1 {
+        let dst = data.as_mut_ptr();
+        match (raster.channels, pick) {
+            (1, [0, 0, 0]) => {
+                // SAFETY: `data` has capacity `pixels * 3`, and `gray_to_rgb8` writes all of it.
+                unsafe {
+                    gray_to_rgb8(&raster.data[..pixels], dst);
+                    data.set_len(byte_len);
+                }
+                true
             }
-        };
-    }
-    macro_rules! inputs {
-        ($b:literal) => {
-            match raster.channels {
-                1 => outputs!($b, 1),
-                2 => outputs!($b, 2),
-                3 => outputs!($b, 3),
-                _ => outputs!($b, 4),
+            (1, [0, 0, 0, 1]) => {
+                // SAFETY: `data` has capacity `pixels * 4`, and `gray_to_rgba8` writes all of it.
+                unsafe {
+                    gray_to_rgba8(&raster.data[..pixels], opaque[0], dst);
+                    data.set_len(byte_len);
+                }
+                true
             }
-        };
-    }
-    match sample_bytes(depth) {
-        1 => inputs!(1),
-        2 => inputs!(2),
-        4 => inputs!(4),
-        _ => {
-            return Err(ImgSeqError::new(format!(
-                "unsupported {depth}-bit sample width"
-            )));
+            (3, [0, 1, 2, 3]) => {
+                // SAFETY: `data` has capacity `pixels * 4`, and `rgb_to_rgba8` writes all of it.
+                unsafe {
+                    rgb_to_rgba8(&raster.data[..pixels * 3], pixels, opaque[0], dst);
+                    data.set_len(byte_len);
+                }
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if !fast {
+        data.resize(byte_len, 0);
+        // The sizes are spelled out so that each copy loop has them as constants.
+        macro_rules! copy {
+            ($b:literal, $in:literal, $out:literal) => {
+                pick_channels::<$b, $in, $out>(
+                    &raster.data,
+                    std::array::from_fn(|n| pick[n]),
+                    std::array::from_fn(|n| opaque[n]),
+                    &mut data,
+                )
+            };
+        }
+        macro_rules! outputs {
+            ($b:literal, $in:literal) => {
+                match pick.len() {
+                    1 => copy!($b, $in, 1),
+                    2 => copy!($b, $in, 2),
+                    3 => copy!($b, $in, 3),
+                    _ => copy!($b, $in, 4),
+                }
+            };
+        }
+        macro_rules! inputs {
+            ($b:literal) => {
+                match raster.channels {
+                    1 => outputs!($b, 1),
+                    2 => outputs!($b, 2),
+                    3 => outputs!($b, 3),
+                    _ => outputs!($b, 4),
+                }
+            };
+        }
+        match sample_bytes(depth) {
+            1 => inputs!(1),
+            2 => inputs!(2),
+            4 => inputs!(4),
+            _ => {
+                return Err(ImgSeqError::new(format!(
+                    "unsupported {depth}-bit sample width"
+                )));
+            }
         }
     }
     Ok(raster_with(
@@ -419,6 +541,43 @@ fn look_up<const N: usize>(indices: &[u8], table: &[u8], out: &mut [u8]) {
     }
 }
 
+/// Expands 8-bit palette indices to 3-byte RGB directly into `dst`.
+unsafe fn look_up_rgb8(indices: &[u8], table: &[u8], dst: *mut u8) {
+    let mut entries = [[0u8; 4]; 256];
+    for (entry, source) in entries.iter_mut().zip(table.as_chunks::<3>().0) {
+        entry[..3].copy_from_slice(source);
+    }
+    if let Some((&last, body)) = indices.split_last() {
+        for (at, &index) in body.iter().enumerate() {
+            let word = entries[usize::from(index)];
+            // SAFETY: `at < indices.len() - 1`, so a 4-byte store stays inside `indices.len() * 3`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(word.as_ptr(), dst.add(at * 3), 4);
+            }
+        }
+        let word = entries[usize::from(last)];
+        // SAFETY: last pixel writes exactly 3 bytes at the tail of `indices.len() * 3`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(word.as_ptr(), dst.add(body.len() * 3), 3);
+        }
+    }
+}
+
+/// Expands 8-bit palette indices to 4-byte RGBA directly into `dst`.
+unsafe fn look_up_rgba8(indices: &[u8], table: &[u8], dst: *mut u8) {
+    let mut entries = [[0u8; 4]; 256];
+    for (entry, source) in entries.iter_mut().zip(table.as_chunks::<4>().0) {
+        *entry = *source;
+    }
+    for (at, &index) in indices.iter().enumerate() {
+        let word = entries[usize::from(index)];
+        // SAFETY: caller guarantees `dst` has room for `indices.len() * 4` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(word.as_ptr(), dst.add(at * 4), 4);
+        }
+    }
+}
+
 fn expand_palette(indices: &Raster, palette: &Raster, alpha: bool) -> Result<Raster> {
     if indices.bit_depth != 8 {
         return Err(ImgSeqError::new("palette indices must be 8-bit"));
@@ -432,29 +591,55 @@ fn expand_palette(indices: &Raster, palette: &Raster, alpha: bool) -> Result<Ras
     let bytes = sample_bytes(depth);
     let channels = 3 + usize::from(alpha);
     let entries = palette.height as usize;
-    if indices
-        .data
-        .iter()
-        .max()
-        .is_some_and(|&top| usize::from(top) >= entries)
-    {
-        return Err(ImgSeqError::new("a palette index has no entry"));
+    if !indices.data.is_empty() {
+        // An explicit loop vectorizes, unlike `Iterator::max` on `u8`.
+        let mut largest = 0u8;
+        for &index in &indices.data {
+            if index > largest {
+                largest = index;
+            }
+        }
+        if usize::from(largest) >= entries {
+            return Err(ImgSeqError::new("a palette index has no entry"));
+        }
     }
     // The table in the layout wanted, so each pixel is one copy.
-    let mut table = Vec::new();
+    let mut table = Vec::with_capacity(entries * channels * bytes);
     for colour in palette.data.chunks_exact(entry * bytes) {
         table.extend_from_slice(&colour[..channels.min(entry) * bytes]);
         if channels > entry {
             table.extend(std::iter::repeat_n(0xff, bytes));
         }
     }
-    let mut data = reserve(indices.data.len().saturating_mul(channels * bytes))?;
-    data.resize(data.capacity(), 0);
+    let byte_len = indices
+        .data
+        .len()
+        .checked_mul(channels * bytes)
+        .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
+    let mut data = reserve(byte_len)?;
     match channels * bytes {
-        3 => look_up::<3>(&indices.data, &table, &mut data),
-        4 => look_up::<4>(&indices.data, &table, &mut data),
-        6 => look_up::<6>(&indices.data, &table, &mut data),
-        8 => look_up::<8>(&indices.data, &table, &mut data),
+        3 => {
+            // SAFETY: `data` has capacity `byte_len`, and `look_up_rgb8` writes all of it.
+            unsafe {
+                look_up_rgb8(&indices.data, &table, data.as_mut_ptr());
+                data.set_len(byte_len);
+            }
+        }
+        4 => {
+            // SAFETY: `data` has capacity `byte_len`, and `look_up_rgba8` writes all of it.
+            unsafe {
+                look_up_rgba8(&indices.data, &table, data.as_mut_ptr());
+                data.set_len(byte_len);
+            }
+        }
+        6 => {
+            data.resize(byte_len, 0);
+            look_up::<6>(&indices.data, &table, &mut data);
+        }
+        8 => {
+            data.resize(byte_len, 0);
+            look_up::<8>(&indices.data, &table, &mut data);
+        }
         _ => {
             return Err(ImgSeqError::new(format!(
                 "unsupported {depth}-bit palette expansion"
@@ -482,13 +667,19 @@ fn yuv444(depth: u8) -> Result<PixelFormat> {
 }
 
 /// The chroma plane at the size of the luma one.
-fn full_chroma(layout: Layout, plane: &Raster, width: u32, height: u32) -> Vec<u8> {
+fn full_chroma<'a>(layout: Layout, plane: &'a Raster, width: u32, height: u32) -> Cow<'a, [u8]> {
     let from = (plane.width as usize, plane.height as usize);
     let to = (width as usize, height as usize);
     if from == to {
-        plane.data.clone()
+        Cow::Borrowed(&plane.data)
     } else {
-        upsample_plane(&plane.data, from, to, layout.depth.into(), layout.site)
+        Cow::Owned(upsample_plane(
+            &plane.data,
+            from,
+            to,
+            layout.depth.into(),
+            layout.site,
+        ))
     }
 }
 
@@ -547,8 +738,9 @@ fn to_direct<'a>(
             let [y, u, v, ..] = planes else {
                 return Err(ImgSeqError::new("a YUV image has three planes"));
             };
-            let chroma = |plane| full_chroma(layout, plane, y.width, y.height);
-            let full = [y.data.clone(), chroma(u), chroma(v)];
+            let chroma_u = full_chroma(layout, u, y.width, y.height);
+            let chroma_v = full_chroma(layout, v, y.width, y.height);
+            let full = [y.data.as_slice(), chroma_u.as_ref(), chroma_v.as_ref()];
             let format = yuv444(layout.depth)?;
             let rgb = yuv_to_rgb(&full, format, y.width, y.height, layout.cicp, layout.site)?;
             let bytes = sample_bytes(layout.depth);
@@ -651,7 +843,7 @@ fn requantize(layout: Layout, planes: &[&Raster], out: Layout) -> Result<Vec<Ras
         let whole = Raster {
             width,
             height,
-            data: full_chroma(layout, plane, width, height),
+            data: full_chroma(layout, plane, width, height).into_owned(),
             ..(**plane).clone()
         };
         let small = shrink(&load(&whole), width as usize, out.sub);

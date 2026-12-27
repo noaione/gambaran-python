@@ -61,7 +61,7 @@ fn words(plane: &[u8]) -> Vec<u16> {
 /// Returns [`ImgSeqError`] for a format that is not 8, 10 or 12 bit YUV, for
 /// planes of the wrong size, or for a matrix with no conversion here.
 pub fn yuv_to_rgb(
-    planes: &[Vec<u8>],
+    planes: &[&[u8]],
     format: PixelFormat,
     width: u32,
     height: u32,
@@ -118,11 +118,11 @@ pub fn yuv_to_rgb(
     let subsampled = from != (w, h);
 
     if format.bytes_per_sample() == 1 {
-        let full = |plane: &'_ Vec<u8>| upsample_plane(plane, from, (w, h), bits, site);
+        let full = |plane: &[u8]| upsample_plane(plane, from, (w, h), bits, site);
         let (u, v) = if subsampled {
             (Cow::Owned(full(u)), Cow::Owned(full(v)))
         } else {
-            (Cow::Borrowed(u.as_slice()), Cow::Borrowed(v.as_slice()))
+            (Cow::Borrowed(*u), Cow::Borrowed(*v))
         };
         let image = YuvPlanarImage {
             y_plane: y,
@@ -180,7 +180,10 @@ mod tests {
     #[test]
     fn subsampled_chroma_is_filtered_rather_than_repeated() {
         // Flat luma and a step in the red chroma of an even sized 4:2:0 picture.
-        let planes = [vec![128; 16], vec![128; 4], vec![128, 128, 200, 200]];
+        let y = [128u8; 16];
+        let u = [128u8; 4];
+        let v = [128u8, 128, 200, 200];
+        let planes = [y.as_slice(), u.as_slice(), v.as_slice()];
         let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv420P8, 8, 2, None, (0.0, 0.5)).unwrap();
         let red: Vec<u8> = rgb[..24].iter().step_by(3).copied().collect();
         // Repeating samples would make every pair of columns equal.
@@ -189,12 +192,15 @@ mod tests {
 
     #[test]
     fn neutral_chroma_converts_to_gray_at_every_depth() {
-        let planes = [vec![200u8; 4], vec![128], vec![128]];
+        let y = [200u8; 4];
+        let uv = [128u8];
+        let planes = [y.as_slice(), uv.as_slice(), uv.as_slice()];
         let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv420P8, 2, 2, None, (0.0, 0.5)).unwrap();
         assert_eq!(rgb, [200u8; 12]);
 
         let plane = |value: u16| value.to_ne_bytes().repeat(4);
-        let planes = [plane(600), plane(512), plane(512)];
+        let (p0, p1, p2) = (plane(600), plane(512), plane(512));
+        let planes = [p0.as_slice(), p1.as_slice(), p2.as_slice()];
         let rgb = yuv_to_rgb(&planes, PixelFormat::Yuv444P10, 2, 2, None, (0.0, 0.5)).unwrap();
         // fixed point math is allowed to be one code off
         assert!(words(&rgb).iter().all(|sample| sample.abs_diff(600) <= 1));
@@ -202,7 +208,8 @@ mod tests {
 
     #[test]
     fn an_unknown_matrix_is_refused() {
-        let planes = [vec![0u8; 1], vec![0], vec![0]];
+        let z = [0u8; 1];
+        let planes = [z.as_slice(), z.as_slice(), z.as_slice()];
         let cicp = Cicp {
             primaries: 1,
             transfer: 1,

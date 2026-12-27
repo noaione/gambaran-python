@@ -433,7 +433,8 @@ fn interleave(
     if format.color_family() == ColorFamily::Yuv {
         // A file that states no siting is read the way video is.
         let site = site_of(location.unwrap_or(ChromaLocation::Left));
-        colour = vec![yuv_to_rgb(&colour, format, width, height, cicp, site)?];
+        let refs: Vec<&[u8]> = colour.iter().map(Vec::as_slice).collect();
+        colour = vec![yuv_to_rgb(&refs, format, width, height, cicp, site)?];
         colour_step = 3;
         if alpha.is_none() {
             return Ok((3, colour.remove(0)));
