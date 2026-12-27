@@ -225,6 +225,11 @@ fn number(ifd: &Ifd, tag: u16, default: u64) -> u64 {
     numbers(ifd, tag).first().copied().unwrap_or(default)
 }
 
+/// One tag's first value as `u16`, returning `u16::MAX` when a wider tag overflows.
+fn number_u16(ifd: &Ifd, tag: u16, default: u64) -> u16 {
+    u16::try_from(number(ifd, tag, default)).unwrap_or(u16::MAX)
+}
+
 /// One tag's values, at whichever width the file wrote them.
 fn numbers(ifd: &Ifd, tag: u16) -> Vec<u64> {
     ifd.get_u64_vec(tag).unwrap_or_default()
@@ -237,7 +242,7 @@ fn predictor(ifd: &Ifd) -> u16 {
     if !matches!(number(ifd, COMPRESSION, 1), 5 | 8 | 32946 | 34925 | 50000) {
         return 1;
     }
-    number(ifd, PREDICTOR, 1) as u16
+    number_u16(ifd, PREDICTOR, 1)
 }
 
 /// The formats the decoder above accepts.
@@ -266,7 +271,7 @@ const COMPRESSIONS: &[u16] = &[
 ///
 /// Returns [`ImgSeqError`] for a directory this reader cannot describe.
 fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
-    let compression = number(ifd, COMPRESSION, 1) as u16;
+    let compression = number_u16(ifd, COMPRESSION, 1);
     if !COMPRESSIONS.contains(&compression) {
         return Err(image_error(
             action,
@@ -281,8 +286,8 @@ fn layout_of(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
             "the directory states no photometric interpretation",
         ));
     };
-    let photometric = photometric as u16;
-    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
+    let photometric = u16::try_from(photometric).unwrap_or(u16::MAX);
+    let samples = number_u16(ifd, SAMPLES_PER_PIXEL, 1);
     let bits = number(ifd, BITS_PER_SAMPLE, 1);
     let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
     let float = sample_format == 3;
@@ -547,11 +552,11 @@ fn layout_gray_without_extra(
 /// Returns `None` for a page eight bits or wider, which is left to
 /// [`layout_general`].
 fn layout_gray(ifd: &Ifd, path: &Path, action: &str) -> Result<Option<Layout>> {
-    let bits = number(ifd, BITS_PER_SAMPLE, 1) as u16;
+    let bits = number_u16(ifd, BITS_PER_SAMPLE, 1);
     if !matches!(bits, 1 | 2 | 4) {
         return Ok(None);
     }
-    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
+    let samples = number_u16(ifd, SAMPLES_PER_PIXEL, 1);
     if samples != 1 {
         return Err(image_error(
             action,
@@ -665,7 +670,7 @@ fn palette_depth(bits: u8) -> u32 {
 /// The layout of a ycbcr page, from the tags that describe its raster.
 fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
     let bits = numbers(ifd, BITS_PER_SAMPLE);
-    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
+    let samples = number_u16(ifd, SAMPLES_PER_PIXEL, 1);
     if bits.is_empty() || bits.iter().any(|width| *width != 8) || samples != 3 {
         return Err(image_error(
             action,
@@ -683,7 +688,7 @@ fn layout_ycbcr(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
             "a planar ycbcr page is not one this reader takes",
         ));
     }
-    let compression = number(ifd, COMPRESSION, 1) as u16;
+    let compression = number_u16(ifd, COMPRESSION, 1);
     // Anything but JPEG is unpacked into plain units, which the predictor would
     // still have to be taken off, and is not.
     let predicted = predictor(ifd) != 1;
@@ -855,11 +860,11 @@ fn near(value: f64, named: f64) -> bool {
 
 /// The layout of a page whose photometric is a colour model.
 fn layout_general(ifd: &Ifd, path: &Path, action: &str) -> Result<Layout> {
-    let samples = number(ifd, SAMPLES_PER_PIXEL, 1) as u16;
+    let samples = number_u16(ifd, SAMPLES_PER_PIXEL, 1);
     let bits_vec = sample_bits(ifd, usize::from(samples));
     let bits = u16::from(bits_vec[0]);
     let uniform = bits_vec.iter().all(|&b| u16::from(b) == bits);
-    let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
+    let photometric = number_u16(ifd, PHOTOMETRIC, 1);
     let sample_format = numbers(ifd, SAMPLE_FORMAT).first().copied().unwrap_or(1);
     let float = sample_format == 3;
     let signed = sample_format == 2;
@@ -1671,13 +1676,16 @@ impl Chunks {
         planar: bool,
         file_data: &[u8],
     ) -> Result<Self> {
-        let compression = number(ifd, COMPRESSION, 1) as u16;
+        let compression = number_u16(ifd, COMPRESSION, 1);
         if compression == OLD_JPEG {
             let offset = number(ifd, JPEG_INTERCHANGE_FORMAT, 0);
             let length = number(ifd, JPEG_INTERCHANGE_FORMAT_LENGTH, 0);
+            let start = usize::try_from(offset).ok();
+            let end = start.and_then(|s| s.checked_add(2));
             if offset != 0
+                && let (Some(start), Some(end)) = (start, end)
                 && file_data
-                    .get(offset as usize..offset as usize + 2)
+                    .get(start..end)
                     .is_some_and(|magic| magic == [0xff, 0xd8])
             {
                 let count = if length > 0 {
@@ -2297,9 +2305,9 @@ fn read_samples(
 ) -> Result<(Vec<u8>, usize, usize)> {
     let samples = number(ifd, SAMPLES_PER_PIXEL, 1).max(1) as usize;
     let planar = number(ifd, PLANAR_CONFIGURATION, 1) == 2 && samples > 1;
-    let compression = number(ifd, COMPRESSION, 1) as u16;
+    let compression = number_u16(ifd, COMPRESSION, 1);
     let bits = number(ifd, BITS_PER_SAMPLE, 1) as u32;
-    let fill_order = number(ifd, FILL_ORDER, 1) as u16;
+    let fill_order = number_u16(ifd, FILL_ORDER, 1);
     let predictor = predictor(ifd);
     if predictor == 3 && !layout.float {
         return Err(image_error(
@@ -2315,7 +2323,7 @@ fn read_samples(
             "the predictor is not one this reader undoes",
         ));
     }
-    let photometric = number(ifd, PHOTOMETRIC, 1) as u16;
+    let photometric = number_u16(ifd, PHOTOMETRIC, 1);
     let little = order == ByteOrder::LittleEndian;
     let chunks = Chunks::new(ifd, width, height, samples, planar, data)?;
     let chunk_samples = if planar { 1 } else { samples };
@@ -3170,7 +3178,7 @@ fn jpeg_raster(
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     use zune_jpeg::JpegDecoder;
 
-    let is_old = number(ifd, COMPRESSION, 1) as u16 == OLD_JPEG;
+    let is_old = number_u16(ifd, COMPRESSION, 1) == OLD_JPEG;
     let old_tables = if is_old && ifd.get(JPEG_TABLES).is_none() {
         assemble_old_jpeg_tables(ifd, file_data, path)?
     } else {
@@ -3338,7 +3346,7 @@ fn ycbcr_planes(
     horiz: u8,
     vert: u8,
 ) -> Result<Vec<Vec<u8>>> {
-    let compression = number(ifd, COMPRESSION, 1) as u16;
+    let compression = number_u16(ifd, COMPRESSION, 1);
     let chunks = Chunks::new(ifd, width, height, 3, false, data)?;
     let (across, down) = (usize::from(horiz), usize::from(vert));
     let chroma_width = (width as usize).div_ceil(across);
@@ -3349,6 +3357,9 @@ fn ycbcr_planes(
 
     if matches!(compression, OLD_JPEG | MODERN_JPEG) {
         for index in 0..chunks.len() {
+            if chunks.is_sparse(index) {
+                continue;
+            }
             let (_, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
             let used_columns = chunk_width.min(width - x0);
             let strip = chunk_bytes(data, &chunks, index, path)?;
@@ -3376,7 +3387,7 @@ fn ycbcr_planes(
         return Ok(vec![luma, blue, red]);
     }
 
-    let fill_order = number(ifd, FILL_ORDER, 1) as u16;
+    let fill_order = number_u16(ifd, FILL_ORDER, 1);
     let bits = number(ifd, BITS_PER_SAMPLE, 8) as u32;
     if bits != 8 {
         return Err(image_error(
@@ -3492,7 +3503,7 @@ fn palette_indices(
     height: u32,
     bits: u8,
 ) -> Result<Vec<u16>> {
-    let compression = number(ifd, COMPRESSION, 1) as u16;
+    let compression = number_u16(ifd, COMPRESSION, 1);
     if matches!(compression, OLD_JPEG | MODERN_JPEG | JPEG2000 | WEBP | LERC) {
         return Err(image_error(
             "decode",
@@ -3500,7 +3511,7 @@ fn palette_indices(
             "a palette page compressed this way is not one this reader decodes",
         ));
     }
-    let fill_order = number(ifd, FILL_ORDER, 1) as u16;
+    let fill_order = number_u16(ifd, FILL_ORDER, 1);
     let predictor = predictor(ifd);
     let _ = order;
     let chunks = Chunks::new(ifd, width, height, 1, false, data)?;
@@ -3516,6 +3527,9 @@ fn palette_indices(
     let mut scratch = Vec::new();
     let mut state = codecs::DecompressState::default();
     for index in 0..chunks.len() {
+        if chunks.is_sparse(index) {
+            continue;
+        }
         let (_, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
         let used_columns = chunk_width.min(width - x0);
         let chunk_row = (u64::from(chunk_width) * u64::from(bits)).div_ceil(8);
