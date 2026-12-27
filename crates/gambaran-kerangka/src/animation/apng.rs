@@ -551,20 +551,18 @@ impl PngSource {
                 let Some(rect) = self.previous_rect else {
                     return;
                 };
-                if self.previous.len() != self.canvas.len() {
-                    return;
-                }
                 let bytes = self.pixel_bytes();
+                let rect_row_bytes = rect.width as usize * bytes;
+                let mut saved_at = 0usize;
                 for row in rect.y..rect.y.saturating_add(rect.height) {
                     let start = self.offset_of(row, rect.x);
-                    let end = start.saturating_add(rect.width as usize * bytes);
-                    // The saved copy and the canvas are separate buffers, so
-                    // they can be borrowed at the same time.
-                    let source = self.previous.get(start..end);
+                    let end = start.saturating_add(rect_row_bytes);
+                    let source = self.previous.get(saved_at..saved_at + rect_row_bytes);
                     let target = self.canvas.get_mut(start..end);
                     if let (Some(source), Some(target)) = (source, target) {
                         target.copy_from_slice(source);
                     }
+                    saved_at += rect_row_bytes;
                 }
             }
         }
@@ -579,10 +577,20 @@ impl PngSource {
             self.previous_rect = None;
             return;
         }
-        if self.previous.len() != self.canvas.len() {
-            self.previous = self.canvas.clone();
-        } else {
-            self.previous.copy_from_slice(&self.canvas);
+        let bytes = self.pixel_bytes();
+        let rect_row_bytes = rect.width as usize * bytes;
+        let needed = rect_row_bytes.saturating_mul(rect.height as usize);
+        self.previous.clear();
+        self.previous.reserve(needed);
+        for row in rect.y..rect.y.saturating_add(rect.height) {
+            let start = self.offset_of(row, rect.x);
+            let end = start.saturating_add(rect_row_bytes);
+            if let Some(source) = self.canvas.get(start..end) {
+                self.previous.extend_from_slice(source);
+            } else {
+                self.previous_rect = None;
+                return;
+            }
         }
         self.previous_rect = Some(rect);
     }
@@ -595,6 +603,7 @@ impl PngSource {
         // Read out of `self` before the canvas is borrowed for writing.
         let maximum = self.maximum();
         let sixteen_bit = self.sixteen_bit;
+        let blend_over = control.blend_op == BlendOp::Over && alpha_at.is_some();
 
         for row in 0..rect.height {
             let source_start = row as usize * source_stride;
@@ -608,37 +617,40 @@ impl PngSource {
                 )));
             };
             let target_start = self.offset_of(rect.y + row, rect.x);
-            for column in 0..rect.width as usize {
-                let source_pixel = &source[column * pixel..(column + 1) * pixel];
-                let target_at = target_start + column * pixel;
-                let Some(target) = self.canvas.get_mut(target_at..target_at + pixel) else {
-                    return Err(ImgSeqError::new(format!(
-                        "animated image '{}' states a frame outside its canvas",
-                        self.image_source.label_path().display()
-                    )));
+            let target_end = target_start.saturating_add(source_stride);
+            let Some(target_row) = self.canvas.get_mut(target_start..target_end) else {
+                return Err(ImgSeqError::new(format!(
+                    "animated image '{}' states a frame outside its canvas",
+                    self.image_source.label_path().display()
+                )));
+            };
+            if !blend_over {
+                target_row.copy_from_slice(source);
+                continue;
+            }
+            let alpha_offset = alpha_at.unwrap_or(0);
+            for (target, source_pixel) in target_row
+                .chunks_exact_mut(pixel)
+                .zip(source.chunks_exact(pixel))
+            {
+                let alpha = if sixteen_bit {
+                    u32::from(u16::from_be_bytes([
+                        source_pixel[alpha_offset],
+                        source_pixel[alpha_offset + 1],
+                    ]))
+                } else {
+                    u32::from(source_pixel[alpha_offset])
                 };
-                if control.blend_op == BlendOp::Over
-                    && let Some(alpha_offset) = alpha_at
-                {
-                    let alpha = if sixteen_bit {
-                        u32::from(u16::from_be_bytes([
-                            source_pixel[alpha_offset],
-                            source_pixel[alpha_offset + 1],
-                        ]))
+                if alpha == 0 {
+                    continue;
+                }
+                if alpha < maximum {
+                    if sixteen_bit {
+                        blend16(target, source_pixel, alpha);
                     } else {
-                        u32::from(source_pixel[alpha_offset])
-                    };
-                    if alpha == 0 {
-                        continue;
+                        blend8(target, source_pixel, alpha);
                     }
-                    if alpha < maximum {
-                        if sixteen_bit {
-                            blend16(target, source_pixel, alpha);
-                        } else {
-                            blend8(target, source_pixel, alpha);
-                        }
-                        continue;
-                    }
+                    continue;
                 }
                 target.copy_from_slice(source_pixel);
             }
