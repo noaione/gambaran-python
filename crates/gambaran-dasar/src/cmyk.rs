@@ -457,36 +457,25 @@ mod neon {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use std::arch::x86_64::{
-        __m256, _mm256_cvtepi32_ps, _mm256_cvttps_epi32, _mm256_div_ps, _mm256_loadu_si256,
-        _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_si256, _mm256_sub_ps,
-    };
+    use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn convert_8(
-        c: [i32; 8],
-        m: [i32; 8],
-        y: [i32; 8],
-        k: [i32; 8],
+    unsafe fn convert_vec(
+        c: __m256i,
+        m: __m256i,
+        y: __m256i,
+        k: __m256i,
         max: __m256,
-    ) -> ([i32; 8], [i32; 8], [i32; 8]) {
-        unsafe {
-            let one = _mm256_set1_ps(1.0);
-            let kv = _mm256_cvtepi32_ps(_mm256_loadu_si256(k.as_ptr().cast()));
-            let factor = _mm256_sub_ps(one, _mm256_div_ps(kv, max));
-
-            let convert_chan = |chan: [i32; 8]| -> [i32; 8] {
-                let iv = _mm256_cvtepi32_ps(_mm256_loadu_si256(chan.as_ptr().cast()));
-                let scaled = _mm256_mul_ps(_mm256_sub_ps(max, iv), factor);
-                let ints = _mm256_cvttps_epi32(scaled);
-                let mut out = [0i32; 8];
-                _mm256_storeu_si256(out.as_mut_ptr().cast(), ints);
-                out
-            };
-
-            (convert_chan(c), convert_chan(m), convert_chan(y))
-        }
+    ) -> (__m256i, __m256i, __m256i) {
+        let one = _mm256_set1_ps(1.0);
+        let kv = _mm256_cvtepi32_ps(k);
+        let factor = _mm256_sub_ps(one, _mm256_div_ps(kv, max));
+        let convert_chan = |chan: __m256i| {
+            let iv = _mm256_cvtepi32_ps(chan);
+            _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(max, iv), factor))
+        };
+        (convert_chan(c), convert_chan(m), convert_chan(y))
     }
 
     #[target_feature(enable = "avx2")]
@@ -494,24 +483,32 @@ mod avx2 {
         let pixels = src.len() / 4;
         let blocks = pixels / 8;
         let max = _mm256_set1_ps(255.0);
+        let mask = _mm256_set1_epi32(0xFF);
+        let pack = _mm256_setr_epi8(
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12,
+            13, 14, -1, -1, -1, -1,
+        );
         for i in 0..blocks {
-            let chunk = &src[i * 32..(i + 1) * 32];
-            let mut c = [0i32; 8];
-            let mut m = [0i32; 8];
-            let mut y = [0i32; 8];
-            let mut k = [0i32; 8];
-            for j in 0..8 {
-                c[j] = i32::from(chunk[j * 4]);
-                m[j] = i32::from(chunk[j * 4 + 1]);
-                y[j] = i32::from(chunk[j * 4 + 2]);
-                k[j] = i32::from(chunk[j * 4 + 3]);
-            }
-            let (r, g, b) = unsafe { convert_8(c, m, y, k, max) };
-            let out = &mut dst[i * 24..(i + 1) * 24];
-            for j in 0..8 {
-                out[j * 3] = r[j] as u8;
-                out[j * 3 + 1] = g[j] as u8;
-                out[j * 3 + 2] = b[j] as u8;
+            // SAFETY: block bounds match `pixels / 8` and unaligned loads/stores need no alignment.
+            unsafe {
+                let v = _mm256_loadu_si256(src.as_ptr().add(i * 32).cast());
+                let c = _mm256_and_si256(v, mask);
+                let m = _mm256_and_si256(_mm256_srli_epi32(v, 8), mask);
+                let y = _mm256_and_si256(_mm256_srli_epi32(v, 16), mask);
+                let k = _mm256_srli_epi32(v, 24);
+                let (r, g, b) = convert_vec(c, m, y, k, max);
+                let rgb = _mm256_or_si256(
+                    r,
+                    _mm256_or_si256(_mm256_slli_epi32(g, 8), _mm256_slli_epi32(b, 16)),
+                );
+                let packed = _mm256_shuffle_epi8(rgb, pack);
+                let lo = _mm256_castsi256_si128(packed);
+                let hi = _mm256_extracti128_si256(packed, 1);
+                let out = dst.as_mut_ptr().add(i * 24);
+                _mm_storel_epi64(out.cast(), lo);
+                std::ptr::write_unaligned(out.add(8).cast::<i32>(), _mm_extract_epi32(lo, 2));
+                _mm_storel_epi64(out.add(12).cast(), hi);
+                std::ptr::write_unaligned(out.add(20).cast::<i32>(), _mm_extract_epi32(hi, 2));
             }
         }
         let done = blocks * 8;
@@ -525,27 +522,44 @@ mod avx2 {
         let pixels = src.len() / 5;
         let blocks = pixels / 8;
         let max = _mm256_set1_ps(255.0);
+        let mask = _mm256_set1_epi32(0xFF);
         for i in 0..blocks {
             let chunk = &src[i * 40..(i + 1) * 40];
-            let mut c = [0i32; 8];
-            let mut m = [0i32; 8];
-            let mut y = [0i32; 8];
-            let mut k = [0i32; 8];
-            let mut a = [0u8; 8];
-            for j in 0..8 {
-                c[j] = i32::from(chunk[j * 5]);
-                m[j] = i32::from(chunk[j * 5 + 1]);
-                y[j] = i32::from(chunk[j * 5 + 2]);
-                k[j] = i32::from(chunk[j * 5 + 3]);
-                a[j] = chunk[j * 5 + 4];
-            }
-            let (r, g, b) = unsafe { convert_8(c, m, y, k, max) };
-            let out = &mut dst[i * 32..(i + 1) * 32];
-            for j in 0..8 {
-                out[j * 4] = r[j] as u8;
-                out[j * 4 + 1] = g[j] as u8;
-                out[j * 4 + 2] = b[j] as u8;
-                out[j * 4 + 3] = a[j];
+            let read_i32 = |at: usize| {
+                i32::from_le_bytes([chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3]])
+            };
+            // SAFETY: block bounds match `pixels / 8` and unaligned store needs no alignment.
+            unsafe {
+                let v = _mm256_setr_epi32(
+                    read_i32(0),
+                    read_i32(5),
+                    read_i32(10),
+                    read_i32(15),
+                    read_i32(20),
+                    read_i32(25),
+                    read_i32(30),
+                    read_i32(35),
+                );
+                let a = _mm256_setr_epi32(
+                    i32::from(chunk[4]),
+                    i32::from(chunk[9]),
+                    i32::from(chunk[14]),
+                    i32::from(chunk[19]),
+                    i32::from(chunk[24]),
+                    i32::from(chunk[29]),
+                    i32::from(chunk[34]),
+                    i32::from(chunk[39]),
+                );
+                let c = _mm256_and_si256(v, mask);
+                let m = _mm256_and_si256(_mm256_srli_epi32(v, 8), mask);
+                let y = _mm256_and_si256(_mm256_srli_epi32(v, 16), mask);
+                let k = _mm256_srli_epi32(v, 24);
+                let (r, g, b) = convert_vec(c, m, y, k, max);
+                let rgba = _mm256_or_si256(
+                    _mm256_or_si256(r, _mm256_slli_epi32(g, 8)),
+                    _mm256_or_si256(_mm256_slli_epi32(b, 16), _mm256_slli_epi32(a, 24)),
+                );
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i * 32).cast(), rgba);
             }
         }
         let done = blocks * 8;
@@ -559,25 +573,48 @@ mod avx2 {
         let pixels = src.len() / 8;
         let blocks = pixels / 8;
         let max = _mm256_set1_ps(65535.0);
+        let mask = _mm256_set1_epi32(0xFFFF);
+        let idx_cm_yk = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
         for i in 0..blocks {
-            let chunk = &src[i * 64..(i + 1) * 64];
-            let mut c = [0i32; 8];
-            let mut m = [0i32; 8];
-            let mut y = [0i32; 8];
-            let mut k = [0i32; 8];
-            for j in 0..8 {
-                let p = &chunk[j * 8..j * 8 + 8];
-                c[j] = i32::from(u16::from_ne_bytes([p[0], p[1]]));
-                m[j] = i32::from(u16::from_ne_bytes([p[2], p[3]]));
-                y[j] = i32::from(u16::from_ne_bytes([p[4], p[5]]));
-                k[j] = i32::from(u16::from_ne_bytes([p[6], p[7]]));
-            }
-            let (r, g, b) = unsafe { convert_8(c, m, y, k, max) };
-            let out = &mut dst[i * 48..(i + 1) * 48];
-            for j in 0..8 {
-                out[j * 6..j * 6 + 2].copy_from_slice(&(r[j] as u16).to_ne_bytes());
-                out[j * 6 + 2..j * 6 + 4].copy_from_slice(&(g[j] as u16).to_ne_bytes());
-                out[j * 6 + 4..j * 6 + 6].copy_from_slice(&(b[j] as u16).to_ne_bytes());
+            // SAFETY: block bounds match `pixels / 8` and unaligned loads/stores need no alignment.
+            unsafe {
+                let v0 = _mm256_loadu_si256(src.as_ptr().add(i * 64).cast());
+                let v1 = _mm256_loadu_si256(src.as_ptr().add(i * 64 + 32).cast());
+                let p0 = _mm256_permutevar8x32_epi32(v0, idx_cm_yk);
+                let p1 = _mm256_permutevar8x32_epi32(v1, idx_cm_yk);
+                let cm = _mm256_permute2x128_si256(p0, p1, 0x20);
+                let yk = _mm256_permute2x128_si256(p0, p1, 0x31);
+                let c = _mm256_and_si256(cm, mask);
+                let m = _mm256_srli_epi32(cm, 16);
+                let y = _mm256_and_si256(yk, mask);
+                let k = _mm256_srli_epi32(yk, 16);
+                let (r, g, b) = convert_vec(c, m, y, k, max);
+                let rg = _mm256_or_si256(r, _mm256_slli_epi32(g, 16));
+                let rg_lo = _mm256_castsi256_si128(rg);
+                let rg_hi = _mm256_extracti128_si256(rg, 1);
+                let b_lo = _mm256_castsi256_si128(b);
+                let b_hi = _mm256_extracti128_si256(b, 1);
+                let out = dst.as_mut_ptr().add(i * 48);
+                macro_rules! store_px {
+                    ($at:expr, $rg:expr, $b:expr, $lane:literal) => {
+                        std::ptr::write_unaligned(
+                            out.add($at).cast::<i32>(),
+                            _mm_extract_epi32($rg, $lane),
+                        );
+                        std::ptr::write_unaligned(
+                            out.add($at + 4).cast::<u16>(),
+                            _mm_extract_epi32($b, $lane) as u16,
+                        );
+                    };
+                }
+                store_px!(0, rg_lo, b_lo, 0);
+                store_px!(6, rg_lo, b_lo, 1);
+                store_px!(12, rg_lo, b_lo, 2);
+                store_px!(18, rg_lo, b_lo, 3);
+                store_px!(24, rg_hi, b_hi, 0);
+                store_px!(30, rg_hi, b_hi, 1);
+                store_px!(36, rg_hi, b_hi, 2);
+                store_px!(42, rg_hi, b_hi, 3);
             }
         }
         let done = blocks * 8;
@@ -591,28 +628,59 @@ mod avx2 {
         let pixels = src.len() / 10;
         let blocks = pixels / 8;
         let max = _mm256_set1_ps(65535.0);
+        let mask = _mm256_set1_epi32(0xFFFF);
         for i in 0..blocks {
             let chunk = &src[i * 80..(i + 1) * 80];
-            let mut c = [0i32; 8];
-            let mut m = [0i32; 8];
-            let mut y = [0i32; 8];
-            let mut k = [0i32; 8];
-            let mut a = [[0u8; 2]; 8];
-            for j in 0..8 {
-                let p = &chunk[j * 10..j * 10 + 10];
-                c[j] = i32::from(u16::from_ne_bytes([p[0], p[1]]));
-                m[j] = i32::from(u16::from_ne_bytes([p[2], p[3]]));
-                y[j] = i32::from(u16::from_ne_bytes([p[4], p[5]]));
-                k[j] = i32::from(u16::from_ne_bytes([p[6], p[7]]));
-                a[j] = [p[8], p[9]];
-            }
-            let (r, g, b) = unsafe { convert_8(c, m, y, k, max) };
-            let out = &mut dst[i * 64..(i + 1) * 64];
-            for j in 0..8 {
-                out[j * 8..j * 8 + 2].copy_from_slice(&(r[j] as u16).to_ne_bytes());
-                out[j * 8 + 2..j * 8 + 4].copy_from_slice(&(g[j] as u16).to_ne_bytes());
-                out[j * 8 + 4..j * 8 + 6].copy_from_slice(&(b[j] as u16).to_ne_bytes());
-                out[j * 8 + 6..j * 8 + 8].copy_from_slice(&a[j]);
+            let read_i32 = |at: usize| {
+                i32::from_le_bytes([chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3]])
+            };
+            let read_u16 = |at: usize| i32::from(u16::from_le_bytes([chunk[at], chunk[at + 1]]));
+            // SAFETY: block bounds match `pixels / 8` and unaligned stores need no alignment.
+            unsafe {
+                let cm = _mm256_setr_epi32(
+                    read_i32(0),
+                    read_i32(10),
+                    read_i32(20),
+                    read_i32(30),
+                    read_i32(40),
+                    read_i32(50),
+                    read_i32(60),
+                    read_i32(70),
+                );
+                let yk = _mm256_setr_epi32(
+                    read_i32(4),
+                    read_i32(14),
+                    read_i32(24),
+                    read_i32(34),
+                    read_i32(44),
+                    read_i32(54),
+                    read_i32(64),
+                    read_i32(74),
+                );
+                let a = _mm256_setr_epi32(
+                    read_u16(8),
+                    read_u16(18),
+                    read_u16(28),
+                    read_u16(38),
+                    read_u16(48),
+                    read_u16(58),
+                    read_u16(68),
+                    read_u16(78),
+                );
+                let c = _mm256_and_si256(cm, mask);
+                let m = _mm256_srli_epi32(cm, 16);
+                let y = _mm256_and_si256(yk, mask);
+                let k = _mm256_srli_epi32(yk, 16);
+                let (r, g, b) = convert_vec(c, m, y, k, max);
+                let rg = _mm256_or_si256(r, _mm256_slli_epi32(g, 16));
+                let ba = _mm256_or_si256(b, _mm256_slli_epi32(a, 16));
+                let lo = _mm256_unpacklo_epi32(rg, ba);
+                let hi = _mm256_unpackhi_epi32(rg, ba);
+                let out0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+                let out1 = _mm256_permute2x128_si256(lo, hi, 0x31);
+                let out = dst.as_mut_ptr().add(i * 64);
+                _mm256_storeu_si256(out.cast(), out0);
+                _mm256_storeu_si256(out.add(32).cast(), out1);
             }
         }
         let done = blocks * 8;
