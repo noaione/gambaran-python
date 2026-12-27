@@ -232,8 +232,14 @@ fn remap(
     const BLOCK: usize = 4096;
     let from = top(raster.sample(), raster.bit_depth);
     let to = top(sample, depth);
-    let pixels = raster.width as usize * raster.height as usize;
-    let mut data = reserve(pixels.saturating_mul(channels * sample_bytes(depth)))?;
+    let pixels = (raster.width as usize)
+        .checked_mul(raster.height as usize)
+        .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
+    let byte_len = pixels
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(sample_bytes(depth)))
+        .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
+    let mut data = reserve(byte_len)?;
     let mut input = Vec::with_capacity(BLOCK * raster.channels);
     let mut output = vec![0.0f32; BLOCK * channels];
     let step = BLOCK * raster.channels * sample_bytes(raster.bit_depth);
@@ -283,8 +289,14 @@ fn pick_channels<const B: usize, const IN: usize, const OUT: usize>(
 /// [`pick_channels`] for a raster: no arithmetic, so the depth stays.
 pub(crate) fn shuffle(raster: &Raster, pick: &[usize]) -> Result<Raster> {
     let depth = raster.bit_depth;
-    let pixels = raster.width as usize * raster.height as usize;
-    let mut data = reserve(pixels.saturating_mul(pick.len() * sample_bytes(depth)))?;
+    let pixels = (raster.width as usize)
+        .checked_mul(raster.height as usize)
+        .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
+    let byte_len = pixels
+        .checked_mul(pick.len())
+        .and_then(|n| n.checked_mul(sample_bytes(depth)))
+        .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
+    let mut data = reserve(byte_len)?;
     data.resize(data.capacity(), 0);
     let mut opaque = Vec::new();
     let full = top(raster.sample(), depth);
@@ -672,7 +684,9 @@ fn requantize(layout: Layout, planes: &[&Raster], out: Layout) -> Result<Vec<Ras
 }
 
 fn opaque(width: u32, height: u32, depth: u8, sample: SampleType) -> Result<Raster> {
-    let pixels = width as usize * height as usize;
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
     store(
         width,
         height,

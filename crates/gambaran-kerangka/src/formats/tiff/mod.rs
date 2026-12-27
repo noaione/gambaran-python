@@ -2328,14 +2328,26 @@ fn read_samples(
     let chunks = Chunks::new(ifd, width, height, samples, planar, data)?;
     let chunk_samples = if planar { 1 } else { samples };
     let out_bytes = layout.sample_bytes;
-    let pixels = width as usize * height as usize;
-    let plane_bytes = pixels * out_bytes;
     let kept = layout.channels;
+    let (plane_bytes, buffer_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| {
+            let plane_bytes = pixels.checked_mul(out_bytes)?;
+            let buffer_len = plane_bytes.checked_mul(kept)?;
+            Some((plane_bytes, buffer_len))
+        })
+        .ok_or_else(|| {
+            image_error(
+                "decode",
+                path,
+                "a page is larger than this platform can hold",
+            )
+        })?;
     let base_channels = kept - usize::from(layout.alpha_sample.is_some());
     let out_samples = if planar { 1 } else { kept };
     let planes = if planar { kept } else { 1 };
     let stride = if planar { plane_bytes } else { 0 };
-    let mut buffer = vec![0u8; plane_bytes * kept];
+    let mut buffer = vec![0u8; buffer_len];
     let t4_options = number(ifd, T4_OPTIONS, 0) as u32;
     let uniform_bits = layout
         .bits_per_sample
@@ -2917,7 +2929,10 @@ fn lerc_native(
     out_bytes: usize,
 ) -> Result<Vec<u8>> {
     use lerc_core::PixelData;
-    let mut out = Vec::with_capacity(expected_samples * out_bytes);
+    let cap = expected_samples
+        .checked_mul(out_bytes)
+        .ok_or_else(|| ImgSeqError::new("a lerc blob is larger than this platform can hold"))?;
+    let mut out = Vec::with_capacity(cap);
     match (bits, float, pixels) {
         (8, false, PixelData::U8(values)) => {
             if values.len() != expected_samples {
@@ -3028,7 +3043,10 @@ fn assemble_old_jpeg_tables(ifd: &Ifd, file_data: &[u8], path: &Path) -> Result<
     for (i, &offset) in q_offsets.iter().take(4).enumerate() {
         let start = usize::try_from(offset)
             .map_err(|_| image_error("decode", path, "an old jpeg table offset overflows"))?;
-        let table = file_data.get(start..start + 64).ok_or_else(|| {
+        let end = start
+            .checked_add(64)
+            .ok_or_else(|| image_error("decode", path, "an old jpeg table offset overflows"))?;
+        let table = file_data.get(start..end).ok_or_else(|| {
             image_error(
                 "decode",
                 path,
@@ -3042,7 +3060,10 @@ fn assemble_old_jpeg_tables(ifd: &Ifd, file_data: &[u8], path: &Path) -> Result<
         for (i, &offset) in numbers(ifd, tag).iter().take(4).enumerate() {
             let start = usize::try_from(offset)
                 .map_err(|_| image_error("decode", path, "an old jpeg table offset overflows"))?;
-            let lengths = file_data.get(start..start + 16).ok_or_else(|| {
+            let lengths_end = start
+                .checked_add(16)
+                .ok_or_else(|| image_error("decode", path, "an old jpeg table offset overflows"))?;
+            let lengths = file_data.get(start..lengths_end).ok_or_else(|| {
                 image_error("decode", path, "an old jpeg huffman table is cut short")
             })?;
             let codes: usize = lengths.iter().map(|&v| usize::from(v)).sum();
@@ -3053,7 +3074,10 @@ fn assemble_old_jpeg_tables(ifd: &Ifd, file_data: &[u8], path: &Path) -> Result<
                     "an old jpeg huffman table is too large",
                 ));
             }
-            let table = file_data.get(start..start + 16 + codes).ok_or_else(|| {
+            let table_end = lengths_end
+                .checked_add(codes)
+                .ok_or_else(|| image_error("decode", path, "an old jpeg table offset overflows"))?;
+            let table = file_data.get(start..table_end).ok_or_else(|| {
                 image_error("decode", path, "an old jpeg huffman table is cut short")
             })?;
             out.extend_from_slice(&[0xff, 0xc4]);
@@ -3284,7 +3308,9 @@ fn jpeg2000_raster(
         ));
     }
     let (width, height) = (image.width(), image.height());
-    let pixels = width as usize * height as usize;
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| image_error("decode", path, "a jpeg 2000 strip is too large"))?;
     let (sample_bytes, expected) = if float && depth == 32 {
         (4, 32)
     } else if depth == 16 {
@@ -3351,9 +3377,15 @@ fn ycbcr_planes(
     let (across, down) = (usize::from(horiz), usize::from(vert));
     let chroma_width = (width as usize).div_ceil(across);
     let chroma_height = (height as usize).div_ceil(down);
-    let mut luma = vec![0u8; width as usize * height as usize];
-    let mut blue = vec![0u8; chroma_width * chroma_height];
-    let mut red = vec![0u8; chroma_width * chroma_height];
+    let luma_len = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| image_error("decode", path, "a ycbcr page is too large"))?;
+    let chroma_len = chroma_width
+        .checked_mul(chroma_height)
+        .ok_or_else(|| image_error("decode", path, "a ycbcr page is too large"))?;
+    let mut luma = vec![0u8; luma_len];
+    let mut blue = vec![0u8; chroma_len];
+    let mut red = vec![0u8; chroma_len];
 
     if matches!(compression, OLD_JPEG | MODERN_JPEG) {
         for index in 0..chunks.len() {
@@ -3413,8 +3445,12 @@ fn ycbcr_planes(
         }
         let unit_columns = (chunk_width as usize).div_ceil(across);
         let unit_rows = (stored_rows as usize).div_ceil(down);
-        let row_bytes = unit_columns * unit;
-        let limit = row_bytes * unit_rows;
+        let row_bytes = unit_columns
+            .checked_mul(unit)
+            .ok_or_else(|| image_error("decode", path, "a ycbcr chunk is too large"))?;
+        let limit = row_bytes
+            .checked_mul(unit_rows)
+            .ok_or_else(|| image_error("decode", path, "a ycbcr chunk is too large"))?;
         let raw = decoder.decode(&mut state, index, limit, chunk_width, stored_rows)?;
         // A strip that covers the screen's full width and a whole number of
         // unit rows needs no per-sample bounds checks, which is the common
@@ -3515,7 +3551,10 @@ fn palette_indices(
     let predictor = predictor(ifd);
     let _ = order;
     let chunks = Chunks::new(ifd, width, height, 1, false, data)?;
-    let mut indices = vec![0u16; width as usize * height as usize];
+    let index_len = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| image_error("decode", path, "a palette page is too large"))?;
+    let mut indices = vec![0u16; index_len];
     let decoder = ChunkDecoder {
         data,
         chunks: &chunks,
@@ -3660,7 +3699,12 @@ fn palette_buffer(
     let sample_bytes = if depth == 8 { 1 } else { 2 };
     let in_low_byte = sample_bytes == 1 && colour_map.iter().all(|&v| v < 256);
     let shift = if in_low_byte { 0 } else { 16 - depth };
-    let mut out = Vec::with_capacity(indices.len() * 3 * sample_bytes);
+    let out_len = indices
+        .len()
+        .checked_mul(3)
+        .and_then(|n| n.checked_mul(sample_bytes))
+        .ok_or_else(|| image_error("decode", path, "a palette page is too large"))?;
+    let mut out = Vec::with_capacity(out_len);
     for index in &indices {
         let index = usize::from(*index);
         for channel in 0..3 {
@@ -3846,7 +3890,12 @@ fn ycbcr_to_rgb(
     let chroma_width = width.div_ceil(horiz);
     let chroma_height = height.div_ceil(vert);
     let (luma, blue, red) = (&planes[0], &planes[1], &planes[2]);
-    let mut out = Vec::with_capacity(width * height * 3);
+    let mut out = Vec::with_capacity(
+        width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .expect("ycbcr rgb output fits in memory"),
+    );
     for y in 0..height {
         for x in 0..width {
             let at = (y / vert).min(chroma_height - 1) * chroma_width

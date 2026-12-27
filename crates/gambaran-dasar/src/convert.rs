@@ -85,7 +85,12 @@ pub fn yuv_to_rgb(
     // chromas, so there is nothing to compute.
     if cicp.is_some_and(|cicp| cicp.matrix == 0) && format.sub_sampling() == (0, 0) {
         let bytes = format.bytes_per_sample();
-        let mut out = Vec::with_capacity(w * h * 3 * bytes);
+        let cap = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_mul(bytes))
+            .ok_or_else(|| ImgSeqError::new("image does not fit in memory"))?;
+        let mut out = Vec::with_capacity(cap);
         for ((g, b), r) in y
             .chunks_exact(bytes)
             .zip(u.chunks_exact(bytes))
