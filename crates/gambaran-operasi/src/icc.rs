@@ -375,10 +375,10 @@ impl Leg {
     }
 
     /// Moves samples as stored in an image.
-    fn bytes(&self, input: Vec<u8>, width: usize, threads: usize) -> Result<Vec<u8>> {
+    fn bytes(&self, input: &[u8], width: usize, threads: usize) -> Result<Vec<u8>> {
         let counts = (self.from, self.to);
         Ok(match &self.executor {
-            Executor::Byte(executor) => apply(executor.as_ref(), &input, counts, width, threads)?,
+            Executor::Byte(executor) => apply(executor.as_ref(), input, counts, width, threads)?,
             Executor::Word(executor) => {
                 let words: Vec<u16> = input
                     .as_chunks::<2>()
@@ -393,7 +393,7 @@ impl Leg {
             }
             Executor::Float(_) => {
                 let mut floats = Vec::new();
-                load_into(&input, 32, SampleType::Float, &mut floats);
+                load_into(input, 32, SampleType::Float, &mut floats);
                 self.floats(&floats, width, threads)?
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())
@@ -753,17 +753,22 @@ impl Pipeline {
         let pixels = width * raster.height as usize;
         let plan = self.plan(depth)?;
 
-        let mut colour = reserve(pixels * from * bytes)?;
         let mut coverage = Vec::new();
-        for pixel in raster.data.chunks_exact(raster.channels * bytes) {
-            colour.extend_from_slice(&pixel[..from * bytes]);
-            if alpha {
-                coverage.extend_from_slice(&pixel[from * bytes..]);
+        let colour: std::borrow::Cow<'_, [u8]> = if !alpha && raster.channels == from {
+            std::borrow::Cow::Borrowed(&raster.data)
+        } else {
+            let mut colour = reserve(pixels * from * bytes)?;
+            for pixel in raster.data.chunks_exact(raster.channels * bytes) {
+                colour.extend_from_slice(&pixel[..from * bytes]);
+                if alpha {
+                    coverage.extend_from_slice(&pixel[from * bytes..]);
+                }
             }
-        }
+            std::borrow::Cow::Owned(colour)
+        };
 
         let converted = match plan.as_ref() {
-            Plan::Direct(leg) => leg.bytes(colour, width, threads)?,
+            Plan::Direct(leg) => leg.bytes(&colour, width, threads)?,
             Plan::Floats {
                 before,
                 first,
