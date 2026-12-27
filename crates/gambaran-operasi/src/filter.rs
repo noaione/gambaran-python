@@ -511,6 +511,8 @@ struct Matcher<'a> {
     palette: &'a [Colour],
     /// Low bits ignored before matching. Pillow ignores two for RGB.
     coarse: u8,
+    /// Direct 64×64×64 cache for opaque `coarse == 2` RGB keys (sentinel `u16::MAX`).
+    flat: Option<Vec<u16>>,
     seen: HashMap<[u8; 4], u8>,
 }
 
@@ -518,6 +520,19 @@ impl Matcher<'_> {
     fn index(&mut self, colour: [i32; 4]) -> u8 {
         let mask = !0u8 << self.coarse.min(7);
         let key = colour.map(|v| v as u8 & mask);
+        if key[3] == 252
+            && let Some(flat) = self.flat.as_mut()
+        {
+            let slot =
+                (usize::from(key[0]) << 10) | (usize::from(key[1]) << 4) | usize::from(key[2] >> 2);
+            let cached = flat[slot];
+            if cached != u16::MAX {
+                return cached as u8;
+            }
+            let found = nearest(self.palette, key.map(i32::from));
+            flat[slot] = u16::from(found);
+            return found;
+        }
         let palette = self.palette;
         *self
             .seen
@@ -539,6 +554,8 @@ pub fn map(
     let mut matcher = Matcher {
         palette,
         coarse,
+        // Only allocate the 512 KB table when the image is large enough to pay for it.
+        flat: (coarse == 2 && pixels.len() >= 16_384).then(|| vec![u16::MAX; 64 * 64 * 64]),
         seen: HashMap::new(),
     };
     if !dither {
