@@ -214,12 +214,12 @@ impl Reader {
                         if name == b"ICCRGBG1012" {
                             let icc = reader.icc_profile.get_or_insert_with(Vec::new);
                             for block in blocks {
-                                icc.extend_from_slice(&block);
+                                icc.extend_from_slice(block);
                             }
                         } else if name == b"NETSCAPE2.0" {
                             // The first sub-block is `[1, lo, hi]`; the rest are
                             // not the loop count.
-                            if let Some([1, low, high]) = blocks.first().map(Vec::as_slice) {
+                            if let Some([1, low, high]) = blocks.first().copied() {
                                 let count = u16::from_le_bytes([*low, *high]);
                                 reader.repeat = if count == 0 {
                                     Repeat::Infinite
@@ -262,7 +262,7 @@ impl Reader {
                     let data = {
                         let mut data = Vec::new();
                         while let Some(block) = cursor.sub_block("an image")? {
-                            data.extend_from_slice(&block);
+                            data.extend_from_slice(block);
                         }
                         data
                     };
@@ -537,9 +537,13 @@ impl Reader {
         let entries = palette.len() / 3;
         rgba.resize(pixels * 4, 0);
         if frame.interlaced {
+            let mut lut = [[0u8; 4]; 256];
+            for (slot, slot_index) in lut.iter_mut().zip(0u8..=255) {
+                write_pixel(slot, palette, entries, frame.transparent, slot_index);
+            }
             self.indices_into(index, indices, ordered)?;
             for (pixel, &index) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(indices.iter()) {
-                write_pixel(pixel, palette, entries, frame.transparent, index);
+                *pixel = lut[usize::from(index)];
             }
             return Ok(());
         }
@@ -548,6 +552,10 @@ impl Reader {
         // index frame first. A chunk is large enough that the decode call is
         // not dominated by its own setup, and the map happens while the indices
         // are still hot.
+        let mut lut = [[0u8; 4]; 256];
+        for (slot, slot_index) in lut.iter_mut().zip(0u8..=255) {
+            write_pixel(slot, palette, entries, frame.transparent, slot_index);
+        }
         let mut decoder = weezl::decode::Decoder::new(weezl::BitOrder::Lsb, frame.min_code_size);
         let mut chunk = [0u8; 65_536];
         let (mut read, mut written) = (0usize, 0usize);
@@ -564,7 +572,7 @@ impl Reader {
                 .iter_mut()
                 .zip(chunk[..produced].iter())
             {
-                write_pixel(pixel, palette, entries, frame.transparent, index);
+                *pixel = lut[usize::from(index)];
             }
             written += produced;
             match step
@@ -808,12 +816,12 @@ impl<'a> Cursor<'a> {
     }
 
     /// One length-prefixed sub-block, or `None` at the zero terminator.
-    fn sub_block(&mut self, what: &str) -> Result<Option<Vec<u8>>> {
+    fn sub_block(&mut self, what: &str) -> Result<Option<&'a [u8]>> {
         let length = self.byte(what)?;
         if length == 0 {
             return Ok(None);
         }
-        Ok(Some(self.take(usize::from(length), what)?.to_vec()))
+        Ok(Some(self.take(usize::from(length), what)?))
     }
 
     fn skip_sub_blocks(&mut self, what: &str) -> Result<()> {
