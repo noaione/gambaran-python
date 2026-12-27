@@ -280,25 +280,35 @@ pub fn flatten(raster: &Raster, background: &[f32]) -> Result<Raster> {
         return Err(ImgSeqError::new("an image has no channels"));
     }
     let colour = channels - 1;
-    let full = opaque(raster.bit_depth);
-    let mut values = Vec::new();
-    load_into(&raster.data, raster.bit_depth, raster.sample(), &mut values);
-    let samples = values.chunks_exact(channels).flat_map(|pixel| {
-        let share = (pixel[colour] / full).clamp(0.0, 1.0);
-        pixel[..colour]
-            .iter()
-            .zip(background)
-            .map(move |(&value, &under)| under + (value - under) * share)
-    });
+    let depth = raster.bit_depth;
+    let sample = raster.sample();
+    let bytes = sample_bytes(depth);
+    let full = opaque(depth);
+    let inv_full = 1.0 / full;
     let pixels = raster.width as usize * raster.height as usize;
-    let mut data = reserve(pixels * colour * sample_bytes(raster.bit_depth))?;
-    store_into(raster.bit_depth, raster.sample(), samples, &mut data);
+    let mut data = reserve(pixels * colour * bytes)?;
+    const CHUNK_PIXELS: usize = 4096;
+    let chunk_bytes = CHUNK_PIXELS * channels * bytes;
+    let mut values = Vec::with_capacity(CHUNK_PIXELS.min(pixels) * channels);
+    let mut out = Vec::with_capacity(CHUNK_PIXELS.min(pixels) * colour);
+    for chunk in raster.data.chunks(chunk_bytes) {
+        values.clear();
+        load_into(chunk, depth, sample, &mut values);
+        out.clear();
+        for pixel in values.chunks_exact(channels) {
+            let share = (pixel[colour] * inv_full).clamp(0.0, 1.0);
+            for (&value, &under) in pixel[..colour].iter().zip(background) {
+                out.push(under + (value - under) * share);
+            }
+        }
+        store_into(depth, sample, out.iter().copied(), &mut data);
+    }
     Ok(raster_with(
         raster.width,
         raster.height,
         colour,
-        raster.bit_depth,
-        raster.sample(),
+        depth,
+        sample,
         data,
     ))
 }
