@@ -188,13 +188,11 @@ pub(crate) fn cut(picture: Coded, crop: Crop, path: &Path) -> Result<Coded> {
                 coded_plane(picture.layout, index, picture.width, picture.height).0 * bytes;
             let (left, top) = coded_plane(picture.layout, index, x, y);
             let (columns, rows) = coded_plane(picture.layout, index, width, height);
-            plane
-                .chunks_exact(stride)
-                .skip(top)
-                .take(rows)
-                .flat_map(|row| &row[left * bytes..(left + columns) * bytes])
-                .copied()
-                .collect()
+            let mut out = Vec::with_capacity(columns * rows * bytes);
+            for row in plane.chunks_exact(stride).skip(top).take(rows) {
+                out.extend_from_slice(&row[left * bytes..(left + columns) * bytes]);
+            }
+            out
         })
         .collect();
     Ok(Coded {
