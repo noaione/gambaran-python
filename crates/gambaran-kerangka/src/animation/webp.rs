@@ -199,19 +199,21 @@ impl Canvas {
         let frame_width = width as usize;
         let columns = frame_width.min(self.width.saturating_sub(x as usize));
         let rows = (height as usize).min(self.height.saturating_sub(y as usize));
+        let row_bytes = columns * 4;
         for row in 0..rows {
+            let source = row * frame_width * 4;
+            let target = ((y as usize + row) * self.width + x as usize) * 4;
+            if !blend {
+                self.pixels[target..target + row_bytes]
+                    .copy_from_slice(&frame[source..source + row_bytes]);
+                continue;
+            }
             for column in 0..columns {
-                let source = (row * frame_width + column) * 4;
-                let target = ((y as usize + row) * self.width + (x as usize + column)) * 4;
-                let sample: [u8; 4] = frame[source..source + 4].try_into().expect("four samples");
-                if blend {
-                    let under: [u8; 4] = self.pixels[target..target + 4]
-                        .try_into()
-                        .expect("four samples");
-                    self.pixels[target..target + 4].copy_from_slice(&over(sample, under));
-                } else {
-                    self.pixels[target..target + 4].copy_from_slice(&sample);
-                }
+                let s = source + column * 4;
+                let t = target + column * 4;
+                let sample: [u8; 4] = frame[s..s + 4].try_into().expect("four samples");
+                let under: [u8; 4] = self.pixels[t..t + 4].try_into().expect("four samples");
+                self.pixels[t..t + 4].copy_from_slice(&over(sample, under));
             }
         }
         self.pixels.clone()
@@ -360,6 +362,8 @@ pub fn segment_info(
 /// One pass over the container, which is what a source keeps per request.
 struct Source {
     image_source: ImageSource,
+    /// Cached file bytes so subsequent frames do not re-read the container.
+    bytes: Option<std::sync::Arc<[u8]>>,
     /// What the container states, kept so a decode needs no second walk.
     animation: Animation,
     transform: crate::pixel::Transform,
@@ -377,6 +381,7 @@ impl Source {
     ) -> Self {
         Self {
             image_source: image_source.clone(),
+            bytes: None,
             canvas: Canvas::new(animation.width, animation.height),
             animation: animation.clone(),
             transform,
@@ -399,7 +404,14 @@ impl Source {
         let label = self.image_source.label_path();
         // The bytes are read once for the whole pass rather than once per
         // frame: a frame's payload is addressed by offset into this file.
-        let data = self.image_source.read_all()?;
+        let data = match &self.bytes {
+            Some(bytes) => std::sync::Arc::clone(bytes),
+            None => {
+                let loaded = self.image_source.read_all()?;
+                self.bytes = Some(std::sync::Arc::clone(&loaded));
+                loaded
+            }
+        };
         while self.next <= index {
             let Some(frame) = self.animation.frames.get(self.next) else {
                 return Err(ImgSeqError::new(format!(

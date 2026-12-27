@@ -389,6 +389,7 @@ pub fn image_info(
         .as_deref()
         .and_then(orientation_of)
         .unwrap_or(Orientation::NoTransforms);
+    let yuv_format = output_format_source(source, color_type);
     Ok(Some(ImageInfo {
         extra: Default::default(),
         route: None,
@@ -405,7 +406,7 @@ pub fn image_info(
         exif,
         // A webp states no colour code of its own, but a lossy one is defined as
         // limited range bt.601 yuv, and planes read as full range wash out.
-        cicp: output_format_source(source, color_type).map(|_| Cicp {
+        cicp: yuv_format.map(|_| Cicp {
             primaries: 2,
             transfer: 2,
             matrix: 6,
@@ -419,7 +420,7 @@ pub fn image_info(
         } else {
             Transform::IDENTITY
         },
-        format: output_format_source(source, color_type)
+        format: yuv_format
             .or_else(|| PixelFormat::from_color_type(color_type))
             .ok_or_else(|| {
                 ImgSeqError::new(format!(
