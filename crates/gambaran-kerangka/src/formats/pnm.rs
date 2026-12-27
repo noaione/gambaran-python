@@ -596,10 +596,26 @@ fn raster(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
         let packed = body
             .get(..needed)
             .ok_or_else(|| ImgSeqError::new("the raster is truncated"))?;
-        for y in (0..height).rev() {
-            for x in (0..width).rev() {
-                let bit = (packed[y * line + x / 8] >> (7 - (x % 8))) & 1;
-                out[y * width + x] = 1 - bit;
+        let full_bytes = width / 8;
+        let rem = width % 8;
+        for (src_row, dst_row) in packed.chunks_exact(line).zip(out.chunks_exact_mut(width)) {
+            for (&byte, dst) in src_row[..full_bytes].iter().zip(dst_row.chunks_exact_mut(8)) {
+                let inv = !byte;
+                dst[0] = (inv >> 7) & 1;
+                dst[1] = (inv >> 6) & 1;
+                dst[2] = (inv >> 5) & 1;
+                dst[3] = (inv >> 4) & 1;
+                dst[4] = (inv >> 3) & 1;
+                dst[5] = (inv >> 2) & 1;
+                dst[6] = (inv >> 1) & 1;
+                dst[7] = inv & 1;
+            }
+            if rem > 0 {
+                let inv = !src_row[full_bytes];
+                let dst = &mut dst_row[full_bytes * 8..];
+                for (i, slot) in dst.iter_mut().enumerate().take(rem) {
+                    *slot = (inv >> (7 - i)) & 1;
+                }
             }
         }
     } else if header.ascii {
@@ -654,7 +670,7 @@ fn raster(header: &Header, data: &[u8]) -> Result<Vec<u8>> {
 /// is a false limit on the format rather than a rule of it. The parse says when
 /// it needs more; [`HEAD_LIMIT`] is where a file that never parses stops being
 /// read, and it bounds what a malformed one can make this reader allocate.
-const HEAD_WINDOW: usize = 64 * 1024;
+const HEAD_WINDOW: usize = 4 * 1024;
 const HEAD_LIMIT: usize = 1024 * 1024;
 
 /// Reads a header from an open, growing the window while the parse needs more.
