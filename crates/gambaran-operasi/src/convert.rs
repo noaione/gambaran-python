@@ -144,18 +144,23 @@ pub fn store_into(
     let quantize32 = |value: f32, min: f32, max: f32| value.clamp(min, max).round();
     match (depth, sample) {
         (32, SampleType::Float) => data.extend(samples.flat_map(f32::to_ne_bytes)),
-        (32, SampleType::Signed) => data.extend(samples.flat_map(|v| {
-            (quantize64(v, i32::MIN as f64, i32::MAX as f64) as i32).to_ne_bytes()
-        })),
+        (32, SampleType::Signed) => {
+            data.extend(samples.flat_map(|v| {
+                (quantize64(v, i32::MIN as f64, i32::MAX as f64) as i32).to_ne_bytes()
+            }))
+        }
         (32, SampleType::Integer) => data.extend(
             samples.flat_map(|v| (quantize64(v, 0.0, u32::MAX as f64) as u32).to_ne_bytes()),
         ),
         (9..=24, SampleType::Signed) => {
-            let (min, max) = (-(1i32 << (depth - 1)) as f32, ((1i32 << (depth - 1)) - 1) as f32);
+            let (min, max) = (
+                -(1i32 << (depth - 1)) as f32,
+                ((1i32 << (depth - 1)) - 1) as f32,
+            );
             data.extend(samples.flat_map(|v| (quantize32(v, min, max) as i16).to_ne_bytes()));
         }
         (9..=24, _) => {
-            let max = white(depth) as f32;
+            let max = white(depth);
             data.extend(samples.flat_map(|v| (quantize32(v, 0.0, max) as u16).to_ne_bytes()));
         }
         (25.., SampleType::Signed) => {
@@ -174,7 +179,7 @@ pub fn store_into(
             data.extend(samples.map(|v| quantize32(v, min, max) as i8 as u8));
         }
         (_, _) => {
-            let max = white(depth) as f32;
+            let max = white(depth);
             data.extend(samples.map(|v| quantize32(v, 0.0, max) as u8));
         }
     }
