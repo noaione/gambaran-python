@@ -30,6 +30,7 @@ pub(super) const ZSTD: u16 = 50000;
 pub(super) struct DecompressState {
     lzw: Option<lzw::LzwDecoder>,
     fax: Option<fax::FaxDecoder>,
+    zstd: Option<ruzstd::decoding::FrameDecoder>,
     pub(super) predictor_scratch: Vec<u8>,
     flip_scratch: Vec<u8>,
     pub(super) jpeg_scratch: Vec<u8>,
@@ -81,8 +82,11 @@ impl DecompressState {
                 Ok(out)
             }
             ZSTD => {
-                let mut reader =
-                    ruzstd::decoding::StreamingDecoder::new(data).map_err(io::Error::other)?;
+                let frame = self
+                    .zstd
+                    .get_or_insert_with(ruzstd::decoding::FrameDecoder::new);
+                let mut reader = ruzstd::decoding::StreamingDecoder::new_with_decoder(data, frame)
+                    .map_err(io::Error::other)?;
                 read_up_to(&mut reader, dest)
             }
             other => Err(io::Error::other(format!(

@@ -1964,7 +1964,10 @@ fn unpack_bits_row(
         let shift = 16 - bits;
         let start = out.len();
         out.resize(start + count * 2, 0);
-        let mut acc = vec![0u32; samples];
+        let mut acc_stack = [0u32; 8];
+        let mut acc_heap =
+            (predictor == 2 && samples > acc_stack.len()).then(|| vec![0u32; samples]);
+        let acc = acc_heap.as_deref_mut().unwrap_or(&mut acc_stack);
         for i in 0..count {
             let bit = i * bits as usize;
             let byte = bit >> 3;
@@ -1999,7 +2002,10 @@ fn unpack_bits_row(
     let mut bit_buf = 0u64;
     let mut avail = 0u32;
     let mut input = row.iter();
-    let mut accum = vec![0u32; samples];
+    let mut accum_stack = [0u32; 8];
+    let mut accum_heap =
+        (predictor == 2 && samples > accum_stack.len()).then(|| vec![0u32; samples]);
+    let accum = accum_heap.as_deref_mut().unwrap_or(&mut accum_stack);
     for (i, &b) in sample_bits.iter().cycle().take(count).enumerate() {
         let bw = u32::from(b);
         while avail < bw {
@@ -3388,6 +3394,18 @@ fn ycbcr_planes(
     let mut red = vec![0u8; chroma_len];
 
     if matches!(compression, OLD_JPEG | MODERN_JPEG) {
+        let is_old = compression == OLD_JPEG;
+        let old_tables = if is_old && ifd.get(JPEG_TABLES).is_none() {
+            assemble_old_jpeg_tables(ifd, data, path)?
+        } else {
+            None
+        };
+        let tables = ifd
+            .get(JPEG_TABLES)
+            .and_then(|entry| entry.as_bytes())
+            .or(old_tables.as_deref());
+        let mut scratch = Vec::new();
+        let mut strip_rgb = Vec::new();
         for index in 0..chunks.len() {
             if chunks.is_sparse(index) {
                 continue;
@@ -3395,24 +3413,57 @@ fn ycbcr_planes(
             let (_, x0, y0, stored_rows, used_rows, chunk_width) = chunks.chunk(index);
             let used_columns = chunk_width.min(width - x0);
             let strip = chunk_bytes(data, &chunks, index, path)?;
-            let raster = jpeg_raster(ifd, data, strip, 6, chunk_width, stored_rows, 3, path)?;
-            if raster.channels != 3 || raster.width < used_columns || raster.height < used_rows {
-                return Err(image_error(
-                    "decode",
-                    path,
-                    "a jpeg strip decoded to fewer samples than the page states",
-                ));
-            }
-            let source_row = raster.width as usize * 3;
-            let target_row = width as usize;
-            for row in 0..used_rows as usize {
-                let y = y0 as usize + row;
-                let from = &raster.bytes[row * source_row..];
-                for column in 0..used_columns as usize {
-                    let x = x0 as usize + column;
-                    luma[y * target_row + x] = from[column * 3];
-                    blue[y * target_row + x] = from[column * 3 + 1];
-                    red[y * target_row + x] = from[column * 3 + 2];
+            let expected = (chunk_width as usize)
+                .checked_mul(stored_rows as usize)
+                .and_then(|n| n.checked_mul(3))
+                .ok_or_else(|| image_error("decode", path, "a jpeg strip is too large"))?;
+            strip_rgb.resize(expected, 0);
+            if jpeg_raster_into(
+                tables,
+                is_old,
+                (horiz, vert),
+                strip,
+                6,
+                chunk_width,
+                stored_rows,
+                3,
+                &mut strip_rgb,
+                &mut scratch,
+                path,
+            )? {
+                let source_row = chunk_width as usize * 3;
+                let target_row = width as usize;
+                for row in 0..used_rows as usize {
+                    let y = y0 as usize + row;
+                    let from = &strip_rgb[row * source_row..];
+                    for column in 0..used_columns as usize {
+                        let x = x0 as usize + column;
+                        luma[y * target_row + x] = from[column * 3];
+                        blue[y * target_row + x] = from[column * 3 + 1];
+                        red[y * target_row + x] = from[column * 3 + 2];
+                    }
+                }
+            } else {
+                let raster = jpeg_raster(ifd, data, strip, 6, chunk_width, stored_rows, 3, path)?;
+                if raster.channels != 3 || raster.width < used_columns || raster.height < used_rows
+                {
+                    return Err(image_error(
+                        "decode",
+                        path,
+                        "a jpeg strip decoded to fewer samples than the page states",
+                    ));
+                }
+                let source_row = raster.width as usize * 3;
+                let target_row = width as usize;
+                for row in 0..used_rows as usize {
+                    let y = y0 as usize + row;
+                    let from = &raster.bytes[row * source_row..];
+                    for column in 0..used_columns as usize {
+                        let x = x0 as usize + column;
+                        luma[y * target_row + x] = from[column * 3];
+                        blue[y * target_row + x] = from[column * 3 + 1];
+                        red[y * target_row + x] = from[column * 3 + 2];
+                    }
                 }
             }
         }
@@ -3683,10 +3734,6 @@ fn palette_buffer(
     bits: u8,
 ) -> Result<Vec<u8>> {
     let indices = palette_indices(ifd, data, order, path, width, height, bits)?;
-    let indices: Vec<u8> = indices
-        .into_iter()
-        .map(|index| u8::try_from(index).expect("<= 8-bit palette index fits in u8"))
-        .collect();
     let colour_map = numbers(ifd, COLOR_MAP);
     let entries = 1usize << bits;
     if colour_map.len() != 3 * entries {
