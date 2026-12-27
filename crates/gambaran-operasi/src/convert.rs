@@ -139,33 +139,43 @@ pub fn store_into(
     samples: impl Iterator<Item = f32>,
     data: &mut Vec<u8>,
 ) {
-    let quantize = |value: f32, min: f64, max: f64| f64::from(value).clamp(min, max).round();
+    let quantize64 = |value: f32, min: f64, max: f64| f64::from(value).clamp(min, max).round();
+    // f32 represents every integer up to 2^24 exactly, so <=24-bit paths avoid f64 round-trips.
+    let quantize32 = |value: f32, min: f32, max: f32| value.clamp(min, max).round();
     match (depth, sample) {
         (32, SampleType::Float) => data.extend(samples.flat_map(f32::to_ne_bytes)),
-        (32, SampleType::Signed) => data
-            .extend(samples.flat_map(|v| {
-                (quantize(v, i32::MIN as f64, i32::MAX as f64) as i32).to_ne_bytes()
-            })),
-        (32, SampleType::Integer) => data
-            .extend(samples.flat_map(|v| (quantize(v, 0.0, u32::MAX as f64) as u32).to_ne_bytes())),
-        (9.., SampleType::Signed) => {
+        (32, SampleType::Signed) => data.extend(samples.flat_map(|v| {
+            (quantize64(v, i32::MIN as f64, i32::MAX as f64) as i32).to_ne_bytes()
+        })),
+        (32, SampleType::Integer) => data.extend(
+            samples.flat_map(|v| (quantize64(v, 0.0, u32::MAX as f64) as u32).to_ne_bytes()),
+        ),
+        (9..=24, SampleType::Signed) => {
+            let (min, max) = (-(1i32 << (depth - 1)) as f32, ((1i32 << (depth - 1)) - 1) as f32);
+            data.extend(samples.flat_map(|v| (quantize32(v, min, max) as i16).to_ne_bytes()));
+        }
+        (9..=24, _) => {
+            let max = white(depth) as f32;
+            data.extend(samples.flat_map(|v| (quantize32(v, 0.0, max) as u16).to_ne_bytes()));
+        }
+        (25.., SampleType::Signed) => {
             let (min, max) = (-(1i64 << (depth - 1)), (1i64 << (depth - 1)) - 1);
             data.extend(
-                samples.flat_map(|v| (quantize(v, min as f64, max as f64) as i16).to_ne_bytes()),
+                samples.flat_map(|v| (quantize64(v, min as f64, max as f64) as i16).to_ne_bytes()),
             );
         }
-        (9.., _) => {
+        (25.., _) => {
             let max = white(depth) as f64;
-            data.extend(samples.flat_map(|v| (quantize(v, 0.0, max) as u16).to_ne_bytes()));
+            data.extend(samples.flat_map(|v| (quantize64(v, 0.0, max) as u16).to_ne_bytes()));
         }
         (_, SampleType::Signed) => {
-            let min = -(1i32 << (depth - 1)) as f64;
-            let max = ((1i32 << (depth - 1)) - 1) as f64;
-            data.extend(samples.map(|v| quantize(v, min, max) as i8 as u8));
+            let min = -(1i32 << (depth - 1)) as f32;
+            let max = ((1i32 << (depth - 1)) - 1) as f32;
+            data.extend(samples.map(|v| quantize32(v, min, max) as i8 as u8));
         }
         (_, _) => {
-            let max = white(depth) as f64;
-            data.extend(samples.map(|v| quantize(v, 0.0, max) as u8));
+            let max = white(depth) as f32;
+            data.extend(samples.map(|v| quantize32(v, 0.0, max) as u8));
         }
     }
 }
