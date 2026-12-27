@@ -320,15 +320,21 @@ fn lay_out(info: &ImageInfo, picture: DecodedYuv, expects_alpha: bool) -> Result
 }
 
 fn tight8(plane: &PlaneBuffer<u8>) -> Vec<u8> {
-    plane.rows().flatten().copied().collect()
+    let mut out = Vec::with_capacity(plane.width() * plane.height());
+    for row in plane.rows() {
+        out.extend_from_slice(row);
+    }
+    out
 }
 
 fn tight16(plane: &PlaneBuffer<u16>) -> Vec<u8> {
-    plane
-        .rows()
-        .flatten()
-        .flat_map(|sample| sample.to_ne_bytes())
-        .collect()
+    let mut out = Vec::with_capacity(plane.width() * plane.height() * 2);
+    for row in plane.rows() {
+        for &sample in row {
+            out.extend_from_slice(&sample.to_ne_bytes());
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -56,6 +56,15 @@ impl Entry<'_> {
         match &self.kind {
             b"ic04" => Some((16, 16)),
             b"ic05" => Some((32, 32)),
+            _ if is_png(self.payload) && self.payload.len() >= 24 => {
+                // Read width and height straight from PNG IHDR without copying the payload.
+                if &self.payload[12..16] != b"IHDR" {
+                    return None;
+                }
+                let width = u32::from_be_bytes(self.payload[16..20].try_into().ok()?);
+                let height = u32::from_be_bytes(self.payload[20..24].try_into().ok()?);
+                (width > 0 && height > 0).then_some((width, height))
+            }
             _ => payload_info(self.payload, Path::new("icns"))
                 .ok()
                 .flatten()

@@ -142,85 +142,142 @@ pub fn decode(info: &ImageInfo) -> Result<DecodedImage> {
     }
     let channels = image.channels as usize;
     let bgr = image.bgr && channels >= 3;
-    let mut buffer = Vec::with_capacity(expected);
-    match image.sample {
-        SampleType::U8 => {
-            for pixel in image.data.chunks_exact(channels) {
+    let buffer = if cfg!(target_endian = "little") {
+        let mut buffer = image.data;
+        match image.sample {
+            SampleType::U8 => {
                 if bgr {
-                    buffer.push(pixel[2]);
-                    buffer.push(pixel[1]);
-                    buffer.push(pixel[0]);
-                    buffer.extend_from_slice(&pixel[3..]);
-                } else {
-                    buffer.extend_from_slice(pixel);
+                    for pixel in buffer.chunks_exact_mut(channels) {
+                        pixel.swap(0, 2);
+                    }
                 }
+                buffer
             }
-        }
-        SampleType::U16 => {
-            for pixel in image.data.as_chunks::<2>().0.chunks_exact(channels) {
-                for &sample in pixel.iter() {
-                    let value = u16::from_le_bytes(sample);
-                    buffer.extend_from_slice(&value.to_ne_bytes());
+            SampleType::U16 => {
+                if bgr {
+                    swap_wide(&mut buffer, channels, 2);
                 }
+                buffer
             }
-            if bgr {
-                swap_wide(&mut buffer, channels, 2);
-            }
-        }
-        SampleType::F16 => {
-            for pixel in image.data.as_chunks::<2>().0.chunks_exact(channels) {
-                for &sample in pixel.iter() {
-                    let value = half::f16::from_bits(u16::from_le_bytes(sample)).to_f32();
-                    buffer.extend_from_slice(&value.to_ne_bytes());
+            SampleType::F32 => {
+                if bgr {
+                    swap_wide(&mut buffer, channels, 4);
                 }
+                buffer
             }
-            if bgr {
-                swap_wide(&mut buffer, channels, 4);
-            }
-        }
-        SampleType::F32 => {
-            for pixel in image.data.as_chunks::<4>().0.chunks_exact(channels) {
-                for &sample in pixel.iter() {
-                    let value = f32::from_bits(u32::from_le_bytes(sample));
-                    buffer.extend_from_slice(&value.to_ne_bytes());
+            SampleType::I16 | SampleType::I32 => {
+                if bgr {
+                    return Err(image_error(
+                        "decode",
+                        label,
+                        "a jpeg xr fixed-point colour image has no mode",
+                    ));
                 }
+                buffer
             }
-            if bgr {
-                swap_wide(&mut buffer, channels, 4);
+            SampleType::F16 => {
+                let mut out = Vec::with_capacity(expected);
+                for pixel in buffer.as_chunks::<2>().0.chunks_exact(channels) {
+                    for &sample in pixel.iter() {
+                        let value = half::f16::from_bits(u16::from_le_bytes(sample)).to_f32();
+                        out.extend_from_slice(&value.to_ne_bytes());
+                    }
+                }
+                if bgr {
+                    swap_wide(&mut out, channels, 4);
+                }
+                out
             }
-        }
-        SampleType::I16 => {
-            if bgr {
+            _ => {
                 return Err(image_error(
                     "decode",
                     label,
-                    "a jpeg xr fixed-point colour image has no mode",
+                    "a jpeg xr sample type is not one this reader decodes",
                 ));
             }
-            for &sample in image.data.as_chunks::<2>().0.iter() {
-                buffer.extend_from_slice(&(i16::from_le_bytes(sample)).to_ne_bytes());
-            }
         }
-        SampleType::I32 => {
-            if bgr {
+    } else {
+        let mut buffer = Vec::with_capacity(expected);
+        match image.sample {
+            SampleType::U8 => {
+                for pixel in image.data.chunks_exact(channels) {
+                    if bgr {
+                        buffer.push(pixel[2]);
+                        buffer.push(pixel[1]);
+                        buffer.push(pixel[0]);
+                        buffer.extend_from_slice(&pixel[3..]);
+                    } else {
+                        buffer.extend_from_slice(pixel);
+                    }
+                }
+            }
+            SampleType::U16 => {
+                for pixel in image.data.as_chunks::<2>().0.chunks_exact(channels) {
+                    for &sample in pixel.iter() {
+                        let value = u16::from_le_bytes(sample);
+                        buffer.extend_from_slice(&value.to_ne_bytes());
+                    }
+                }
+                if bgr {
+                    swap_wide(&mut buffer, channels, 2);
+                }
+            }
+            SampleType::F16 => {
+                for pixel in image.data.as_chunks::<2>().0.chunks_exact(channels) {
+                    for &sample in pixel.iter() {
+                        let value = half::f16::from_bits(u16::from_le_bytes(sample)).to_f32();
+                        buffer.extend_from_slice(&value.to_ne_bytes());
+                    }
+                }
+                if bgr {
+                    swap_wide(&mut buffer, channels, 4);
+                }
+            }
+            SampleType::F32 => {
+                for pixel in image.data.as_chunks::<4>().0.chunks_exact(channels) {
+                    for &sample in pixel.iter() {
+                        let value = f32::from_bits(u32::from_le_bytes(sample));
+                        buffer.extend_from_slice(&value.to_ne_bytes());
+                    }
+                }
+                if bgr {
+                    swap_wide(&mut buffer, channels, 4);
+                }
+            }
+            SampleType::I16 => {
+                if bgr {
+                    return Err(image_error(
+                        "decode",
+                        label,
+                        "a jpeg xr fixed-point colour image has no mode",
+                    ));
+                }
+                for &sample in image.data.as_chunks::<2>().0.iter() {
+                    buffer.extend_from_slice(&(i16::from_le_bytes(sample)).to_ne_bytes());
+                }
+            }
+            SampleType::I32 => {
+                if bgr {
+                    return Err(image_error(
+                        "decode",
+                        label,
+                        "a jpeg xr fixed-point colour image has no mode",
+                    ));
+                }
+                for &sample in image.data.as_chunks::<4>().0.iter() {
+                    buffer.extend_from_slice(&(i32::from_le_bytes(sample)).to_ne_bytes());
+                }
+            }
+            _ => {
                 return Err(image_error(
                     "decode",
                     label,
-                    "a jpeg xr fixed-point colour image has no mode",
+                    "a jpeg xr sample type is not one this reader decodes",
                 ));
             }
-            for &sample in image.data.as_chunks::<4>().0.iter() {
-                buffer.extend_from_slice(&(i32::from_le_bytes(sample)).to_ne_bytes());
-            }
         }
-        _ => {
-            return Err(image_error(
-                "decode",
-                label,
-                "a jpeg xr sample type is not one this reader decodes",
-            ));
-        }
-    }
+        buffer
+    };
     Ok(DecodedImage {
         width: image.width,
         height: image.height,
