@@ -33,6 +33,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   horizontal predictors over sub-byte samples, predictors on uncompressed
   pages ignored, and 8-bit low-byte `ColorMap` palettes.
 
+### Fixes
+
+- **HDR**: Fix possible overflowing when decoding some images
+
 ### Changed
 
 - **Crates:** the pyo3 bindings move to `gambaran-python` (Python package and

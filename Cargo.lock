@@ -433,7 +433,7 @@ dependencies = [
 [[package]]
 name = "jxl"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
 dependencies = [
  "array-init",
  "byteorder",
@@ -448,7 +448,7 @@ dependencies = [
 [[package]]
 name = "jxl_macros"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -458,12 +458,12 @@ dependencies = [
 [[package]]
 name = "jxl_simd"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
 
 [[package]]
 name = "jxl_transforms"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=bb59aeef1314b6e79e4e371864a510e8c8ba734c#bb59aeef1314b6e79e4e371864a510e8c8ba734c"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
 dependencies = [
  "jxl_simd",
 ]
@@ -1221,12 +1221,12 @@ dependencies = [
 [[package]]
 name = "zune-core"
 version = "0.5.6"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=8dda5865bfd2a4b6ed483195506ab41bacf2e477#8dda5865bfd2a4b6ed483195506ab41bacf2e477"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
 
 [[package]]
 name = "zune-inflate"
 version = "0.2.56"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=8dda5865bfd2a4b6ed483195506ab41bacf2e477#8dda5865bfd2a4b6ed483195506ab41bacf2e477"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
 dependencies = [
  "simd-adler32",
 ]
@@ -1234,7 +1234,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.19"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=8dda5865bfd2a4b6ed483195506ab41bacf2e477#8dda5865bfd2a4b6ed483195506ab41bacf2e477"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
 dependencies = [
  "zune-core",
 ]
@@ -1242,7 +1242,7 @@ dependencies = [
 [[package]]
 name = "zune-png"
 version = "0.5.4"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=8dda5865bfd2a4b6ed483195506ab41bacf2e477#8dda5865bfd2a4b6ed483195506ab41bacf2e477"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
 dependencies = [
  "bytemuck",
  "zune-core",

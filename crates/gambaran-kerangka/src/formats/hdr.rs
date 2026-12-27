@@ -357,22 +357,24 @@ fn scanline(
     out[0] = first;
     let mut position = 1usize;
     let mut previous = first;
-    let mut multiplier = 1usize;
+    let mut shift = 0u32;
     while position < width {
         let current = pixel(data, cursor)?;
         if current[..3] == [1, 1, 1] {
-            let run = usize::from(current[3]) * multiplier;
-            multiplier *= 256;
-            if position + run > width {
+            // Cap the shift so consecutive zero-count markers cannot overflow.
+            let run = u64::from(current[3]) << shift;
+            shift = (shift + 8).min(24);
+            if run > (width - position) as u64 {
                 return Err(ImgSeqError::new("a scanline is longer than it states"));
             }
+            let run = run as usize;
             out[position..position + run].fill(previous);
             position += run;
         } else {
             out[position] = current;
             position += 1;
             previous = current;
-            multiplier = 1;
+            shift = 0;
         }
     }
     Ok(())
@@ -714,5 +716,29 @@ mod tests {
                 .expect("a png is not ours")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn consecutive_zero_rle_markers_do_not_overflow() {
+        let mut data = vec![10, 0, 0, 128];
+        // Ten zero-count markers would overflow a `usize` multiplier on 64-bit.
+        for _ in 0..10 {
+            data.extend_from_slice(&[1, 1, 1, 0]);
+        }
+        data.extend_from_slice(&[20, 0, 0, 128]);
+        let mut cursor = 0;
+        let mut line = [[0u8; 4]; 2];
+        let mut planes = [0u8; 8];
+        scanline(&data, &mut cursor, 2, &mut line, &mut planes).expect("decodes");
+        assert_eq!(line, [[10, 0, 0, 128], [20, 0, 0, 128]]);
+
+        // A non-zero marker after zero-count markers still fails the width check.
+        let mut overflow = vec![10, 0, 0, 128];
+        for _ in 0..10 {
+            overflow.extend_from_slice(&[1, 1, 1, 0]);
+        }
+        overflow.extend_from_slice(&[1, 1, 1, 1]);
+        let mut cursor = 0;
+        assert!(scanline(&overflow, &mut cursor, 2, &mut line, &mut planes).is_err());
     }
 }
