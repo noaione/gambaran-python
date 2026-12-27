@@ -118,19 +118,81 @@ impl Palette {
     pub fn expand_interleaved(&self, indices: &[u8]) -> Result<(ColorType, Vec<u8>)> {
         let stride = self.format.bytes_per_entry();
         let count = self.len();
+        if !indices.is_empty() {
+            // An explicit loop vectorizes, unlike `Iterator::max` on `u8`.
+            let mut largest = 0u8;
+            for &index in indices {
+                if index > largest {
+                    largest = index;
+                }
+            }
+            if usize::from(largest) >= count {
+                return Err(ImgSeqError::new(format!(
+                    "palette index {largest} is out of bounds for {count} entries"
+                )));
+            }
+        }
         let total = indices
             .len()
             .checked_mul(stride)
             .ok_or_else(|| ImgSeqError::new("expanded palette image is too large"))?;
-        let mut out = Vec::with_capacity(total);
-        for &index in indices {
-            let idx = usize::from(index);
-            let Some(entry) = self.entry(idx) else {
-                return Err(ImgSeqError::new(format!(
-                    "palette index {idx} is out of bounds for {count} entries"
-                )));
-            };
-            out.extend_from_slice(entry);
+        let mut out: Vec<u8> = Vec::with_capacity(total);
+        match stride {
+            3 => {
+                let mut entries = [[0u8; 4]; 256];
+                for (entry, source) in entries.iter_mut().zip(self.entries.as_chunks::<3>().0) {
+                    entry[..3].copy_from_slice(source);
+                }
+                if let Some((&last, body)) = indices.split_last() {
+                    let dst = out.as_mut_ptr();
+                    for (at, &index) in body.iter().enumerate() {
+                        // SAFETY: `at < indices.len() - 1`, so a 4-byte store stays inside `total`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                entries[usize::from(index)].as_ptr(),
+                                dst.add(at * 3),
+                                4,
+                            );
+                        }
+                    }
+                    // SAFETY: last pixel writes exactly 3 bytes at the end of `total`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            entries[usize::from(last)].as_ptr(),
+                            dst.add(body.len() * 3),
+                            3,
+                        );
+                        out.set_len(total);
+                    }
+                }
+            }
+            4 => {
+                let mut entries = [[0u8; 4]; 256];
+                for (entry, source) in entries.iter_mut().zip(self.entries.as_chunks::<4>().0) {
+                    *entry = *source;
+                }
+                let dst = out.as_mut_ptr();
+                for (at, &index) in indices.iter().enumerate() {
+                    // SAFETY: `out` has capacity `indices.len() * 4`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            entries[usize::from(index)].as_ptr(),
+                            dst.add(at * 4),
+                            4,
+                        );
+                    }
+                }
+                // SAFETY: all `total` bytes were written above.
+                unsafe {
+                    out.set_len(total);
+                }
+            }
+            _ => {
+                for &index in indices {
+                    let start = usize::from(index) * stride;
+                    out.extend_from_slice(&self.entries[start..start + stride]);
+                }
+            }
         }
         Ok((self.color_type(), out))
     }
