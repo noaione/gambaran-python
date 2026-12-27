@@ -903,9 +903,14 @@ fn unpack_line(line: &[u8], dest: &mut [u8], bits: usize) {
             let groups = dest.len() / 8;
             for (index, &byte) in line.iter().take(groups).enumerate() {
                 let base = index * 8;
-                for bit in 0..8 {
-                    dest[base + bit] = (byte >> (7 - bit)) & 1;
-                }
+                dest[base] = (byte >> 7) & 1;
+                dest[base + 1] = (byte >> 6) & 1;
+                dest[base + 2] = (byte >> 5) & 1;
+                dest[base + 3] = (byte >> 4) & 1;
+                dest[base + 4] = (byte >> 3) & 1;
+                dest[base + 5] = (byte >> 2) & 1;
+                dest[base + 6] = (byte >> 1) & 1;
+                dest[base + 7] = byte & 1;
             }
             let base = groups * 8;
             if base < dest.len() {
