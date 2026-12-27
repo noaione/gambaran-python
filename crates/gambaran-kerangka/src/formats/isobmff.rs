@@ -498,6 +498,12 @@ pub(crate) fn read_references(payload: &[u8]) -> Option<References> {
             )
         };
         let width = if version == 0 { 2 } else { 4 };
+        if count
+            .checked_mul(width)
+            .is_none_or(|n| n > reference.len().saturating_sub(at))
+        {
+            return None;
+        }
         let mut to = Vec::with_capacity(count);
         for _ in 0..count {
             let end = at + width;

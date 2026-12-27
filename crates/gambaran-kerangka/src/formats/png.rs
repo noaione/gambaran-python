@@ -122,6 +122,33 @@ fn skip_chunk<R: Read + Seek>(file: &mut R, remaining: usize, path: &Path) -> Re
 
 /// Reads the header chunks of a png in one pass: IHDR, tRNS, the colour
 /// metadata, EXIF, pHYs, ICC, HDR light levels and the APNG control chunk.
+/// Maximum compressed or decompressed ICC profile size accepted during probe.
+const MAX_ICC_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum eXIf chunk size accepted during probe.
+const MAX_EXIF_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads exactly `length` bytes up to `limit` without trusting `length` to pre-allocate.
+fn read_chunk_bounded<R: Read>(
+    file: &mut R,
+    length: usize,
+    limit: usize,
+    path: &Path,
+) -> Result<Vec<u8>> {
+    if length > limit {
+        return Err(image_error("decode", path, "png chunk is too large"));
+    }
+    let mut out = Vec::new();
+    let read = file
+        .by_ref()
+        .take(length as u64)
+        .read_to_end(&mut out)
+        .map_err(|error| image_error("decode", path, error))?;
+    if read != length {
+        return Err(image_error("decode", path, "the png file is truncated"));
+    }
+    Ok(out)
+}
+
 fn probe_png<R: Read + Seek>(file: &mut R, export_icc: bool, path: &Path) -> Result<PngProbe> {
     let mut signature = [0u8; 8];
     read_exact_or(file, &mut signature, path)?;
@@ -260,8 +287,8 @@ fn probe_png<R: Read + Seek>(file: &mut R, export_icc: bool, path: &Path) -> Res
                     let header_len = pos + 2;
                     if length >= header_len {
                         let remainder = length - header_len;
-                        if export_icc && remainder > 0 {
-                            let mut compressed = Vec::with_capacity(remainder);
+                        if export_icc && remainder > 0 && remainder <= MAX_ICC_BYTES {
+                            let mut compressed = Vec::new();
                             if prefix_len > header_len {
                                 compressed.extend_from_slice(&prefix[header_len..prefix_len]);
                             }
@@ -272,11 +299,10 @@ fn probe_png<R: Read + Seek>(file: &mut R, export_icc: bool, path: &Path) -> Res
                                 skip_bytes(file, skip, path)?;
                             }
                             if still > 0 {
-                                let start = compressed.len();
-                                compressed.resize(remainder, 0);
-                                read_exact_or(file, &mut compressed[start..], path)?;
+                                let rest = read_chunk_bounded(file, still, MAX_ICC_BYTES, path)?;
+                                compressed.extend_from_slice(&rest);
                             }
-                            match fdeflate::decompress_to_vec(&compressed) {
+                            match fdeflate::decompress_to_vec_bounded(&compressed, MAX_ICC_BYTES) {
                                 Ok(profile) => {
                                     icc_profile = Some(profile);
                                     has_icc_profile = true;
@@ -307,11 +333,12 @@ fn probe_png<R: Read + Seek>(file: &mut R, export_icc: bool, path: &Path) -> Res
                     let mut magic = [0u8; 4];
                     read_exact_or(file, &mut magic, path)?;
                     let valid = magic == [73, 73, 42, 0] || magic == [77, 77, 0, 42];
-                    if valid {
-                        let mut data = vec![0u8; length];
-                        data[..4].copy_from_slice(&magic);
+                    if valid && length <= MAX_EXIF_BYTES {
+                        let mut data = Vec::new();
+                        data.extend_from_slice(&magic);
                         if length > 4 {
-                            read_exact_or(file, &mut data[4..], path)?;
+                            let rest = read_chunk_bounded(file, length - 4, MAX_EXIF_BYTES, path)?;
+                            data.extend_from_slice(&rest);
                         }
                         exif = Some(data);
                     } else {
@@ -716,16 +743,14 @@ fn parse_indexed_header(reader: &mut InputReader, path: &Path) -> Result<(Indexe
             b"PLTE" => {
                 let size = usize::try_from(length)
                     .map_err(|_| image_error("decode", path, "png palette is too large"))?;
-                let mut entries = vec![0u8; size];
-                read_exact_or(reader, &mut entries, path)?;
+                let entries = read_chunk_bounded(reader, size, 768, path)?;
                 skip_crc(reader, path)?;
                 palette = Some(entries);
             }
             b"tRNS" => {
                 let size = usize::try_from(length)
                     .map_err(|_| image_error("decode", path, "png transparency is too large"))?;
-                let mut entries = vec![0u8; size];
-                read_exact_or(reader, &mut entries, path)?;
+                let entries = read_chunk_bounded(reader, size, 256, path)?;
                 skip_crc(reader, path)?;
                 trns = Some(entries);
             }

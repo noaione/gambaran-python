@@ -534,13 +534,20 @@ impl ComponentHeader {
 /// has already read. A box that runs past the buffer ends the walk: the probe
 /// has parsed this file already, so a truncated box here would mean the file
 /// changed under the decode, and the caller reports that by its own check.
+/// Maximum nested `jp2h` box depth allowed to prevent stack overflow on crafted files.
+const MAX_JP2_DEPTH: usize = 16;
+
 fn for_each_metadata_box(data: &[u8], mut visit: impl FnMut(&[u8; 4], std::ops::Range<usize>)) {
     fn walk(
         data: &[u8],
         mut offset: usize,
         end: usize,
+        depth: usize,
         visit: &mut impl FnMut(&[u8; 4], std::ops::Range<usize>),
     ) {
+        if depth > MAX_JP2_DEPTH {
+            return;
+        }
         while offset + 8 <= end {
             let length = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
             let kind: [u8; 4] = data[offset + 4..offset + 8].try_into().unwrap();
@@ -561,14 +568,14 @@ fn for_each_metadata_box(data: &[u8], mut visit: impl FnMut(&[u8; 4], std::ops::
             }
             let payload = offset + header_size..offset + box_len;
             if &kind == b"jp2h" {
-                walk(data, payload.start, payload.end, visit);
+                walk(data, payload.start, payload.end, depth + 1, visit);
             } else {
                 visit(&kind, payload);
             }
             offset += box_len;
         }
     }
-    walk(data, 0, data.len(), &mut visit);
+    walk(data, 0, data.len(), 0, &mut visit);
 }
 
 /// Tells the decoder that an sYCC page needs no colour conversion.
@@ -1149,7 +1156,7 @@ fn read_description(file: &mut InputReader, path: &Path) -> Result<Header> {
 
 fn parse_jp2(data: &[u8], path: &Path) -> Result<Header> {
     let mut state = Jp2State::default();
-    walk_boxes(data, 0, data.len(), &mut state, path)?;
+    walk_boxes(data, 0, data.len(), 0, &mut state, path)?;
     let siz = state
         .siz
         .clone()
@@ -1174,9 +1181,17 @@ fn walk_boxes(
     data: &[u8],
     mut offset: usize,
     end: usize,
+    depth: usize,
     state: &mut Jp2State,
     path: &Path,
 ) -> Result<()> {
+    if depth > MAX_JP2_DEPTH {
+        return Err(image_error(
+            "identify",
+            path,
+            "the JP2 header nesting is too deep",
+        ));
+    }
     while offset < end {
         if end - offset < 8 {
             return Err(image_error(
@@ -1233,7 +1248,7 @@ fn walk_boxes(
         let box_end = offset + box_len;
         let payload = &data[payload_start..box_end];
         match box_type {
-            b"jp2h" => walk_boxes(data, payload_start, box_end, state, path)?,
+            b"jp2h" => walk_boxes(data, payload_start, box_end, depth + 1, state, path)?,
             b"ihdr" => parse_ihdr(payload, state, path)?,
             b"colr" => parse_colr(payload, state, path)?,
             b"cdef" => parse_cdef(payload, state, path)?,
@@ -1355,12 +1370,26 @@ fn parse_pclr(payload: &[u8], state: &mut Jp2State, path: &Path) -> Result<()> {
         .collect();
     // Every column's values are read at its own width, and the entries follow the
     // columns in the box.
-    let mut values = Vec::with_capacity(usize::from(entries) * usize::from(components));
     let mut at = 3 + usize::from(components);
+    let entry_bytes: Option<usize> = bits
+        .iter()
+        .try_fold(0usize, |sum, w| sum.checked_add(w.div_ceil(8) as usize));
+    let total_bytes = entry_bytes.and_then(|n| n.checked_mul(usize::from(entries)));
+    if total_bytes.is_none_or(|n| n > payload.len().saturating_sub(at)) {
+        return Err(image_error(
+            "identify",
+            path,
+            "the JP2 pclr box is truncated",
+        ));
+    }
+    let mut values = Vec::with_capacity(usize::from(entries) * usize::from(components));
     for _ in 0..entries {
         for width in &bits {
             let bytes = usize::try_from(width.div_ceil(8)).unwrap_or(0);
-            let Some(raw) = payload.get(at..at + bytes) else {
+            let end = at
+                .checked_add(bytes)
+                .ok_or_else(|| image_error("identify", path, "the JP2 pclr box is truncated"))?;
+            let Some(raw) = payload.get(at..end) else {
                 return Err(image_error(
                     "identify",
                     path,
@@ -1372,7 +1401,7 @@ fn parse_pclr(payload: &[u8], state: &mut Jp2State, path: &Path) -> Result<()> {
                 value = (value << 8) | u32::from(*byte);
             }
             values.push(value);
-            at += bytes;
+            at = end;
         }
     }
     // One width for the whole palette is what this reader expands: a palette of two

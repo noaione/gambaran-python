@@ -166,6 +166,12 @@ pub fn entries(data: &[u8]) -> Result<(Kind, Vec<Entry>)> {
     if count == 0 {
         return Err(ImgSeqError::new("the icon holds no entries"));
     }
+    if count
+        .checked_mul(ENTRY)
+        .is_none_or(|n| n > data.len().saturating_sub(DIRECTORY))
+    {
+        return Err(ImgSeqError::new("the icon directory is truncated"));
+    }
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
         let at = DIRECTORY + index * ENTRY;

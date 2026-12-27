@@ -137,7 +137,9 @@ fn timing(
     let length = file
         .seek(SeekFrom::End(0))
         .map_err(|error| image_error("read", path, error))?;
-    let mut delays: Vec<(u16, u16)> = Vec::with_capacity(expected);
+    // Each fcTL chunk is 38 bytes (header + 26-byte payload + CRC).
+    let max_possible = usize::try_from(length.saturating_sub(SIGNATURE) / 38).unwrap_or(usize::MAX);
+    let mut delays: Vec<(u16, u16)> = Vec::with_capacity(expected.min(max_possible));
     // The chunks follow the signature, each a length, a kind, its payload and a
     // checksum this does not check: the walk needs the two fields that place it
     // at the next one, and the delay of the frames it passes.
@@ -476,7 +478,7 @@ impl PngSource {
             channels,
             alpha_at,
             sixteen_bit,
-            canvas: background(width, height, color_type, sixteen_bit),
+            canvas: background(width, height, color_type, sixteen_bit)?,
             previous: Vec::new(),
             previous_rect: None,
             pending: None,
@@ -739,13 +741,22 @@ impl PngSource {
 
 /// The canvas a frame with no alpha starts from: opaque white, as the
 /// specification says, or transparent black when the file has an alpha channel.
-fn background(width: u32, height: u32, color_type: ColorType, sixteen_bit: bool) -> Vec<u8> {
+fn background(
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+    sixteen_bit: bool,
+) -> Result<Vec<u8>> {
     let pixel = channels_of(color_type) * if sixteen_bit { 2 } else { 1 };
-    let mut canvas = vec![0u8; width as usize * height as usize * pixel];
+    let size = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(pixel))
+        .ok_or_else(|| ImgSeqError::new("the canvas is too large"))?;
+    let mut canvas = vec![0u8; size];
     if !has_alpha(color_type) {
         canvas.fill(0xFF);
     }
-    canvas
+    Ok(canvas)
 }
 
 /// The eight-bit colour type a decoded frame colour space names.
