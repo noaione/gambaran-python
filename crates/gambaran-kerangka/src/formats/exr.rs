@@ -268,20 +268,22 @@ fn truncated(error: &rusty_exr::Error) -> bool {
 /// chunk is decoded. Starting small and doubling keeps a probe off a large
 /// file's pixels while still reusing the crate's header validation.
 fn read_header_prefix(file: &mut InputReader) -> std::io::Result<Vec<u8>> {
-    let mut data = MAGIC.to_vec();
+    let mut data = Vec::with_capacity(PROBE_PREFIX_BYTES);
+    data.extend_from_slice(&MAGIC);
     let mut target = PROBE_PREFIX_BYTES;
-    let mut chunk = vec![0u8; PROBE_PREFIX_BYTES];
     loop {
-        while data.len() < target {
-            let want = (target - data.len()).min(chunk.len());
-            let read = file.read(&mut chunk[..want])?;
+        let mut filled = data.len();
+        data.resize(target, 0);
+        while filled < target {
+            let read = file.read(&mut data[filled..target])?;
             if read == 0 {
+                data.truncate(filled);
                 return match Decoder::new(&data) {
                     Ok(_) => Ok(data),
                     Err(error) => Err(invalid_data(error)),
                 };
             }
-            data.extend_from_slice(&chunk[..read]);
+            filled += read;
         }
         match Decoder::new(&data) {
             Ok(_) => return Ok(data),
