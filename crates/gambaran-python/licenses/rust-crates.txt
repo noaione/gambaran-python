@@ -52,7 +52,7 @@ qoi 0.4.1: MIT/Apache-2.0
 rayon 1.12.0: MIT OR Apache-2.0
 rayon-core 1.13.0: MIT OR Apache-2.0
 rusty_exr 0.2.5: Apache-2.0
-rusty_zlib 0.1.5: Zlib
+rusty_zlib 0.1.6: Zlib
 ruzstd 0.9.1: MIT
 sha2 0.11.3: MIT OR Apache-2.0
 simd-adler32 0.3.10: MIT
@@ -2964,13 +2964,13 @@ Copyright (c) Contributors to the exrs Project. All rights reserved.
 Redistributed under the same three-clause BSD terms as above.
 
 --------------------------------------------------------------------------------
-rusty_zlib 0.1.5
+rusty_zlib 0.1.6
 --------------------------------------------------------------------------------
 
 ../LICENSE
 
 --------------------------------------------------------------------------------
-rusty_zlib 0.1.5
+rusty_zlib 0.1.6
 --------------------------------------------------------------------------------
 
 rusty_zlib — a Remade-With-Rust fork of zlib-rs
