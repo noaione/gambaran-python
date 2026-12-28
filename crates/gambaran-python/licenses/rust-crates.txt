@@ -56,7 +56,7 @@ rusty_zlib 0.1.5: Zlib
 ruzstd 0.9.1: MIT
 sha2 0.11.3: MIT OR Apache-2.0
 simd-adler32 0.3.10: MIT
-tealdust 0.1.8: BSD-3-Clause OR Apache-2.0
+tealdust 0.1.9: BSD-3-Clause OR Apache-2.0
 thiserror 2.0.24: MIT OR Apache-2.0
 typenum 1.20.1: MIT OR Apache-2.0
 weezl 0.2.1: MIT OR Apache-2.0
@@ -1386,7 +1386,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-gainforge 0.5.3, hpvcd 0.3.11, libblur 0.24.5, moxcms 0.9.3, novtb 0.2.1, pic-scale 0.7.18, pxfm 0.2.4, tealdust 0.1.8, yuv 0.8.23
+gainforge 0.5.3, hpvcd 0.3.11, libblur 0.24.5, moxcms 0.9.3, novtb 0.2.1, pic-scale 0.7.18, pxfm 0.2.4, tealdust 0.1.9, yuv 0.8.23
 --------------------------------------------------------------------------------
 
 Apache License
@@ -1592,7 +1592,7 @@ Apache License
    limitations under the License.
 
 --------------------------------------------------------------------------------
-gainforge 0.5.3, hpvcd 0.3.11, libblur 0.24.5, moxcms 0.9.3, novtb 0.2.1, pic-scale 0.7.18, pxfm 0.2.4, tealdust 0.1.8, yuv 0.8.23
+gainforge 0.5.3, hpvcd 0.3.11, libblur 0.24.5, moxcms 0.9.3, novtb 0.2.1, pic-scale 0.7.18, pxfm 0.2.4, tealdust 0.1.9, yuv 0.8.23
 --------------------------------------------------------------------------------
 
 Copyright (c) Radzivon Bartoshyk. All rights reserved.

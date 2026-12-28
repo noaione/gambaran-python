@@ -46,8 +46,7 @@ moxcms = { version = "0.9.3", default-features = false, features = [
     "neon_shaper_fixed_point_paths",
     "neon_shaper_optimized_paths",
 ] }
-# TODO: Replace with proper version
-libblur = { git = "https://github.com/awxkee/libblur.git", rev = "e20137c1d6ed4515e86100e0903effee87dbe150", default-features = false, features = [
+libblur = { version = "0.24.5", default-features = false, features = [
     "avx",
     # "avx512",
     "neon",
@@ -96,25 +95,25 @@ jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "78c214928c2f68e7f44
 dav1d-sys = { version = "0.9.1", default-features = false }
 rav1d = { git = "https://github.com/memorysafety/rav1d.git", rev = "570ea3be127c0ab01793c4da04ec409e56333ba6" }
 # AV2
-tealdust = { version = "0.1.8", default-features = false, features = [
+tealdust = { version = "0.1.9", default-features = false, features = [
     "adaptive_cdf",
     "avx",
     "sse",
 ] }
 # J2K
-hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "e189820e21fb499d20fd61977a6ed9099263a3cf", default-features = false, features = [
+hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "670292085ab2c33b8e568b285e3cdc9f87a54e25", default-features = false, features = [
     "std",
     "simd"
 ] }
 # JPEG + PNG
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "9fc5be27a1a310db6295db60619f3a96ef8fcdcd", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
     "std"
 ] }
-zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "9fc5be27a1a310db6295db60619f3a96ef8fcdcd", default-features = false, features = [
+zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
     "std",
     "zlib"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "9fc5be27a1a310db6295db60619f3a96ef8fcdcd", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
     "std",
     "neon",
     "x86",
@@ -122,7 +121,7 @@ zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "9fc5b
     "scaled",
     "lossless"
 ] }
-zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "9fc5be27a1a310db6295db60619f3a96ef8fcdcd", default-features = false, features = [
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
     "std",
     "sse"
 ] }

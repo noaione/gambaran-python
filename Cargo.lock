@@ -369,7 +369,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "git+https://github.com/LaurenzV/hayro.git?rev=e189820e21fb499d20fd61977a6ed9099263a3cf#e189820e21fb499d20fd61977a6ed9099263a3cf"
+source = "git+https://github.com/LaurenzV/hayro.git?rev=670292085ab2c33b8e568b285e3cdc9f87a54e25#670292085ab2c33b8e568b285e3cdc9f87a54e25"
 dependencies = [
  "fearless_simd",
 ]
@@ -452,7 +452,7 @@ source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b79
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.11",
 ]
 
 [[package]]
@@ -486,7 +486,8 @@ dependencies = [
 [[package]]
 name = "libblur"
 version = "0.24.5"
-source = "git+https://github.com/awxkee/libblur.git?rev=e20137c1d6ed4515e86100e0903effee87dbe150#e20137c1d6ed4515e86100e0903effee87dbe150"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a00dccdc7b48c6b5daf4560c27b962318588948620d19a4f2e1b910b9c7fc49"
 dependencies = [
  "novtb",
  "num-complex",
@@ -592,7 +593,7 @@ checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.11",
 ]
 
 [[package]]
@@ -700,9 +701,9 @@ checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.109"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
@@ -765,7 +766,7 @@ dependencies = [
  "proc-macro2",
  "pyo3-macros-backend",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.11",
 ]
 
 [[package]]
@@ -777,7 +778,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.11",
 ]
 
 [[package]]
@@ -881,9 +882,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_zlib"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8c306084707f5484ea55d9265e756c69e998acff5fe8b55816a2c6404ecffe6"
+checksum = "fc71d0469276ce6d7ac40b7073fc4c4285581d07aa31735896fe803eba834af5"
 
 [[package]]
 name = "ruzstd"
@@ -914,7 +915,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.11",
 ]
 
 [[package]]
@@ -996,9 +997,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.10"
+version = "3.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1032,9 +1033,9 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "tealdust"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83aa96706535c77e42e6417cc225bcf01e8287c210336e93e51db079e95873ab"
+checksum = "1bcfdd8d61596791230dcb4e8ca18d08adeab2eb4a0dcf77fee551dcc4b97150"
 
 [[package]]
 name = "thiserror"
@@ -1053,7 +1054,7 @@ checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 3.0.11",
 ]
 
 [[package]]
@@ -1221,12 +1222,12 @@ dependencies = [
 [[package]]
 name = "zune-core"
 version = "0.5.6"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
 
 [[package]]
 name = "zune-inflate"
 version = "0.2.56"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
 dependencies = [
  "simd-adler32",
 ]
@@ -1234,7 +1235,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.19"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
 dependencies = [
  "zune-core",
 ]
@@ -1242,7 +1243,7 @@ dependencies = [
 [[package]]
 name = "zune-png"
 version = "0.5.4"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=9fc5be27a1a310db6295db60619f3a96ef8fcdcd#9fc5be27a1a310db6295db60619f3a96ef8fcdcd"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
 dependencies = [
  "bytemuck",
  "zune-core",
