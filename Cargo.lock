@@ -55,9 +55,9 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
-version = "2.13.2"
+version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
 
 [[package]]
 name = "block-buffer"
@@ -433,7 +433,7 @@ dependencies = [
 [[package]]
 name = "jxl"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
 dependencies = [
  "array-init",
  "byteorder",
@@ -448,22 +448,22 @@ dependencies = [
 [[package]]
 name = "jxl_macros"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
 name = "jxl_simd"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
 
 [[package]]
 name = "jxl_transforms"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=78c214928c2f68e7f443f1b793f0f01b9b050a33#78c214928c2f68e7f443f1b793f0f01b9b050a33"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
 dependencies = [
  "jxl_simd",
 ]
@@ -593,7 +593,7 @@ checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -678,9 +678,9 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pic-scale"
-version = "0.7.18"
+version = "0.7.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08309d4344bcf569476558c93dd1f8dce76f40e597f0d0e38b436f5c698b7d70"
+checksum = "c913688ba5753ab3bc26cb532760dfe23e71cc69c936c8eaa93497d01191a510"
 dependencies = [
  "novtb",
  "num-traits",
@@ -719,9 +719,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
+checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
 
 [[package]]
 name = "pyo3"
@@ -766,7 +766,7 @@ dependencies = [
  "proc-macro2",
  "pyo3-macros-backend",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -778,7 +778,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -915,7 +915,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -997,9 +997,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.11"
+version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
+checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1039,22 +1039,23 @@ checksum = "1bcfdd8d61596791230dcb4e8ca18d08adeab2eb4a0dcf77fee551dcc4b97150"
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.11",
+ "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1222,12 +1223,12 @@ dependencies = [
 [[package]]
 name = "zune-core"
 version = "0.5.6"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=2f08eca3f221b7531711b75f10f2c9a086dbd5c0#2f08eca3f221b7531711b75f10f2c9a086dbd5c0"
 
 [[package]]
 name = "zune-inflate"
 version = "0.2.56"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=2f08eca3f221b7531711b75f10f2c9a086dbd5c0#2f08eca3f221b7531711b75f10f2c9a086dbd5c0"
 dependencies = [
  "simd-adler32",
 ]
@@ -1235,7 +1236,7 @@ dependencies = [
 [[package]]
 name = "zune-jpeg"
 version = "0.5.19"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=2f08eca3f221b7531711b75f10f2c9a086dbd5c0#2f08eca3f221b7531711b75f10f2c9a086dbd5c0"
 dependencies = [
  "zune-core",
 ]
@@ -1243,7 +1244,7 @@ dependencies = [
 [[package]]
 name = "zune-png"
 version = "0.5.4"
-source = "git+https://github.com/etemesi254/zune-image.git?rev=c9c46325a7621b1c79086ca4acc7b8ce5f3752d4#c9c46325a7621b1c79086ca4acc7b8ce5f3752d4"
+source = "git+https://github.com/etemesi254/zune-image.git?rev=2f08eca3f221b7531711b75f10f2c9a086dbd5c0#2f08eca3f221b7531711b75f10f2c9a086dbd5c0"
 dependencies = [
  "bytemuck",
  "zune-core",

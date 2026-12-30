@@ -20,7 +20,7 @@ pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
 yuv = { version = "0.8.23", default-features = false, features = ["avx", "sse", "rdm"] }
 
 # Error handling
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 
 ## Operations
 gainforge = "0.5.3"
@@ -53,7 +53,7 @@ libblur = { version = "0.24.5", default-features = false, features = [
     "rdm",
     "sse"
 ] }
-pic-scale = { version = "0.7.18", default-features = false, features = [
+pic-scale = { version = "0.7.19", default-features = false, features = [
     "avx",
     "avx512",
     "neon",
@@ -88,7 +88,7 @@ hpvcd = { version = "0.3.11", default-features = false, features = [
     "neon",
 ] }
 # JXL
-jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "78c214928c2f68e7f443f1b793f0f01b9b050a33", default-features = false, features = [
+jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "c4c0b28d6f47f14e1a05ca2349a592ce63805871", default-features = false, features = [
     "all-simd"
 ] }
 # AV1
@@ -106,14 +106,14 @@ hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "6702920
     "simd"
 ] }
 # JPEG + PNG
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
     "std"
 ] }
-zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
+zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
     "std",
     "zlib"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
     "std",
     "neon",
     "x86",
@@ -121,7 +121,7 @@ zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46
     "scaled",
     "lossless"
 ] }
-zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "c9c46325a7621b1c79086ca4acc7b8ce5f3752d4", default-features = false, features = [
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
     "std",
     "sse"
 ] }
