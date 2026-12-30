@@ -101,7 +101,7 @@ tealdust = { version = "0.1.9", default-features = false, features = [
     "sse",
 ] }
 # J2K
-hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "670292085ab2c33b8e568b285e3cdc9f87a54e25", default-features = false, features = [
+hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "30599df09303341fbcb008687b4539b39fc54c3a", default-features = false, features = [
     "std",
     "simd"
 ] }
