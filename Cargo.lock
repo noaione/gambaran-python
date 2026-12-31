@@ -55,9 +55,9 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
-version = "2.13.3"
+version = "2.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
+checksum = "c2d47281998f4d2ec3a63acf067df95af90e24463102b0e318f2bc3a979722cf"
 
 [[package]]
 name = "block-buffer"
@@ -369,7 +369,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "git+https://github.com/LaurenzV/hayro.git?rev=30599df09303341fbcb008687b4539b39fc54c3a#30599df09303341fbcb008687b4539b39fc54c3a"
+source = "git+https://github.com/LaurenzV/hayro.git?rev=dc59f7e0e688eabb51dc659efdd70f8f140677b8#dc59f7e0e688eabb51dc659efdd70f8f140677b8"
 dependencies = [
  "fearless_simd",
 ]
@@ -433,7 +433,7 @@ dependencies = [
 [[package]]
 name = "jxl"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=a5283d620532b07ffb33b2c7ffe0b9a50c7853f5#a5283d620532b07ffb33b2c7ffe0b9a50c7853f5"
 dependencies = [
  "array-init",
  "byteorder",
@@ -448,22 +448,22 @@ dependencies = [
 [[package]]
 name = "jxl_macros"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=a5283d620532b07ffb33b2c7ffe0b9a50c7853f5#a5283d620532b07ffb33b2c7ffe0b9a50c7853f5"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
 name = "jxl_simd"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=a5283d620532b07ffb33b2c7ffe0b9a50c7853f5#a5283d620532b07ffb33b2c7ffe0b9a50c7853f5"
 
 [[package]]
 name = "jxl_transforms"
 version = "0.8.0"
-source = "git+https://github.com/libjxl/jxl-rs.git?rev=c4c0b28d6f47f14e1a05ca2349a592ce63805871#c4c0b28d6f47f14e1a05ca2349a592ce63805871"
+source = "git+https://github.com/libjxl/jxl-rs.git?rev=a5283d620532b07ffb33b2c7ffe0b9a50c7853f5#a5283d620532b07ffb33b2c7ffe0b9a50c7853f5"
 dependencies = [
  "jxl_simd",
 ]
@@ -593,7 +593,7 @@ checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -766,7 +766,7 @@ dependencies = [
  "proc-macro2",
  "pyo3-macros-backend",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -778,7 +778,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -915,7 +915,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -997,9 +997,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.12"
+version = "3.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
+checksum = "eb102dd243519ded5f695c9d8e4dcf10756668fc35e65f6ed224d41b6f616c01"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1039,22 +1039,22 @@ checksum = "1bcfdd8d61596791230dcb4e8ca18d08adeab2eb4a0dcf77fee551dcc4b97150"
 
 [[package]]
 name = "thiserror"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 3.0.14",
  "unicode-ident",
 ]
 
@@ -1172,9 +1172,9 @@ dependencies = [
 
 [[package]]
 name = "yuv"
-version = "0.8.23"
+version = "0.8.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "617aa725cf8a3c24f6d1664de9f8f778335e82c07f3e6ecf5630cb7bf2df8810"
+checksum = "2e26498f3b7af1165e444bc9e96dd1878218e8803852c845d9db6ece517efcdd"
 dependencies = [
  "num-traits",
 ]

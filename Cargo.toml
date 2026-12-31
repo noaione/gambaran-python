@@ -17,10 +17,10 @@ categories = ["multimedia::images"]
 pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
 
 # Colour conversion
-yuv = { version = "0.8.23", default-features = false, features = ["avx", "sse", "rdm"] }
+yuv = { version = "0.8.24", default-features = false, features = ["avx", "sse", "rdm"] }
 
 # Error handling
-thiserror = "2.0.27"
+thiserror = "2.0.28"
 
 ## Operations
 gainforge = "0.5.3"
@@ -88,7 +88,7 @@ hpvcd = { version = "0.3.11", default-features = false, features = [
     "neon",
 ] }
 # JXL
-jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "c4c0b28d6f47f14e1a05ca2349a592ce63805871", default-features = false, features = [
+jxl = { git = "https://github.com/libjxl/jxl-rs.git", rev = "a5283d620532b07ffb33b2c7ffe0b9a50c7853f5", default-features = false, features = [
     "all-simd"
 ] }
 # AV1
@@ -101,7 +101,7 @@ tealdust = { version = "0.1.9", default-features = false, features = [
     "sse",
 ] }
 # J2K
-hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "30599df09303341fbcb008687b4539b39fc54c3a", default-features = false, features = [
+hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "dc59f7e0e688eabb51dc659efdd70f8f140677b8", default-features = false, features = [
     "std",
     "simd"
 ] }
