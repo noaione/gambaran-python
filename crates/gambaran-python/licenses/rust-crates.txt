@@ -57,7 +57,7 @@ ruzstd 0.9.1: MIT
 sha2 0.11.3: MIT OR Apache-2.0
 simd-adler32 0.3.10: MIT
 tealdust 0.1.9: BSD-3-Clause OR Apache-2.0
-thiserror 2.0.28: MIT OR Apache-2.0
+thiserror 2.0.31: MIT OR Apache-2.0
 typenum 1.20.1: MIT OR Apache-2.0
 weezl 0.2.1: MIT OR Apache-2.0
 winapi 0.3.9: MIT/Apache-2.0
@@ -1659,7 +1659,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-hermit-abi 0.5.3, inventory 0.3.29, once_cell 1.21.4, portable-atomic 1.15.0, thiserror 2.0.28
+hermit-abi 0.5.3, inventory 0.3.29, once_cell 1.21.4, portable-atomic 1.15.0, thiserror 2.0.31
 --------------------------------------------------------------------------------
 
 Permission is hereby granted, free of charge, to any
@@ -1717,7 +1717,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-inventory 0.3.29, libc 0.2.192, thiserror 2.0.28
+inventory 0.3.29, libc 0.2.192, thiserror 2.0.31
 --------------------------------------------------------------------------------
 
 Apache License
