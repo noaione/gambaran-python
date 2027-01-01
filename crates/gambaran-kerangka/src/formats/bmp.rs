@@ -1616,6 +1616,25 @@ mod tests {
         }
     }
 
+    /// A paletted bitmap whose palette or pixel data is cut short is refused
+    /// rather than padded with zero indices or zero bytes.
+    #[test]
+    fn a_truncated_palette_bitmap_is_an_error() {
+        // 4x2, 8 bits per pixel, 2 colour palette.
+        let mut bmp = b"BM".to_vec();
+        for v in [70u32, 0, 62, 40, 4, 2, 1 | (8 << 16), 0, 8, 0, 0, 2, 0] {
+            bmp.extend_from_slice(&v.to_le_bytes());
+        }
+        bmp.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]);
+        bmp.extend_from_slice(&[0, 1, 0, 1, 1, 0, 1, 0]);
+
+        let parsed = header(&bmp, 0, true).expect("the bitmap header reads");
+        assert_eq!(parsed.image_type, ImageType::Palette);
+        assert!(pixels(&parsed, &bmp).is_ok());
+        assert!(pixels(&parsed, &bmp[..bmp.len() - 4]).is_err());
+        assert!(header(&bmp[..58], 0, true).is_err());
+    }
+
     /// A file that is not a bitmap is declined, and one whose header names an
     /// unported subtype is refused by name rather than guessed at.
     #[test]
