@@ -604,6 +604,18 @@ mod tests {
         let subnormal = radiance([255, 255, 255], 1)[0];
         assert!(subnormal > 0.0, "{subnormal}");
         assert!(subnormal < 1e-36, "{subnormal}");
+        // Every exponent the byte can hold, from the darkest to the brightest,
+        // rather than only the few around the neutral one.
+        for exponent in 1..=255_u8 {
+            let scale = 2_f64.powi(i32::from(exponent) - 136);
+            let expected = [128.0, 1.0, 255.0].map(|v| (v * scale) as f32);
+            assert_eq!(
+                radiance([128, 1, 255], exponent),
+                expected,
+                "exponent {exponent}"
+            );
+        }
+        assert_eq!(radiance([128, 1, 255], 0), [0.0, 0.0, 0.0]);
     }
 
     /// The resolution line's eight spellings, and the size and directions each
