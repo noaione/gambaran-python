@@ -106,14 +106,14 @@ hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "dc59f7e
     "simd"
 ] }
 # JPEG + PNG
-zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
+zune-core = { git = "https://github.com/etemesi254/zune-image.git", rev = "a9e2feeb0e51fe5b8142e7dea0735ec19ccd36ee", default-features = false, features = [
     "std"
 ] }
-zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
+zune-inflate = { git = "https://github.com/etemesi254/zune-image.git", rev = "a9e2feeb0e51fe5b8142e7dea0735ec19ccd36ee", default-features = false, features = [
     "std",
     "zlib"
 ] }
-zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
+zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "a9e2feeb0e51fe5b8142e7dea0735ec19ccd36ee", default-features = false, features = [
     "std",
     "neon",
     "x86",
@@ -121,7 +121,7 @@ zune-jpeg = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08e
     "scaled",
     "lossless"
 ] }
-zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "2f08eca3f221b7531711b75f10f2c9a086dbd5c0", default-features = false, features = [
+zune-png = { git = "https://github.com/etemesi254/zune-image.git", rev = "a9e2feeb0e51fe5b8142e7dea0735ec19ccd36ee", default-features = false, features = [
     "std",
     "sse"
 ] }
