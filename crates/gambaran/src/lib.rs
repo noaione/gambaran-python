@@ -10,6 +10,8 @@ pub use gambaran_operasi::{convert, filter, icc, kernels, ops, resize, tone};
 
 pub use edit::Samples;
 pub use gain::GainMap;
+pub use gambaran_dasar::decoder::Source;
+pub use gambaran_dasar::identify::Format;
 pub use image::{Image, OpenOptions, open};
 pub use profile::{Profile, Transform};
 

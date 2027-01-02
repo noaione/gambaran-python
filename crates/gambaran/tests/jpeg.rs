@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gambaran::convert::Layout;
 use gambaran::core::decoder::Source;
 use gambaran::core::raster::Raster;
-use gambaran::{Image, OpenOptions, open};
+use gambaran::{Format, Image, OpenOptions, open};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -77,4 +77,44 @@ fn lossless_twelve_bit_is_not_decoded() {
         error.to_string().contains("8-bit"),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn format_and_source_follow_edits() {
+    let path = fixture("lossless-rgb.jpg");
+    let image = open(Source::from_path(&path), options()).unwrap();
+    assert_eq!(image.format(), Some(Format::Jpeg));
+    assert!(matches!(image.source(), Some(Source::Path(found)) if found == &path));
+    assert!(image.is_original());
+
+    // Replacing the ICC profile keeps the origin metadata for lazy decoding,
+    // but marks the image as no longer matching the original file bytes.
+    let profile = gambaran::Profile::builtin("srgb").unwrap();
+    let retagged = image.with_profile(Some(&profile)).unwrap();
+    assert_eq!(retagged.format(), Some(Format::Jpeg));
+    assert!(retagged.source().is_some());
+    assert!(!retagged.is_original());
+
+    // Derived images keep origin metadata internally, but mark themselves converted.
+    let cropped = image.crop((0, 0, 4, 4)).unwrap();
+    assert_eq!(cropped.format(), None);
+    assert!(cropped.source().is_none());
+    assert!(!cropped.is_original());
+
+    // Opening from bytes preserves the byte source and detects the format from content.
+    let bytes: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+    let from_bytes = open(
+        Source::Bytes {
+            name: Some(PathBuf::from("renamed.bin")),
+            data: Arc::clone(&bytes),
+        },
+        options(),
+    )
+    .unwrap();
+    assert_eq!(from_bytes.format(), Some(Format::Jpeg));
+    assert!(matches!(
+        from_bytes.source(),
+        Some(Source::Bytes { data, .. }) if Arc::ptr_eq(data, &bytes)
+    ));
+    assert!(from_bytes.is_original());
 }

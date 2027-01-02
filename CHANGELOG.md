@@ -21,6 +21,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - **Rust API:** `gambaran` crate with lazy image loading, metadata, conversion,
   resizing, tone mapping, ICC transforms, gain maps and editing operations;
   `gambaran-operasi` holds the pure raster operations.
+  - `Image::format()`, `Image::source()`, and `Image::is_original()` expose the
+    content-identified format, the original file or byte source, and whether the
+    image still matches that source (first frame, no pixel edits, and no
+    replaced ICC profile). `Format` and `Source` are re-exported at the crate
+    root.
 - **Tests:** Rust integration coverage for the API, operations, formats, limits,
   tone mapping and gain maps.
 - **TIFF:** CIE, ICC and ITU L\*a\*b\* (8- and 16-bit, with optional alpha)

@@ -12,6 +12,7 @@ use gambaran_dasar::{
     decoder::{Demand, ProbeOptions, Source, orientation_size},
     error::{ImgSeqError, Result},
     exif::reset_orientation,
+    identify::Format,
     layout::SourceColorType,
     pixel::{ColorFamily, SampleType, alpha_channel},
     raster::{Picture, Raster, native_subsampling},
@@ -634,6 +635,47 @@ impl Image {
         self.origin
             .as_ref()
             .map_or(1, |o| o.segment.info.orientation.to_exif())
+    }
+
+    /// The content-identified format of the file this image was opened from, if
+    /// it was identified. Derived and in-memory images have none.
+    #[must_use]
+    pub fn format(&self) -> Option<Format> {
+        if self.converted.is_some() {
+            return None;
+        }
+        self.origin.as_ref()?.segment.info.route
+    }
+
+    /// The file or bytes this image was opened from, if the pixels have not been
+    /// edited since opening.
+    #[must_use]
+    pub fn source(&self) -> Option<&Source> {
+        if self.converted.is_some() {
+            return None;
+        }
+        Some(&self.origin.as_ref()?.segment.info.source)
+    }
+
+    /// Whether this image still represents the unmodified source file: opened
+    /// from a file or byte buffer, on its first frame, without pixel edits or a
+    /// replaced ICC profile.
+    #[must_use]
+    pub fn is_original(&self) -> bool {
+        if self.converted.is_some() {
+            return false;
+        }
+        let Some(origin) = self.origin.as_ref() else {
+            return false;
+        };
+        if origin.index != 0 {
+            return false;
+        }
+        match (&self.icc, &origin.segment.info.icc_profile) {
+            (None, None) => true,
+            (Some(now), Some(file)) => Arc::ptr_eq(now, file),
+            _ => false,
+        }
     }
 
     /// Number of frames/pages in the file.
